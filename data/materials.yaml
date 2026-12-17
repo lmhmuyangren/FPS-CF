@@ -1,0 +1,170 @@
+# =============================================================================
+# 灰盒材质定义表  —— 同时驱动 3D 外观 与 小地图/大地图配色
+# 3D 与雷达共用同一份数据，保证"地图数据同源"。
+#   color      : 雷达/大地图俯视填充色 (RGBA 0-1)
+#   color_edge : 轮廓/边线色
+#   albedo     : 3D 世界基础色
+#   height     : 灰盒墙体生成高度 (m)，floor 类型忽略
+# =============================================================================
+
+materials:
+
+  concrete_floor:
+    label: "地面"
+    kind: floor
+    color: [0.20, 0.21, 0.24, 1.0]
+    color_edge: [0.30, 0.31, 0.35, 1.0]
+    albedo: [0.24, 0.25, 0.28, 1.0]
+    roughness: 0.85
+
+  asphalt:
+    label: "外部路面"
+    kind: floor
+    color: [0.15, 0.16, 0.18, 1.0]
+    color_edge: [0.24, 0.25, 0.28, 1.0]
+    albedo: [0.18, 0.18, 0.20, 1.0]
+    roughness: 0.95
+
+  wall_solid:
+    label: "承重墙(不可穿透)"
+    kind: wall
+    color: [0.34, 0.36, 0.42, 1.0]
+    color_edge: [0.55, 0.58, 0.66, 1.0]
+    albedo: [0.42, 0.43, 0.48, 1.0]
+    height: 3.4
+    blocks_bullet: true
+    blocks_sight: true
+
+  wall_low:
+    label: "半高掩体墙"
+    kind: wall
+    color: [0.40, 0.42, 0.48, 1.0]
+    color_edge: [0.62, 0.65, 0.72, 1.0]
+    albedo: [0.48, 0.49, 0.54, 1.0]
+    height: 1.25
+    blocks_bullet: true
+    blocks_sight: false
+
+  cover_crate:
+    label: "木箱掩体(可破坏性: 高)"
+    kind: wall
+    color: [0.52, 0.42, 0.28, 1.0]
+    color_edge: [0.72, 0.58, 0.38, 1.0]
+    albedo: [0.58, 0.45, 0.28, 1.0]
+    height: 1.10
+    destructible: true
+    hp: 180.0
+    blocks_bullet: true
+    blocks_sight: false
+
+  cover_barrel:
+    label: "油桶掩体(可破坏性: 中)"
+    kind: wall
+    color: [0.55, 0.28, 0.24, 1.0]
+    color_edge: [0.78, 0.40, 0.32, 1.0]
+    albedo: [0.60, 0.30, 0.25, 1.0]
+    height: 1.05
+    destructible: true
+    hp: 120.0
+    explode_on_destroy: true
+    blocks_bullet: true
+    blocks_sight: false
+
+  cover_barrier:
+    label: "混凝土路障(不可破坏)"
+    kind: wall
+    color: [0.46, 0.47, 0.50, 1.0]
+    color_edge: [0.68, 0.70, 0.74, 1.0]
+    albedo: [0.52, 0.53, 0.56, 1.0]
+    height: 1.00
+    destructible: false
+    blocks_bullet: true
+    blocks_sight: false
+
+  ramp:
+    label: "坡道"
+    kind: wall
+    color: [0.30, 0.34, 0.38, 1.0]
+    color_edge: [0.50, 0.55, 0.60, 1.0]
+    albedo: [0.36, 0.39, 0.43, 1.0]
+    height: 0.0            # 由 box 的 y0/y1 决定实际坡度
+    slope: true
+    blocks_bullet: true
+    blocks_sight: false
+
+  platform:
+    label: "高台"
+    kind: wall
+    color: [0.30, 0.32, 0.38, 1.0]
+    color_edge: [0.52, 0.55, 0.62, 1.0]
+    albedo: [0.38, 0.39, 0.44, 1.0]
+    height: 0.0
+    blocks_bullet: true
+    blocks_sight: false
+
+  glass:
+    label: "玻璃(可击穿)"
+    kind: wall
+    color: [0.36, 0.55, 0.62, 0.55]
+    color_edge: [0.55, 0.78, 0.86, 0.8]
+    albedo: [0.55, 0.78, 0.86, 0.35]
+    height: 2.4
+    penetrable: true
+    blocks_bullet: false
+    blocks_sight: true
+
+  water:
+    label: "水面"
+    kind: floor
+    color: [0.12, 0.26, 0.36, 1.0]
+    color_edge: [0.20, 0.42, 0.55, 1.0]
+    albedo: [0.12, 0.28, 0.40, 0.75]
+    height: 0.0
+
+# ------------------------------- 兴趣点 POI --------------------------------
+# 小地图与大地图共用；kind 决定图标与图例文案。
+poi_kinds:
+  spawn_red:
+    label: "赤焰出生点"
+    short: "R"
+    color: [0.90, 0.28, 0.26, 1.0]
+    icon: spawn
+    safe_zone: true
+  spawn_blue:
+    label: "苍流出生点"
+    short: "B"
+    color: [0.28, 0.55, 0.95, 1.0]
+    icon: spawn
+    safe_zone: true
+  site_a:
+    label: "A 包点"
+    short: "A"
+    color: [0.98, 0.72, 0.20, 1.0]
+    icon: site
+    bomb_site: true
+  site_b:
+    label: "B 包点"
+    short: "B"
+    color: [0.98, 0.52, 0.20, 1.0]
+    icon: site
+    bomb_site: true
+  choke:
+    label: "狭窄通道"
+    short: "ch"
+    color: [0.70, 0.72, 0.78, 1.0]
+    icon: choke
+  sniper_nest:
+    label: "狙击位"
+    short: "sn"
+    color: [0.72, 0.45, 0.85, 1.0]
+    icon: nest
+  mid:
+    label: "中部控制点"
+    short: "M"
+    color: [0.45, 0.85, 0.60, 1.0]
+    icon: mid
+  route:
+    label: "冲锋路线"
+    short: ""
+    color: [0.85, 0.85, 0.90, 1.0]
+    icon: route

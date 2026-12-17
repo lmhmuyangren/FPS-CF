@@ -1,0 +1,149 @@
+[gd_scene load_steps=2 format=3 uid="uid://ironflow_mainmenu"]
+
+[ext_resource type="Script" path="res://src/UI/MainMenu.cs" id="1_menu"]
+
+[node name="MainMenu" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_menu")
+
+[node name="Background" type="ColorRect" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+color = Color(0.078, 0.094, 0.129, 1)
+
+[node name="Layout" type="VBoxContainer" parent="."]
+layout_mode = 1
+anchors_preset = 8
+anchor_left = 0.5
+anchor_top = 0.5
+anchor_right = 0.5
+anchor_bottom = 0.5
+offset_left = -330.0
+offset_top = -290.0
+offset_right = 330.0
+offset_bottom = 290.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/separation = 14
+
+[node name="Title" type="Label" parent="Layout"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 40
+text = "铁流行动"
+horizontal_alignment = 1
+
+[node name="Subtitle" type="Label" parent="Layout"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 15
+theme_override_colors/font_color = Color(0.55, 0.62, 0.72, 1)
+text = "IRONFLOW PROTOCOL — 原创竞技 FPS 原型 (全部素材原创)"
+horizontal_alignment = 1
+
+[node name="Spacer" type="Control" parent="Layout"]
+layout_mode = 2
+custom_minimum_size = Vector2(0, 10)
+
+[node name="Panel" type="PanelContainer" parent="Layout"]
+layout_mode = 2
+
+[node name="Margin" type="MarginContainer" parent="Layout/Panel"]
+layout_mode = 2
+theme_override_constants/margin_left = 20
+theme_override_constants/margin_top = 18
+theme_override_constants/margin_right = 20
+theme_override_constants/margin_bottom = 18
+
+[node name="VBox" type="VBoxContainer" parent="Layout/Panel/Margin"]
+layout_mode = 2
+theme_override_constants/separation = 12
+
+[node name="MapRow" type="HBoxContainer" parent="Layout/Panel/Margin/VBox"]
+layout_mode = 2
+
+[node name="MapLbl" type="Label" parent="Layout/Panel/Margin/VBox/MapRow"]
+layout_mode = 2
+custom_minimum_size = Vector2(90, 0)
+text = "地图"
+
+[node name="MapOpt" type="OptionButton" parent="Layout/Panel/Margin/VBox/MapRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="ModeRow" type="HBoxContainer" parent="Layout/Panel/Margin/VBox"]
+layout_mode = 2
+
+[node name="ModeLbl" type="Label" parent="Layout/Panel/Margin/VBox/ModeRow"]
+layout_mode = 2
+custom_minimum_size = Vector2(90, 0)
+text = "模式"
+
+[node name="ModeOpt" type="OptionButton" parent="Layout/Panel/Margin/VBox/ModeRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="SizeRow" type="HBoxContainer" parent="Layout/Panel/Margin/VBox"]
+layout_mode = 2
+
+[node name="SizeLbl" type="Label" parent="Layout/Panel/Margin/VBox/SizeRow"]
+layout_mode = 2
+custom_minimum_size = Vector2(90, 0)
+text = "人数"
+
+[node name="SizeOpt" type="OptionButton" parent="Layout/Panel/Margin/VBox/SizeRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="NetRow" type="HBoxContainer" parent="Layout/Panel/Margin/VBox"]
+layout_mode = 2
+
+[node name="NetLbl" type="Label" parent="Layout/Panel/Margin/VBox/NetRow"]
+layout_mode = 2
+custom_minimum_size = Vector2(90, 0)
+text = "网络"
+
+[node name="NetChk" type="CheckBox" parent="Layout/Panel/Margin/VBox/NetRow"]
+layout_mode = 2
+text = "启用网络同步原型 (回环模式, 保留 UDP 接口)"
+
+[node name="Desc" type="Label" parent="Layout/Panel/Margin/VBox"]
+layout_mode = 2
+autowrap_mode = 3
+theme_override_colors/font_color = Color(0.72, 0.78, 0.86, 1)
+theme_override_font_sizes/font_size = 14
+text = "载入中..."
+
+[node name="StartBtn" type="Button" parent="Layout/Panel"]
+layout_mode = 2
+
+[node name="BtnRow" type="HBoxContainer" parent="Layout"]
+layout_mode = 2
+theme_override_constants/separation = 12
+
+[node name="StartBtn2" type="Button" parent="Layout/BtnRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(0, 48)
+theme_override_font_sizes/font_size = 20
+text = "开始对局"
+
+[node name="QuitBtn" type="Button" parent="Layout/BtnRow"]
+layout_mode = 2
+custom_minimum_size = Vector2(120, 48)
+text = "退出"
+
+[node name="Hint" type="Label" parent="Layout"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+theme_override_colors/font_color = Color(0.5, 0.56, 0.64, 1)
+text = "WASD 移动 / 空格跳 / Ctrl 蹲 / Shift 静步 / 左键开火 / 右键瞄准 / R 换弹 / 1-4 切枪 / M 战术大地图 / Tab 计分板"
+horizontal_alignment = 1
+autowrap_mode = 3

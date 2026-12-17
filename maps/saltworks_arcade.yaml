@@ -1,0 +1,151 @@
+# =============================================================================
+# 地图 02 —— 「盐厂回廊 / SALTWORKS ARCADE」
+# 双层紧凑图，爆破为主、团队竞技同样可跑。适合 5v5 ~ 8v8。
+# 坐标系: 俯视 X→右, Y→上 (对应 Godot 世界 X, -Z)。单位: 米。
+# 布局: 西(左)=赤焰出生  东(右)=苍流出生
+#       北(上)上层回廊 / 南(下)下层车间 / 中央塔楼连接双层
+# 所有名称、布局均为原创。
+# =============================================================================
+
+id: saltworks_arcade
+display_name: "盐厂回廊"
+display_name_en: "SALTWORKS ARCADE"
+description: "双层旧盐厂。下层车间狭窄交火，上层回廊控制全局，中央塔楼是唯一的高差通道。A/B 双包点分居南北。"
+supported_modes: [team_deathmatch, demolition]
+recommended_players: [5, 8, 10]
+
+bounds: {x0: 0, y0: 0, x1: 52, y1: 52}
+grid: {cell: 4.0}
+
+# 双层高度: 下层 top=0, 上层 top=3.2
+levels:
+  lower: 0.0
+  upper: 3.2
+
+floors:
+  # ---- 下层地面 ----
+  - {id: fl_lower, mat: concrete_floor, rect: [0, 0, 52, 52], top: 0.0}
+  - {id: fl_site_a, mat: concrete_floor, rect: [2, 2, 15, 14], top: 0.0}
+  - {id: fl_site_b, mat: concrete_floor, rect: [37, 38, 50, 50], top: 0.0}
+  # ---- 上层回廊 (南北两条 + 东侧连接台) ----
+  - {id: fl_up_n, mat: platform, rect: [0, 40, 52, 52], top: 3.2}
+  - {id: fl_up_s, mat: platform, rect: [0, 0, 16, 8], top: 3.2}
+  - {id: fl_up_e, mat: platform, rect: [44, 8, 52, 40], top: 3.2}
+  # ---- 上层回廊支撑缺口 (下层可从下方穿过) ----
+  - {id: fl_gap_w, mat: asphalt, rect: [0, 8, 6, 20], top: 0.0}
+
+walls:
+
+  # ===== 外边界 =====
+  - {id: w_bord_w, mat: wall_solid, rect: [0, 0, 1.0, 52],    bottom: 0, top: 7.0}
+  - {id: w_bord_e, mat: wall_solid, rect: [51, 0, 52, 52],    bottom: 0, top: 7.0}
+  - {id: w_bord_s, mat: wall_solid, rect: [0, 0, 52, 1.0],    bottom: 0, top: 7.0}
+  - {id: w_bord_n, mat: wall_solid, rect: [0, 51, 52, 52],    bottom: 0, top: 7.0}
+
+  # ===== 中央塔楼 (唯一高差通道, 含螺旋坡道) =====
+  - {id: p_tower_base, mat: platform, rect: [22, 22, 30, 30], bottom: 0, top: 1.0}
+  - {id: r_tower_1, mat: ramp, rect: [18, 22, 22, 26], bottom: 0, top: 1.0, slope: west}
+  - {id: r_tower_2, mat: ramp, rect: [30, 26, 34, 30], bottom: 0, top: 1.0, slope: east}
+  - {id: r_tower_3, mat: ramp, rect: [22, 30, 26, 34], bottom: 1.0, top: 2.1, slope: north}
+  - {id: r_tower_4, mat: ramp, rect: [26, 34, 30, 38], bottom: 2.1, top: 3.2, slope: south}
+  - {id: p_tower_top, mat: platform, rect: [22, 18, 30, 22], bottom: 3.2, top: 3.35}
+  - {id: w_tower_pillar_1, mat: wall_solid, rect: [25.4, 25.4, 26.6, 26.6], bottom: 0, top: 3.4}
+
+  # ===== 下层 A 区(西南) 掩体 =====
+  - {id: c_a_crate_1, mat: cover_crate,  rect: [4.0, 4.0, 6.0, 6.0],  bottom: 0, top: 1.10}
+  - {id: c_a_crate_2, mat: cover_crate,  rect: [8.5, 7.0, 10.5, 9.0], bottom: 0, top: 1.10}
+  - {id: c_a_crate_3, mat: cover_crate,  rect: [4.5, 10.5, 6.5, 12.5], bottom: 0, top: 1.10}
+  - {id: c_a_barrel_1, mat: cover_barrel, rect: [12.0, 4.5, 13.2, 5.7], bottom: 0, top: 1.05}
+  - {id: c_a_barrier_1, mat: cover_barrier, rect: [9.0, 12.5, 13.0, 13.5], bottom: 0, top: 1.0}
+  - {id: w_a_silo, mat: wall_solid, rect: [1.0, 14.5, 7.0, 18.0], bottom: 0, top: 3.4}
+
+  # ===== 下层 B 区(东北) 掩体 =====
+  - {id: c_b_crate_1, mat: cover_crate,  rect: [45.0, 45.0, 47.0, 47.0], bottom: 0, top: 1.10}
+  - {id: c_b_crate_2, mat: cover_crate,  rect: [40.5, 42.0, 42.5, 44.0], bottom: 0, top: 1.10}
+  - {id: c_b_crate_3, mat: cover_crate,  rect: [46.0, 39.5, 48.0, 41.5], bottom: 0, top: 1.10}
+  - {id: c_b_barrel_1, mat: cover_barrel, rect: [38.5, 46.5, 39.7, 47.7], bottom: 0, top: 1.05}
+  - {id: c_b_barrier_1, mat: cover_barrier, rect: [38.0, 39.0, 42.0, 40.0], bottom: 0, top: 1.0}
+  - {id: w_b_silo, mat: wall_solid, rect: [45.0, 34.0, 51.0, 37.5], bottom: 0, top: 3.4}
+
+  # ===== 下层车间隔墙 (制造狭窄通道) =====
+  - {id: w_shop_1, mat: wall_solid, rect: [15.0, 1.0, 16.4, 12.0], bottom: 0, top: 3.4}
+  - {id: w_shop_2, mat: wall_solid, rect: [15.0, 17.0, 16.4, 28.0], bottom: 0, top: 3.4}
+  - {id: w_shop_3, mat: wall_solid, rect: [35.6, 24.0, 37.0, 35.0], bottom: 0, top: 3.4}
+  - {id: w_shop_4, mat: wall_solid, rect: [35.6, 39.0, 37.0, 51.0], bottom: 0, top: 3.4}
+  - {id: w_shop_low_1, mat: wall_low, rect: [19.0, 14.0, 26.0, 15.2], bottom: 0, top: 1.25}
+  - {id: w_shop_low_2, mat: wall_low, rect: [26.0, 36.8, 33.0, 38.0], bottom: 0, top: 1.25}
+
+  # ===== 上层回廊护栏 (半高墙, 可俯视但不挡子弹视线之外) =====
+  - {id: g_up_n_inner, mat: wall_low, rect: [1.0, 39.4, 51.0, 40.0], bottom: 3.2, top: 4.2}
+  - {id: g_up_s_inner, mat: wall_low, rect: [1.0, 8.0, 16.0, 8.6],   bottom: 3.2, top: 4.2}
+  - {id: g_up_e_inner, mat: wall_low, rect: [43.4, 8.6, 44.0, 39.4], bottom: 3.2, top: 4.2}
+
+  # ===== 上层通道玻璃 (可击穿, 视野控制点) =====
+  - {id: gl_up_e_1, mat: glass, rect: [44.0, 14.0, 44.5, 20.0], bottom: 3.2, top: 5.4}
+  - {id: gl_up_e_2, mat: glass, rect: [44.0, 28.0, 44.5, 34.0], bottom: 3.2, top: 5.4}
+
+  # ===== 出生区隔断 =====
+  - {id: w_spawn_w_1, mat: wall_solid, rect: [1.0, 20.0, 5.0, 21.2], bottom: 0, top: 3.0}
+  - {id: w_spawn_w_2, mat: wall_solid, rect: [1.0, 30.8, 5.0, 32.0], bottom: 0, top: 3.0}
+  - {id: w_spawn_e_1, mat: wall_solid, rect: [47.0, 20.0, 51.0, 21.2], bottom: 0, top: 3.0}
+  - {id: w_spawn_e_2, mat: wall_solid, rect: [47.0, 30.8, 51.0, 32.0], bottom: 0, top: 3.0}
+
+poi:
+  - {id: spawn_red,  kind: spawn_red,   label: "赤焰出生点", pos: [4, 26],  rect: [1, 21.2, 8, 30.8]}
+  - {id: spawn_blue, kind: spawn_blue,  label: "苍流出生点", pos: [48, 26], rect: [44, 21.2, 51, 30.8]}
+  - {id: site_a,     kind: site_a,      label: "A 西卸货区", pos: [8, 8],   rect: [2, 2, 15, 14]}
+  - {id: site_b,     kind: site_b,      label: "B 北沉淀池", pos: [44, 44], rect: [37, 38, 50, 50]}
+  - {id: mid,        kind: mid,         label: "中央塔楼",   pos: [26, 26], rect: [18, 18, 34, 38]}
+  - {id: nest_up_n,  kind: sniper_nest, label: "北回廊狙击位", pos: [26, 46], rect: [18, 40, 34, 51]}
+  - {id: nest_up_e,  kind: sniper_nest, label: "东回廊狙击位", pos: [48, 24], rect: [44, 8, 51, 40]}
+  - {id: choke_w,    kind: choke,       label: "西窄口",     pos: [15.7, 14.5], rect: [15, 12, 16.4, 17]}
+  - {id: choke_e,    kind: choke,       label: "东窄口",     pos: [36.3, 37],  rect: [35.6, 35, 37, 39]}
+  - {id: route_a,    kind: route,       label: "南道",       pos: [26, 6],   rect: [16.4, 1, 35.6, 12]}
+  - {id: route_b,    kind: route,       label: "北道",       pos: [26, 46],  rect: [16.4, 40, 35.6, 51]}
+
+spawns:
+  red:
+    safe_rect: [1, 21.2, 8, 30.8]
+    points:
+      - [2.5, 23]  - [2.5, 25]  - [2.5, 27]  - [2.5, 29]
+      - [4.5, 22.5] - [4.5, 24.5] - [4.5, 26.5] - [4.5, 28.5]
+      - [4.5, 30]  - [6.5, 23.5] - [6.5, 25.5] - [6.5, 27.5]
+      - [6.5, 29.5] - [3.5, 24]  - [3.5, 28]  - [7, 26]
+  blue:
+    safe_rect: [44, 21.2, 51, 30.8]
+    points:
+      - [49.5, 23] - [49.5, 25] - [49.5, 27] - [49.5, 29]
+      - [47.5, 22.5] - [47.5, 24.5] - [47.5, 26.5] - [47.5, 28.5]
+      - [47.5, 30] - [45.5, 23.5] - [45.5, 25.5] - [45.5, 27.5]
+      - [45.5, 29.5] - [48.5, 24] - [48.5, 28] - [45, 26]
+
+nav:
+  - {id: n_w_out,   pos: [9, 26],    tag: [route_mid]}
+  - {id: n_w_s,     pos: [12, 14],   tag: [route_s, site_a]}
+  - {id: n_a_in,    pos: [8, 8],     tag: [site_a]}
+  - {id: n_a_silo,  pos: [8, 17],    tag: [site_a]}
+  - {id: n_shop_s,  pos: [22, 8],    tag: [route_s]}
+  - {id: n_mid_sw,  pos: [20, 20],   tag: [mid]}
+  - {id: n_mid_c,   pos: [26, 26],   tag: [mid]}
+  - {id: n_tower_up,pos: [26, 20],   tag: [mid, upper]}
+  - {id: n_mid_ne,  pos: [32, 32],   tag: [mid]}
+  - {id: n_shop_n,  pos: [30, 45],   tag: [route_n]}
+  - {id: n_b_in,    pos: [44, 44],   tag: [site_b]}
+  - {id: n_b_silo,  pos: [44, 36],   tag: [site_b]}
+  - {id: n_e_out,   pos: [43, 26],   tag: [route_mid]}
+  - {id: n_choke_w, pos: [15.7, 14.5], tag: [choke_w]}
+  - {id: n_choke_e, pos: [36.3, 37],  tag: [choke_e]}
+  - {id: n_up_nw,   pos: [8, 46],    tag: [upper, nest_up_n]}
+  - {id: n_up_n_c,  pos: [26, 46],   tag: [upper, nest_up_n]}
+  - {id: n_up_ne,   pos: [44, 46],   tag: [upper, site_b]}
+  - {id: n_up_e_c,  pos: [48, 24],   tag: [upper, nest_up_e]}
+  - {id: n_up_s,    pos: [8, 4],     tag: [upper, site_a]}
+  - {id: n_guard_a1, pos: [5, 5],    tag: [guard_a]}
+  - {id: n_guard_a2, pos: [12, 11],  tag: [guard_a]}
+  - {id: n_guard_b1, pos: [47, 47],  tag: [guard_b]}
+  - {id: n_guard_b2, pos: [40, 41],  tag: [guard_b]}
+
+preset_routes:
+  - {id: rt_s, label: "南道冲锋", points: [[4, 26], [11, 20], [18, 12], [24, 8], [14, 8], [8, 8]]}
+  - {id: rt_n, label: "北道冲锋", points: [[4, 26], [11, 33], [18, 42], [26, 46], [36, 45], [44, 44]]}
+  - {id: rt_mid, label: "中塔rush", points: [[4, 26], [12, 26], [20, 26], [26, 26], [26, 20], [30, 22], [40, 24], [48, 26]]}

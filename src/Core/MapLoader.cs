@@ -1,0 +1,567 @@
+using Godot;
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace IronFlow.Core
+{
+    /// <summary>
+    /// maps/*.yaml -> <see cref="MapData"/>。
+    /// 同时预计算雷达用的实心栅格 (供小地图裁剪敌人图标 / AI 视线判定粗筛)。
+    /// </summary>
+    public static class MapLoader
+    {
+        public static MapData LoadFromFile(string path)
+        {
+            if (!File.Exists(path))
+                throw new FileNotFoundException("地图文件不存在: " + path);
+
+            string text = File.ReadAllText(path);
+            Variant? v = Json.ParseString(YamlToJson(text));
+            if (v.VariantType != Variant.Type.Dictionary)
+                throw new Exception("地图 YAML 解析失败: " + path);
+
+            var d = (Godot.Collections.Dictionary)v;
+            var map = new MapData();
+            map.Id = Str(d, "id", Path.GetFileNameWithoutExtension(path));
+            map.DisplayName = Str(d, "display_name", map.Id);
+            map.DisplayNameEn = Str(d, "display_name_en", "");
+            map.Description = Str(d, "description", "");
+
+            map.SupportedModes = StrArray(d, "supported_modes");
+            map.RecommendedPlayers = IntArray(d, "recommended_players");
+
+            var b = Dict(d, "bounds");
+            map.Bounds = new Rect2(Num(b, "x0"), Num(b, "y0"),
+                Num(b, "x1") - Num(b, "x0"), Num(b, "y1") - Num(b, "y0"));
+
+            var g = Dict(d, "grid");
+            map.GridCell = (float)Num(g, "cell", 4.0);
+
+            foreach (var item in Array(d, "floors"))
+            {
+                if (item.VariantType != Variant.Type.Dictionary) continue;
+                var fd = (Godot.Collections.Dictionary)item;
+                map.Floors.Add(new MapFloor
+                {
+                    Id = Str(fd, "id", ""),
+                    Material = Str(fd, "mat", "concrete_floor"),
+                    Rect = ReadRect(fd, "rect"),
+                    Top = (float)Num(fd, "top", 0.0),
+                });
+            }
+
+            foreach (var item in Array(d, "walls"))
+            {
+                if (item.VariantType != Variant.Type.Dictionary) continue;
+                var wd = (Godot.Collections.Dictionary)item;
+                var box = new MapBox
+                {
+                    Id = Str(wd, "id", ""),
+                    Material = Str(wd, "mat", "wall_solid"),
+                    Rect = ReadRect(wd, "rect"),
+                    Bottom = (float)Num(wd, "bottom", 0.0),
+                    Top = (float)Num(wd, "top", 3.0),
+                };
+                string slope = Str(wd, "slope", "");
+                if (slope.Length > 0 && slope != "none")
+                {
+                    box.IsSlope = true;
+                    box.SlopeAxis = slope switch
+                    {
+                        "east" => SlopeAxis.East,
+                        "west" => SlopeAxis.West,
+                        "north" => SlopeAxis.North,
+                        "south" => SlopeAxis.South,
+                        _ => SlopeAxis.None,
+                    };
+                    box.SlopeLow = box.Bottom;
+                    box.SlopeHigh = box.Top;
+                    box.Top = Math.Max(box.Bottom, box.SlopeHigh);
+                }
+                map.Boxes.Add(box);
+            }
+
+            foreach (var item in Array(d, "poi"))
+            {
+                if (item.VariantType != Variant.Type.Dictionary) continue;
+                var pd = (Godot.Collections.Dictionary)item;
+                Vector2 pos = ReadVec2(pd, "pos");
+                map.Poi.Add(new MapPoi
+                {
+                    Id = Str(pd, "id", ""),
+                    Kind = Str(pd, "kind", ""),
+                    Label = Str(pd, "label", ""),
+                    Pos = pos,
+                    Rect = HasKey(pd, "rect") ? ReadRect(pd, "rect") : new Rect2(pos - new Vector2(2, 2), new Vector2(4, 4)),
+                });
+            }
+
+            var spawns = Dict(d, "spawns");
+            ReadSpawnGroup(Dict(spawns, "red"), map.SpawnPointsRed, out map.SafeRectRed);
+            ReadSpawnGroup(Dict(spawns, "blue"), map.SpawnPointsBlue, out map.SafeRectBlue);
+
+            foreach (var item in Array(d, "nav"))
+            {
+                if (item.VariantType != Variant.Type.Dictionary) continue;
+                var nd = (Godot.Collections.Dictionary)item;
+                var node = new NavNode { Id = Str(nd, "id", ""), Pos = ReadVec2(nd, "pos") };
+                foreach (var t in Array(nd, "tag"))
+                    node.Tags.Add(t.AsString());
+                map.NavNodes.Add(node);
+            }
+
+            foreach (var item in Array(d, "preset_routes"))
+            {
+                if (item.VariantType != Variant.Type.Dictionary) continue;
+                var rd = (Godot.Collections.Dictionary)item;
+                var route = new PresetRoute { Id = Str(rd, "id", ""), Label = Str(rd, "label", "") };
+                foreach (var p in Array(rd, "points"))
+                {
+                    if (p.VariantType != Variant.Type.Array) continue;
+                    var arr = (Godot.Collections.Array)p;
+                    if (arr.Count >= 2)
+                        route.Points.Add(new Vector2((float)arr[0].AsDouble(), (float)arr[1].AsDouble()));
+                }
+                map.PresetRoutes.Add(route);
+            }
+
+            // 应用材质表中的破坏性/阻挡属性
+            BuildSolidGrid(map);
+            return map;
+        }
+
+        // ------------------------------------------------------------------
+
+        private static void ReadSpawnGroup(Godot.Collections.Dictionary g,
+            List<Vector2> outPoints, out Rect2 safe)
+        {
+            safe = default;
+            if (g == null) return;
+            foreach (var p in Array(g, "points"))
+            {
+                if (p.VariantType != Variant.Type.Array) continue;
+                var arr = (Godot.Collections.Array)p;
+                if (arr.Count >= 2)
+                    outPoints.Add(new Vector2((float)arr[0].AsDouble(), (float)arr[1].AsDouble()));
+            }
+            if (HasKey(g, "safe_rect")) safe = ReadRect(g, "safe_rect");
+        }
+
+        /// <summary>用实心墙 (blocks_bullet 且高度足以阻挡视线) 烘一张粗栅格。</summary>
+        private static void BuildSolidGrid(MapData map)
+        {
+            const float cell = 1.0f;
+            int w = (int)Math.Ceiling(map.Bounds.Size.X / cell) + 1;
+            int h = (int)Math.Ceiling(map.Bounds.Size.Y / cell) + 1;
+            map.SolidCellSize = cell;
+            map.SolidCellsX = w;
+            map.SolidCellsY = h;
+            map.SolidCells = new bool[w * h];
+
+            foreach (var box in map.Boxes)
+            {
+                if (!box.BlocksSight) continue;
+                if (box.Top - box.Bottom < 1.2f) continue;      // 半高掩体不遮挡雷达
+                if (box.IsSlope) continue;
+                int x0 = ClampI((int)Math.Floor(box.Rect.Position.X / cell), 0, w - 1);
+                int x1 = ClampI((int)MathF.Ceil(box.Rect.End.X / cell), 0, w - 1);
+                int y0 = ClampI((int)Math.Floor(box.Rect.Position.Y / cell), 0, h - 1);
+                int y1 = ClampI((int)MathF.Ceil(box.Rect.End.Y / cell), 0, h - 1);
+                for (int y = y0; y <= y1; y++)
+                    for (int x = x0; x <= x1; x++)
+                        map.SolidCells[y * w + x] = true;
+            }
+        }
+
+        private static int ClampI(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
+
+        // ------------------------------------------------------------------
+        //  YAML (子集) -> JSON 转换器
+        //  支持: 缩进映射/序列、行内映射 {a: 1, b: [1,2]}、行内序列 [1,2]、
+        //        引号字符串、注释、多行标量不需要。
+        // ------------------------------------------------------------------
+
+        private static string YamlToJson(string yaml)
+        {
+            var sb = new System.Text.StringBuilder(yaml.Length * 2);
+            var lines = new List<(int indent, string text)>();
+
+            foreach (var raw in yaml.Replace("\r\n", "\n").Replace("\t", "  ").Split('\n'))
+            {
+                string line = StripComment(raw);
+                if (line.Trim().Length == 0) continue;
+                int indent = 0;
+                while (indent < line.Length && line[indent] == ' ') indent++;
+                lines.Add((indent, line.TrimEnd()));
+            }
+
+            int i = 0;
+            ParseBlock(lines, ref i, 0, sb);
+            return sb.ToString();
+        }
+
+        private static string StripComment(string s)
+        {
+            // 只在引号外的 # 处截断
+            bool inS = false, inD = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\'' && !inD) inS = !inS;
+                else if (c == '"' && !inS) inD = !inD;
+                else if (c == '#' && !inS && !inD) return s.Substring(0, i);
+            }
+            return s;
+        }
+
+        private static void ParseBlock(List<(int indent, string text)> lines, ref int i, int indent,
+            System.Text.StringBuilder sb)
+        {
+            if (i >= lines.Count) return;
+            bool isSeq = lines[i].text.StartsWith("- ", StringComparison.Ordinal)
+                         || lines[i].text == "-";
+
+            if (isSeq)
+            {
+                sb.Append('[');
+                bool first = true;
+                while (i < lines.Count && lines[i].indent >= indent && IsSeqLine(lines[i].text))
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    string rest = lines[i].text.Length > 1 ? lines[i].text.Substring(2).Trim() : "";
+                    int childIndent = lines[i].indent + 2;
+                    i++;
+                    if (rest.Length == 0)
+                    {
+                        ParseBlock(lines, ref i, childIndent, sb);
+                    }
+                    else if (rest.StartsWith("- ", StringComparison.Ordinal) || rest == "-")
+                    {
+                        // 行内序列起始, 后续同缩进行也属于该序列 (e.g. spawns.points)
+                        sb.Append('[').Append(rest);
+                        while (i < lines.Count && lines[i].indent >= childIndent && IsSeqLine(lines[i].text))
+                        {
+                            sb.Append(',').Append(lines[i].text.Substring(2).Trim());
+                            i++;
+                        }
+                        sb.Append(']');
+                    }
+                    else
+                    {
+                        sb.Append(InlineToRest(rest, lines, ref i, childIndent));
+                    }
+                }
+                sb.Append(']');
+            }
+            else
+            {
+                sb.Append('{');
+                bool first = true;
+                while (i < lines.Count && lines[i].indent == indent && !IsSeqLine(lines[i].text))
+                {
+                    if (!first) sb.Append(',');
+                    first = false;
+
+                    string line = lines[i].text;
+                    int colon = FindKeyColon(line);
+                    if (colon < 0) { i++; continue; }
+
+                    string key = Unquote(line.Substring(0, colon).Trim());
+                    string rest = line.Substring(colon + 1).Trim();
+                    i++;
+
+                    sb.Append('"').Append(Escape(key)).Append("\":");
+                    if (rest.Length > 0)
+                    {
+                        sb.Append(InlineToRest(rest, lines, ref i, indent + 2));
+                    }
+                    else if (i < lines.Count && lines[i].indent > indent)
+                    {
+                        ParseBlock(lines, ref i, lines[i].indent, sb);
+                    }
+                    else
+                    {
+                        sb.Append("null");
+                    }
+                }
+                sb.Append('}');
+            }
+        }
+
+        private static string InlineToRest(string rest, List<(int indent, string text)> lines,
+            ref int i, int childIndent)
+        {
+            // 行内序列可能跨多行:  [1,2] 换行  - [3,4]
+            if (rest.StartsWith("[") && !rest.TrimEnd().EndsWith("]"))
+            {
+                var sb = new System.Text.StringBuilder(rest);
+                while (i < lines.Count && lines[i].indent >= childIndent && !IsSeqLine(lines[i].text)
+                       && !IsMapLine(lines[i].text))
+                {
+                    sb.Append(' ').Append(lines[i].text);
+                    i++;
+                }
+                return NormalizeArray(sb.ToString());
+            }
+            if (rest.StartsWith("{") && !rest.TrimEnd().EndsWith("}"))
+            {
+                var sb = new System.Text.StringBuilder(rest);
+                while (i < lines.Count && lines[i].indent >= childIndent && !IsMapLine(lines[i].text))
+                {
+                    sb.Append(' ').Append(lines[i].text);
+                    i++;
+                }
+                return InlineToRest(sb.ToString(), lines, ref i, childIndent);
+            }
+            return InlineToValue(rest);
+        }
+
+        private static bool IsSeqLine(string t) => t.StartsWith("- ", StringComparison.Ordinal) || t == "-";
+        private static bool IsMapLine(string t) => FindKeyColon(t) >= 0 && !IsSeqLine(t);
+
+        private static int FindKeyColon(string line)
+        {
+            bool inS = false, inD = false, inBr = false;
+            int depth = 0;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '\'' && !inD) inS = !inS;
+                else if (c == '"' && !inS) inD = !inD;
+                else if ((c == '[' || c == '{') && !inS && !inD) { inBr = true; depth++; }
+                else if ((c == ']' || c == '}') && !inS && !inD) { depth--; if (depth <= 0) inBr = false; }
+                else if (c == ':' && !inS && !inD && !inBr && depth == 0) return i;
+            }
+            return -1;
+        }
+
+        private static string NormalizeArray(string s)
+        {
+            // 把 "- [a,b]" 序列中的连续项拼成合法 JSON 数组: 去掉换行/多余空格, 保证逗号分隔
+            s = s.Replace('\n', ' ');
+            var sb = new System.Text.StringBuilder();
+            bool inStr = false;
+            char quote = '"';
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (inStr)
+                {
+                    sb.Append(c);
+                    if (c == quote) inStr = false;
+                    continue;
+                }
+                if (c == '"' || c == '\'') { inStr = true; quote = c; sb.Append('"'); continue; }
+                sb.Append(c);
+            }
+            string outS = sb.ToString();
+            while (outS.ContainsKey("  ")) outS = outS.Replace("  ", " ");
+            return outS.Trim();
+        }
+
+        private static string InlineToValue(string s)
+        {
+            s = s.Trim();
+            if (s.Length == 0) return "null";
+            if (s == "null" || s == "~") return "null";
+            if (s == "true" || s == "false") return s;
+
+            if (s.StartsWith("[")) return NormalizeArray(s);
+            if (s.StartsWith("{")) return ConvertInlineMap(s);
+            if (s.StartsWith("'") || s.StartsWith("\"")) return "\"" + Escape(Unquote(s)) + "\"";
+
+            // 无引号字符串 (含中文) -> 加引号
+            if (double.TryParse(s, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out _))
+                return s;
+
+            return "\"" + Escape(s) + "\"";
+        }
+
+        /// <summary>转换 {a: 1, b: [1,2], c: {d: x}} 形式的行内映射。</summary>
+        private static string ConvertInlineMap(string s)
+        {
+            s = s.Trim();
+            if (!s.StartsWith("{")) return InlineToValue(s);
+            if (!s.EndsWith("}")) s += "}";     // 容错
+            string inner = s.Substring(1, s.Length - 2);
+
+            var parts = SplitTopLevel(inner);
+            var sb = new System.Text.StringBuilder("{");
+            bool first = true;
+            foreach (var p in parts)
+            {
+                if (p.Trim().Length == 0) continue;
+                int colon = FindKeyColon(p);
+                if (!first) sb.Append(',');
+                first = false;
+                if (colon < 0)
+                {
+                    sb.Append('"').Append(Escape(p.Trim())).Append("\":null");
+                    continue;
+                }
+                string key = Unquote(p.Substring(0, colon).Trim());
+                string val = p.Substring(colon + 1).Trim();
+                sb.Append('"').Append(Escape(key)).Append("\":").Append(InlineToValue(val));
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+
+        private static List<string> SplitTopLevel(string s)
+        {
+            var res = new List<string>();
+            int depth = 0;
+            bool inS = false, inD = false;
+            int start = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\'' && !inD) inS = !inS;
+                else if (c == '"' && !inS) inD = !inD;
+                else if (!inS && !inD)
+                {
+                    if (c == '[' || c == '{') depth++;
+                    else if (c == ']' || c == '}') depth--;
+                    else if (c == ',' && depth == 0)
+                    {
+                        res.Add(s.Substring(start, i - start));
+                        start = i + 1;
+                    }
+                }
+            }
+            res.Add(s.Substring(start));
+            return res;
+        }
+
+        private static string Escape(string s)
+        {
+            var sb = new System.Text.StringBuilder(s.Length + 8);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < ' ') { } else sb.Append(c);
+                        break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string Unquote(string s)
+        {
+            s = s.Trim();
+            if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
+                return s.Substring(1, s.Length - 2);
+            return s;
+        }
+
+        // ------------------------------------------------------------------
+        //  Godot Collections 取值辅助
+        // ------------------------------------------------------------------
+
+        private static Godot.Collections.Dictionary Dict(Variant v)
+            => v.VariantType == Variant.Type.Dictionary ? (Godot.Collections.Dictionary)v : null;
+
+        private static Godot.Collections.Array Array(Variant v)
+            => v.VariantType == Variant.Type.Array ? (Godot.Collections.Array)v : null;
+
+        private static bool HasKey(Godot.Collections.Dictionary d, string k)
+            => d != null && d.ContainsKey(k);
+
+        private static string Str(Godot.Collections.Dictionary d, string k, string def)
+        {
+            if (d == null || !d.ContainsKey(k)) return def;
+            var v = (Variant)d[k];
+            return v.VariantType == Variant.Type.String ? v.AsString() : def;
+        }
+
+        private static double Num(Godot.Collections.Dictionary d, string k, double def = 0)
+        {
+            if (d == null || !d.ContainsKey(k)) return def;
+            var v = (Variant)d[k];
+            return v.VariantType switch
+            {
+                Variant.Type.Int => v.AsInt32(),
+                Variant.Type.Float => v.AsDouble(),
+                _ => def,
+            };
+        }
+
+        private static string[] StrArray(Godot.Collections.Dictionary d, string k)
+        {
+            var a = Array(d, k);
+            if (a == null) return Array.Empty<string>();
+            var list = new List<string>(a.Count);
+            foreach (var v in a) list.Add(v.AsString());
+            return list.ToArray();
+        }
+
+        private static int[] IntArray(Godot.Collections.Dictionary d, string k)
+        {
+            var a = Array(d, k);
+            if (a == null) return Array.Empty<int>();
+            var list = new List<int>(a.Count);
+            foreach (var v in a) list.Add((int)v.AsDouble());
+            return list.ToArray();
+        }
+
+        private static Rect2 ReadRect(Godot.Collections.Dictionary d, string k)
+        {
+            var a = Array(d, k);
+            if (a == null || a.Count < 4) return new Rect2(0, 0, 1, 1);
+            float x0 = (float)a[0].AsDouble(), y0 = (float)a[1].AsDouble();
+            float x1 = (float)a[2].AsDouble(), y1 = (float)a[3].AsDouble();
+            return new Rect2(new Vector2(Math.Min(x0, x1), Math.Min(y0, y1)),
+                             new Vector2(Math.Abs(x1 - x0), Math.Abs(y1 - y0)));
+        }
+
+        private static Vector2 ReadVec2(Godot.Collections.Dictionary d, string k)
+        {
+            var a = Array(d, k);
+            if (a == null || a.Count < 2) return Vector2.Zero;
+            return new Vector2((float)a[0].AsDouble(), (float)a[1].AsDouble());
+        }
+        // ------------------------------------------------------------------
+        //  供其它模块 (WeaponTable 等) 复用的公共入口
+        // ------------------------------------------------------------------
+
+        /// <summary>把项目 YAML 子集转成 JSON 字符串, 供 Json.ParseString 使用。</summary>
+        internal static string YamlToJsonPublic(string yaml) => YamlToJson(yaml);
+
+        internal static Godot.Collections.Dictionary? DictOf(Variant v) => Dict(v);
+        internal static Godot.Collections.Array? ArrayOf(Variant v) => Array(v);
+
+        // 命名刻意与单参重载不同: Godot.Collections.Dictionary 可以从 string 隐式转换,
+        // 若两个重载同名, 调用 DictOf(root, "player") 会绑定到错误的那个并报 CS0030。
+        /// <summary>取父字典下的某个子字典; 不存在或类型不对时返回 null。</summary>
+        internal static Godot.Collections.Dictionary? ChildDict(Godot.Collections.Dictionary parent, string key)
+            => parent != null && parent.ContainsKey(key) ? Dict((Variant)parent[key]) : null;
+
+        /// <summary>取父字典下的某个子数组; 不存在或类型不对时返回 null。</summary>
+        internal static Godot.Collections.Array? ChildArray(Godot.Collections.Dictionary parent, string key)
+            => parent != null && parent.ContainsKey(key) ? Array((Variant)parent[key]) : null;
+        internal static string StrOf(Godot.Collections.Dictionary d, string k, string def) => Str(d, k, def);
+        internal static double NumOf(Godot.Collections.Dictionary d, string k, double def = 0) => Num(d, k, def);
+
+        internal static int IntOf(Godot.Collections.Dictionary d, string k, int def = 0)
+        {
+            if (d == null || !d.ContainsKey(k)) return def;
+            var v = (Variant)d[k];
+            return v.VariantType switch
+            {
+                Variant.Type.Int => v.AsInt32(),
+                Variant.Type.Float => (int)v.AsDouble(),
+                _ => def,
+            };
+        }
+    }
+}

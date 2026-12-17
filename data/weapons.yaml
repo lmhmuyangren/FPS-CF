@@ -1,0 +1,275 @@
+# =============================================================================
+# 武器数据表 (全部原创命名与原创数值)
+# 字段说明见 docs/03_data_tables.md
+# damage: 基础伤害(命中躯干)   rpm: 每分钟射速   mag/reserve: 弹匣/备弹
+# recoil_v/h: 单发垂直/水平后坐力(度)  spread_base/move/add: 散布(度)
+# spread_recovery: 每秒散布恢复   move_penalty: 移动时散布放大倍数
+# reload_tactical/empty: 战术/空仓换弹(秒)   penetration: 穿透力(0-100)
+# headshot_mult: 爆头倍率   falloff: [{dist, mult}] 距离衰减
+# ads_time: 开镜时间   deploy_time: 切出时间
+# =============================================================================
+
+# ----------------------------- 主武器 PRIMARY -----------------------------
+primary:
+
+  KVR-9 锐隼 / RAVEN-9:
+    slot: primary
+    display_name: "KVR-9 锐隼"
+    class: assault_rifle
+    damage: 31
+    rpm: 640
+    mag: 30
+    reserve: 120
+    max_reserve: 180
+    penetration: 42
+    headshot_mult: 3.4
+    recoil_v: 1.05
+    recoil_h: 0.42
+    recoil_recovery: 6.5
+    spread_base: 0.42
+    spread_move: 2.35
+    spread_add_per_shot: 0.28
+    spread_max: 4.2
+    spread_recovery: 7.0
+    move_penalty: 1.0
+    reload_tactical: 2.05
+    reload_empty: 2.55
+    ads_time: 0.16
+    deploy_time: 0.55
+    fire_mode: auto
+    tracer_every: 2
+    muzzle_flash_scale: 1.0
+    falloff:
+      - {dist: 22, mult: 1.0}
+      - {dist: 45, mult: 0.82}
+      - {dist: 70, mult: 0.66}
+    sound_set: rifle_light
+
+  VS-7 裂砧 / ANVIL-7:
+    slot: primary
+    display_name: "VS-7 裂砧"
+    class: battle_rifle
+    damage: 38
+    rpm: 520
+    mag: 25
+    reserve: 100
+    max_reserve: 150
+    penetration: 55
+    headshot_mult: 3.2
+    recoil_v: 1.42
+    recoil_h: 0.55
+    recoil_recovery: 5.6
+    spread_base: 0.55
+    spread_move: 2.85
+    spread_add_per_shot: 0.36
+    spread_max: 5.0
+    spread_recovery: 6.0
+    move_penalty: 1.12
+    reload_tactical: 2.25
+    reload_empty: 2.85
+    ads_time: 0.19
+    deploy_time: 0.60
+    fire_mode: auto
+    tracer_every: 2
+    muzzle_flash_scale: 1.15
+    falloff:
+      - {dist: 26, mult: 1.0}
+      - {dist: 50, mult: 0.85}
+      - {dist: 80, mult: 0.70}
+    sound_set: rifle_heavy
+
+  LMB-45 长喙 / LONGBILL-45:
+    slot: primary
+    display_name: "LMB-45 长喙"
+    class: sniper
+    damage: 108
+    rpm: 46
+    mag: 5
+    reserve: 35
+    max_reserve: 50
+    penetration: 88
+    headshot_mult: 2.6
+    recoil_v: 3.60
+    recoil_h: 0.80
+    recoil_recovery: 3.2
+    spread_base: 1.80
+    spread_move: 6.00
+    spread_add_per_shot: 1.20
+    spread_max: 7.0
+    spread_recovery: 2.6
+    move_penalty: 1.60
+    reload_tactical: 3.10
+    reload_empty: 3.60
+    ads_time: 0.32
+    deploy_time: 0.80
+    fire_mode: bolt
+    bolt_time: 0.62
+    tracer_every: 1
+    muzzle_flash_scale: 1.6
+    falloff:
+      - {dist: 60, mult: 1.0}
+      - {dist: 120, mult: 0.95}
+    sound_set: sniper_bolt
+
+  SC-2 蜂刺 / STINGER-2:
+    slot: primary
+    display_name: "SC-2 蜂刺"
+    class: smg
+    damage: 22
+    rpm: 880
+    mag: 35
+    reserve: 140
+    max_reserve: 210
+    penetration: 22
+    headshot_mult: 2.8
+    recoil_v: 0.62
+    recoil_h: 0.66
+    recoil_recovery: 9.0
+    spread_base: 0.70
+    spread_move: 1.55
+    spread_add_per_shot: 0.17
+    spread_max: 3.6
+    spread_recovery: 9.5
+    move_penalty: 0.72
+    reload_tactical: 1.75
+    reload_empty: 2.20
+    ads_time: 0.12
+    deploy_time: 0.42
+    fire_mode: auto
+    tracer_every: 3
+    muzzle_flash_scale: 0.8
+    falloff:
+      - {dist: 14, mult: 1.0}
+      - {dist: 30, mult: 0.72}
+      - {dist: 50, mult: 0.52}
+    sound_set: smg
+
+# ----------------------------- 副武器 SECONDARY -----------------------------
+secondary:
+
+  PX-11 短匕 / PISTOL-X11:
+    slot: secondary
+    display_name: "PX-11 短匕"
+    class: pistol
+    damage: 27
+    rpm: 380
+    mag: 13
+    reserve: 52
+    max_reserve: 78
+    penetration: 18
+    headshot_mult: 3.0
+    recoil_v: 0.95
+    recoil_h: 0.35
+    recoil_recovery: 8.5
+    spread_base: 0.55
+    spread_move: 2.00
+    spread_add_per_shot: 0.42
+    spread_max: 3.4
+    spread_recovery: 9.0
+    move_penalty: 0.85
+    reload_tactical: 1.55
+    reload_empty: 1.95
+    ads_time: 0.11
+    deploy_time: 0.32
+    fire_mode: semi
+    tracer_every: 3
+    muzzle_flash_scale: 0.7
+    falloff:
+      - {dist: 16, mult: 1.0}
+      - {dist: 34, mult: 0.68}
+    sound_set: pistol
+
+  RVP-6 双牙 / RAPTOR-6:
+    slot: secondary
+    display_name: "RVP-6 双牙"
+    class: revolver
+    damage: 54
+    rpm: 165
+    mag: 6
+    reserve: 30
+    max_reserve: 42
+    penetration: 40
+    headshot_mult: 2.9
+    recoil_v: 2.60
+    recoil_h: 0.72
+    recoil_recovery: 5.0
+    spread_base: 0.40
+    spread_move: 2.60
+    spread_add_per_shot: 0.90
+    spread_max: 4.6
+    spread_recovery: 5.5
+    move_penalty: 1.10
+    reload_tactical: 2.40
+    reload_empty: 2.90
+    ads_time: 0.14
+    deploy_time: 0.36
+    fire_mode: semi
+    tracer_every: 1
+    muzzle_flash_scale: 1.2
+    falloff:
+      - {dist: 22, mult: 1.0}
+      - {dist: 45, mult: 0.80}
+    sound_set: revolver
+
+# ----------------------------- 近战 MELEE -----------------------------
+melee:
+
+  BR-3 断齿 / BREAKEDGE-3:
+    slot: melee
+    display_name: "BR-3 断齿"
+    class: blade
+    damage: 58
+    headshot_mult: 2.0
+    range: 2.1
+    swing_time: 0.30
+    cooldown: 0.58
+    deploy_time: 0.30
+    backstab_mult: 2.4
+    penetration: 0
+    sound_set: melee_blade
+
+  KG-8 撬棍 / KROWBAR-8:
+    slot: melee
+    display_name: "KG-8 撬棍"
+    class: blunt
+    damage: 72
+    headshot_mult: 1.6
+    range: 2.3
+    swing_time: 0.42
+    cooldown: 0.80
+    deploy_time: 0.34
+    backstab_mult: 2.0
+    penetration: 0
+    sound_set: melee_blunt
+
+# ----------------------------- 投掷物 THROWABLE -----------------------------
+throwable:
+
+  FRAG-M7 碎霜 / FROSTBIT-M7:
+    slot: throwable
+    display_name: "FRAG-M7 碎霜"
+    class: frag
+    damage_max: 128.0
+    damage_min: 18.0
+    radius: 4.6
+    fuse: 1.9
+    grenades_per_round: 2
+    throw_speed: 1.0
+    penalty_teammate: 0.35
+    sound_set: grenade_frag
+
+  SMK-4 幕障 / VEILSMOKE-4:
+    slot: throwable
+    display_name: "SMK-4 幕障"
+    class: smoke
+    damage_max: 0.0
+    damage_min: 0.0
+    radius: 4.2
+    fuse: 1.4
+    smoke_duration: 17.0
+    smoke_grow_time: 1.6
+    smoke_fade_time: 2.6
+    grenades_per_round: 1
+    throw_speed: 1.0
+    penalty_teammate: 0.0
+    sound_set: grenade_smoke

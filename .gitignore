@@ -1,0 +1,84 @@
+# =============================================================================
+# 铁流行动 / IRONFLOW PROTOCOL — .gitignore
+#
+# 原则: 仓库只存"源码 + 数据表 + 地图 + 文档 + 脚本"。
+#       引擎/SDK/工具链/构建产物/大二进制一律不入库。
+#       (tools/ 实测 1.2GB, 全部排除 —— GitHub 单文件上限 100MB,
+#        整仓超过 1GB 会被警告并要求拆分)
+# =============================================================================
+
+# ---------- 工具链 (本地依赖, 体积巨大, 可重新下载) ----------
+tools/
+
+# ---------- 构建产物 ----------
+.build/
+obj/
+bin/
+*.user
+*.suo
+
+# ---------- Godot ----------
+# 导入缓存: 打开工程时自动重建
+.godot/
+# Godot 4 的导出模板与本地导出预设
+export.cfg
+export_presets.cfg
+*.translation
+
+# Godot 导入产物 (.import 是文本清单, 需要入库; 只有 .import 对应的
+# 二进制导入结果在 .godot/ 里, 已被上面排除)
+
+# ---------- 依赖 ----------
+node_modules/
+.npm/
+yarn-error.log*
+package-lock.json
+
+# ---------- 大二进制素材 (不入库, 用 EXTERNAL_ASSETS.md 登记链接) ----------
+# 3D 模型导出产物: 需要时按 assets/EXTERNAL_ASSETS.md 的链接重新生成/下载
+assets/models/**/*.glb
+assets/models/**/*.fbx
+assets/blender/**/*.blend1
+*.blend1
+# 备份文件
+*.bak
+*.tmp
+*~
+
+# ---------- 日志 / 临时 ----------
+*.log
+logs/
+tmp/
+temp/
+crash_report*/
+*.dmp
+
+# ---------- 凭证 (绝不入库) ----------
+# Token 只写在本地 .git/config 的 remote URL 或环境变量里, 绝不进版本库
+.env
+.env.*
+*.token
+.token
+secrets.*
+credentials*
+github_token*
+git-credentials
+
+# ---------- 编辑器 / 系统 ----------
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+# ---------- 本地备份 (绝不入库) ----------
+.git_sha1_backup/
+*_backup/
+*.backup/

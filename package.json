@@ -1,0 +1,18 @@
+{
+  "name": "ironflow-protocol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "铁流行动 / IRONFLOW PROTOCOL — 原创竞技 FPS 原型 (Godot 4.8 + C#)",
+  "scripts": {
+    "build": "dotnet build ironflow.csproj -c Debug",
+    "release": "dotnet build ironflow.csproj -c Release",
+    "play": "tools/godot/Godot_v4.8-stable_mono_win64.exe --path .",
+    "editor": "tools/godot/Godot_v4.8-stable_mono_win64.exe --path --editor .",
+    "ts:check": "tools/node/node_modules/.bin/tsc --noEmit -p tools/tscheck/tsconfig.json",
+    "fetch:textures": "python -I scripts/fetch_textures.py",
+    "smoke": "tools/godot/Godot_v4.8-stable_win64.exe --headless --path . --scene scenes/smoke_test.tscn"
+  },
+  "engines": {
+    "godot": "4.8"
+  }
+}

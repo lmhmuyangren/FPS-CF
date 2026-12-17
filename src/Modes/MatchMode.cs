@@ -1,0 +1,671 @@
+using Godot;
+using IronFlow.Combat;
+using IronFlow.Core;
+using IronFlow.Game;
+using System;
+using System.Collections.Generic;
+
+namespace IronFlow.Modes
+{
+    /// <summary>
+    /// 模式基类 —— 团队竞技与爆破模式共同的骨架。
+    ///
+    /// <para>设计约束:</para>
+    /// <list type="bullet">
+    /// <item>模式**不持有任何地图/状态副本**: 比分、倒计时、阶段文案、C4 全部写进注入的
+    /// <see cref="RuntimeState"/>, 这样雷达 / 战术大地图 / HUD 读的是同一个对象,
+    /// 不会出现"雷达一个比分、HUD 另一个比分"。</item>
+    /// <item>装配层 (<see cref="MatchRunner"/>) 只调 <c>Attach / Start / Tick</c>,
+    /// 因此单位注册必须由本类**自己从场景组里发现** —— Start() 时单位还没生成,
+    /// 所以发现逻辑放在 Tick 的低频重扫里, 见 <see cref="ReconcileUnits"/>。</item>
+    /// <item>所有时间/分值常量来自 <see cref="GameConfig"/> (data/config_global.yaml),
+    /// 本文件不出现"魔数分值"。</item>
+    /// </list>
+    /// </summary>
+    public abstract partial class MatchMode : Node
+    {
+        // ==================================================================
+        //  身份
+        // ==================================================================
+
+        /// <summary>模式 id, 与主菜单/地图 yaml 的 mode 标识一致。</summary>
+        public virtual string ModeId => _modeId;
+        protected string _modeId = "team_deathmatch";
+
+        /// <summary>模式展示名 (HUD 顶栏 / 日志用)。</summary>
+        public virtual string DisplayName => _displayName;
+        protected string _displayName = "对局";
+
+        // ==================================================================
+        //  注入的数据源
+        // ==================================================================
+
+        /// <summary>共享运行时状态 (雷达/大地图/HUD 的唯一数据源)。</summary>
+        protected RuntimeState State { get; private set; } = new();
+
+        /// <summary>当前地图 (出生点 / 包点 / 地面高度都从这里取)。</summary>
+        protected MapData? Map { get; private set; }
+
+        /// <summary>全局配置。Config 载入失败时用带默认值的空配置兜底, 避免 NullReference。</summary>
+        protected GameConfig Cfg { get; private set; } = new();
+
+        /// <summary>事件总线。GameSession 缺失时退化为本地总线 (只影响播报, 不影响规则)。</summary>
+        protected EventBus Bus { get; private set; } = new();
+
+        /// <summary>本局累计模拟时间 (秒)。所有"多少秒前"的比较都基于它, 不用墙钟。</summary>
+        protected float SimTime { get; private set; }
+
+        /// <summary>受确定性种子控制的随机源 (换边、包点选择要可复现)。</summary>
+        protected System.Random Rng { get; private set; } = new(0x1F10);
+
+        /// <summary>对局是否已结束。结束后 <see cref="Tick"/> 仍会被调用 (装配层要重载场景)。</summary>
+        public bool MatchOver { get; protected set; }
+
+        /// <summary>对局结束回调。装配层订阅它做播报与场景重载。</summary>
+        public event Action<MatchOutcome>? OnMatchEnd;
+
+        // ==================================================================
+        //  单位注册表
+        // ==================================================================
+
+        private readonly List<UnitBody> _units = new();
+        private readonly Dictionary<int, UnitBody> _byId = new();
+
+        /// <summary>已登记的全部单位 (玩家 + 机器人)。</summary>
+        public IReadOnlyList<UnitBody> Units => _units;
+
+        /// <summary>距上次重扫场景组的时间 (秒)。重扫频率见 <see cref="ReconcileInterval"/>。</summary>
+        private float _reconcileTimer;
+
+        /// <summary>重扫间隔。装配层 Start() 早于单位生成, 必须靠重扫补登记。</summary>
+        private const float ReconcileInterval = 0.25f;
+
+        /// <summary>场景组名 —— 与 <see cref="Ballistics.GroupUnits"/> 一致。</summary>
+        private const string UnitsGroupName = "units";
+
+        // ==================================================================
+        //  装配 (由 MatchRunner 调用)
+        // ==================================================================
+
+        /// <summary>
+        /// 注入共享数据源。必须在 <see cref="Start"/> 之前调用。
+        /// </summary>
+        /// <param name="state">雷达/大地图/HUD 共用的运行时状态。</param>
+        /// <param name="map">当前地图数据 (可为 null, 此时禁用出生点与包点相关逻辑)。</param>
+        /// <param name="cfg">全局配置 (可为 null, 此时用默认值)。</param>
+        public void Attach(RuntimeState state, MapData map, GameConfig cfg)
+        {
+            State = state ?? new RuntimeState();
+            Map = map;
+            Cfg = cfg ?? new GameConfig();
+
+            var session = GameSession.Instance;
+            Bus = session != null ? session.Bus : new EventBus();
+            if (session == null)
+                GD.PrintErr("[Mode] GameSession 缺失, 事件走本地总线 (播报不会被 UI 收到)");
+
+            _modeId = ModeIdOf(cfg, map);
+            _displayName = DisplayNameOf();
+
+            // 比分与模式标识是"全局唯一数据源"的入口, 在这里归零,
+            // 保证 HUD/雷达第一次读到就是干净状态。
+            State.Scores[0] = 0;
+            State.Scores[1] = 0;
+            State.ModeId = _modeId;
+            State.MatchPhaseText = "";
+            State.Bomb = new BombIntel();
+        }
+
+        /// <summary>模式 id 的推导: 优先按地图声明的 supported_modes 与配置反查。</summary>
+        private string ModeIdOf(GameConfig cfg, MapData map)
+        {
+            // 装配层已经在构造本实例时就确定了模式 (new TeamDeathmatch / new Demolition),
+            // 派生类通过覆写 ModeId 给出; 这里只做"地图不支持时打警告"。
+            if (map != null && map.SupportedModes != null && map.SupportedModes.Length > 0)
+            {
+                bool ok = false;
+                foreach (var m in map.SupportedModes)
+                    if (string.Equals(m, ModeId, StringComparison.OrdinalIgnoreCase)) { ok = true; break; }
+                if (!ok)
+                    GD.PrintErr($"[Mode] 地图 {map.Id} 未声明支持模式 {ModeId}, 仍按 {ModeId} 运行");
+            }
+            _ = cfg;
+            return ModeId;
+        }
+
+        /// <summary>启动对局。派生类覆写 <see cref="OnStart"/> 做各自的初始化。</summary>
+        public void Start()
+        {
+            SimTime = 0f;
+            MatchOver = false;
+            _reconcileTimer = 0f;
+            OnStart();
+            GD.Print($"[Mode] 启动 {DisplayName} ({ModeId})");
+        }
+
+        /// <summary>派生类的启动钩子。</summary>
+        protected abstract void OnStart();
+
+        /// <summary>
+        /// 每帧推进。装配层无条件调用 (即使 MatchOver), 因此这里必须先判结束再分发。
+        /// </summary>
+        public void Tick(float delta)
+        {
+            if (delta < 0f || float.IsNaN(delta)) return;
+            // 单帧上限 0.1s: 掉帧/切后台时不要一次推进好几秒, 否则倒计时会跳过阶段。
+            float dt = delta > 0.1f ? 0.1f : delta;
+
+            SimTime += dt;
+            ReconcileUnits(dt);
+
+            if (MatchOver) return;
+            OnTick(dt);
+        }
+
+        /// <summary>派生类的每帧钩子。</summary>
+        protected abstract void OnTick(float delta);
+
+        // ==================================================================
+        //  单位注册
+        // ==================================================================
+
+        /// <summary>登记一个单位 (幂等)。同时挂上"受击"监听, 供脱战回血与目标物打断使用。</summary>
+        public void RegisterUnit(UnitBody u)
+        {
+            if (u == null) return;
+            if (_byId.ContainsKey(u.UnitId) && _byId[u.UnitId] == u) return;
+
+            // 同一 id 被换掉: 先摘掉旧的
+            if (_byId.TryGetValue(u.UnitId, out var old) && old != null && old != u)
+                UnregisterUnit(old);
+
+            _byId[u.UnitId] = u;
+            _units.Add(u);
+
+            // intel 一定存在 (MatchRunner 已建), GetOrCreate 只是兜底
+            var intel = State.GetOrCreate(u.UnitId);
+            intel.Id = u.UnitId;
+            if (string.IsNullOrEmpty(intel.Name)) intel.Name = u.DisplayName;
+            intel.Team = u.Team;
+            intel.IsLocal = u.IsLocalController;
+            if (u.Intel == null) u.Intel = intel;
+
+            u.Damaged += OnUnitDamagedEvent;
+            u.Died += OnUnitDied;
+
+            OnUnitRegistered(u);
+        }
+
+        /// <summary>注销一个单位 (单位被释放时调用)。</summary>
+        public void UnregisterUnit(UnitBody u)
+        {
+            if (u == null) return;
+            u.Damaged -= OnUnitDamagedEvent;
+            u.Died -= OnUnitDied;
+
+            _units.Remove(u);
+            if (_byId.TryGetValue(u.UnitId, out var cur) && cur == u)
+                _byId.Remove(u.UnitId);
+
+            OnUnitUnregistered(u);
+        }
+
+        /// <summary>派生类钩子: 新单位入册。</summary>
+        protected virtual void OnUnitRegistered(UnitBody u) { }
+
+        /// <summary>派生类钩子: 单位离册。</summary>
+        protected virtual void OnUnitUnregistered(UnitBody u) { }
+
+        /// <summary>
+        /// 单位受伤。
+        /// <para><c>UnitBody.Damaged</c> 的签名是 (amount, headshot) —— **不带 sender**,
+        /// 所以无法从回调本身知道是谁在挨打。归属由伤害管线在结算时通过
+        /// <see cref="NoteDamage"/> 显式给出 (它同时握着 attacker 与 victim)。</para>
+        /// <para>这里给派生类留一个"任意单位受伤"的钩子 (爆破模式用它打断下包/拆包),
+        /// 基类默认什么都不做 —— 计时存储走 <see cref="NoteDamage"/>。</para>
+        /// </summary>
+        protected virtual void OnUnitDamagedEvent(float amount, bool headshot)
+        {
+            _ = amount; _ = headshot;
+        }
+
+        /// <summary>单位死亡。派生类用它做"全歼判定"与爆破回合判定。</summary>
+        protected virtual void OnUnitDied(UnitBody u)
+        {
+            var intel = State.GetOrCreate(u.UnitId);
+            if (intel.DiedAt < 0f) intel.DiedAt = SimTime;
+            ClearObjectiveFlags(intel);
+            OnDeath(u);
+        }
+
+        /// <summary>派生类钩子: 单位死亡。</summary>
+        protected virtual void OnDeath(UnitBody u) { }
+
+        /// <summary>清掉 intel 上的目标物标记 (死亡/复活都要清)。</summary>
+        protected static void ClearObjectiveFlags(UnitIntel intel)
+        {
+            intel.PerformingObjective = false;
+            intel.ObjectiveProgress01 = 0f;
+            intel.ObjectiveKind = ObjectiveKind.None;
+            intel.CarriesBomb = false;
+        }
+
+        // ------------------------------------------------------------------
+        //  最近受伤时刻 (脱战回血用)
+        // ------------------------------------------------------------------
+
+        private readonly Dictionary<int, float> _lastDamageAt = new();
+
+        /// <summary>
+        /// 记录一次受伤时刻。由于 <c>UnitBody.Damaged</c> 不带 sender,
+        /// 受伤归属由**伤害管线** (它知道 attacker/victim) 或本方法显式调用提供。
+        /// 团队竞技的脱战回血依赖它。
+        /// </summary>
+        public void NoteDamage(int unitId, float amount)
+        {
+            if (amount <= 0f) return;
+            _lastDamageAt[unitId] = SimTime;
+        }
+
+        /// <summary>该单位最近一次受伤的时刻 (秒)。从未受伤返回 -1。</summary>
+        public float LastDamageAt(int unitId)
+            => _lastDamageAt.TryGetValue(unitId, out var t) ? t : -1f;
+
+        /// <summary>
+        /// 脱战回血: 距上次受伤超过 <c>player.health_regen_delay</c> 后,
+        /// 按 <c>player.health_regen_rate</c> 每秒回复。返回 true 表示本次回复了生命。
+        /// </summary>
+        protected bool ApplyRegen(UnitBody u, float dt)
+        {
+            if (u == null || u.State != UnitState.Alive) return false;
+            if (u.Health >= u.MaxHealth) return false;
+
+            float last = LastDamageAt(u.UnitId);
+            if (last < 0f) last = -Cfg.Player.HealthRegenDelay;   // 开局即视为"已脱战"
+            if (SimTime - last < Cfg.Player.HealthRegenDelay) return false;
+
+            float before = u.Health;
+            u.SetHealth(before + Cfg.Player.HealthRegenRate * dt);
+            return u.Health > before;
+        }
+
+        // ==================================================================
+        //  单位发现 (装配层顺序问题的兜底)
+        // ==================================================================
+
+        /// <summary>
+        /// 低频重扫场景组 <c>units</c>, 把新出现的单位登记进来。
+        /// <para>为什么需要: <see cref="MatchRunner"/> 在 <c>SetupMode</c> 里就调了
+        /// <see cref="Start"/>, 而单位是在那之后才 Instantiate 的。
+        /// 如果只靠装配层显式 RegisterUnit, 模式开局会一个单位都看不到。</para>
+        /// </summary>
+        private void ReconcileUnits(float dt)
+        {
+            _reconcileTimer += dt;
+            if (_reconcileTimer < ReconcileInterval) return;
+            _reconcileTimer = 0f;
+
+            var tree = GetTree();
+            if (tree == null) return;
+
+            Godot.Collections.Array nodes = tree.GetNodesInGroup(UnitsGroupName);
+            if (nodes == null) return;
+
+            foreach (Node n in nodes)
+            {
+                if (n is not UnitBody body) continue;
+                if (_byId.ContainsKey(body.UnitId) && _byId[body.UnitId] == body) continue;
+                RegisterUnit(body);
+            }
+        }
+
+        // ==================================================================
+        //  查询辅助
+        // ==================================================================
+
+        /// <summary>按 id 取单位体。找不到返回 null。</summary>
+        public UnitBody? UnitById(int id)
+            => _byId.TryGetValue(id, out var u) ? u : null;
+
+        /// <summary>按 id 取 intel。找不到返回 null。</summary>
+        public UnitIntel? IntelById(int id)
+            => State.Units.TryGetValue(id, out var i) ? i : null;
+
+        /// <summary>本地玩家对应的单位体。未找到返回 null。</summary>
+        public UnitBody? LocalUnit
+        {
+            get
+            {
+                int id = State.LocalUnitId;
+                if (id >= 0 && _byId.TryGetValue(id, out var u)) return u;
+                foreach (var u in _units)
+                    if (u.IsLocalController) return u;
+                return null;
+                }
+        }
+
+        /// <summary>某队存活人数。</summary>
+        public int AliveCount(Team team)
+        {
+            int n = 0;
+            foreach (var u in _units)
+                if (u.Team == team && u.State == UnitState.Alive) n++;
+            return n;
+        }
+
+        /// <summary>某队总人数。</summary>
+        public int TeamCount(Team team)
+        {
+            int n = 0;
+            foreach (var u in _units)
+                if (u.Team == team) n++;
+            return n;
+        }
+
+        /// <summary>对手队伍。</summary>
+        public static Team Opposite(Team t) => t switch
+        {
+            Team.Red => Team.Blue,
+            Team.Blue => Team.Red,
+            _ => Team.None,
+        };
+
+        /// <summary>该队比分 (写入 <see cref="RuntimeState.Scores"/>, 索引 0=红 1=蓝)。</summary>
+        public int ScoreOf(Team t) => ScoreIndex(t) >= 0 ? State.Scores[ScoreIndex(t)] : 0;
+
+        /// <summary>给某队加分, 返回加分后的比分。</summary>
+        public int AddScore(Team t, int points)
+        {
+            int i = ScoreIndex(t);
+            if (i < 0 || points == 0) return 0;
+            State.Scores[i] += points;
+            return State.Scores[i];
+        }
+
+        /// <summary>Team -> Scores 数组下标。</summary>
+        public static int ScoreIndex(Team t) => t switch
+        {
+            Team.Red => 0,
+            Team.Blue => 1,
+            _ => -1,
+        };
+
+        /// <summary>设置倒计时并同步到 <see cref="RuntimeState.MatchTimeRemaining"/>。</summary>
+        protected void SetTimeRemaining(float seconds)
+        {
+            State.MatchTimeRemaining = seconds < 0f ? 0f : seconds;
+        }
+
+        /// <summary>设置阶段文案并同步到 <see cref="RuntimeState.MatchPhaseText"/>。</summary>
+        protected void SetPhaseText(string text)
+        {
+            State.MatchPhaseText = text ?? "";
+        }
+
+        /// <summary>发一条击杀播报 (UI 的 KillFeed 订阅 <c>Bus.Feed</c>)。</summary>
+        protected void PublishFeed(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return;
+            Bus.PublishFeed(message);
+        }
+
+        /// <summary>击杀播报文本: 攻击者 武器 受害者 [爆头]。</summary>
+        protected string FeedLine(UnitBody? attacker, UnitBody victim, string weaponId, bool headshot)
+        {
+            string a = attacker != null && !string.IsNullOrEmpty(attacker.DisplayName)
+                ? attacker.DisplayName
+                : (attacker != null ? $"#{attacker.UnitId}" : "环境");
+            string v = victim != null && !string.IsNullOrEmpty(victim.DisplayName)
+                ? victim.DisplayName
+                : (victim != null ? $"#{victim.UnitId}" : "?");
+            string w = string.IsNullOrEmpty(weaponId) ? "近战" : weaponId;
+            return $"{a}  ▸ {w} ▸  {v}{(headshot ? "  ◈爆头" : "")}";
+        }
+
+        /// <summary>击杀播报文本 (只有 id 的版本, 给机器人互杀用)。</summary>
+        protected string FeedLineById(int attackerId, int victimId, string weaponId, bool headshot)
+        {
+            return FeedLine(UnitById(attackerId), UnitById(victimId), weaponId, headshot);
+        }
+
+        // ==================================================================
+        //  结束对局
+        // ==================================================================
+
+        /// <summary>
+        /// 结束对局 (幂等)。写入最终比分、发布 <see cref="MatchEndEvent"/>、触发 <see cref="OnMatchEnd"/>。
+        /// </summary>
+        protected void EndMatch(Team winner, OutcomeReason reason)
+        {
+            if (MatchOver) return;
+            MatchOver = true;
+
+            // 平局统一表达为 Team.None, 结算层不再各自解释
+            if (reason == OutcomeReason.Draw) winner = Team.None;
+
+            var outcome = new MatchOutcome(winner, reason,
+                State.Scores[0], State.Scores[1], RoundsPlayed, ModeId);
+
+            SetPhaseText(outcome.DescribeWinner());
+            SetTimeRemaining(0f);
+
+            Bus.Publish(new MatchEndEvent
+            {
+                Winner = winner,
+                Reason = reason.ToString(),
+                RedScore = State.Scores[0],
+                BlueScore = State.Scores[1],
+            });
+
+            GD.Print($"[Mode] {outcome}");
+            OnMatchEnd?.Invoke(outcome);
+        }
+
+        /// <summary>已进行的回合数。团队竞技恒为 1, 爆破模式由派生类累加。</summary>
+        protected int RoundsPlayed { get; set; } = 1;
+
+        // ==================================================================
+        //  出生点选择
+        // ==================================================================
+
+        /// <summary>
+        /// 给某队挑一个复活点: **距已知敌人最远**的那个。
+        /// <para>敌人位置从 <see cref="State"/> 的 intel 读 (与雷达同源), 只统计存活单位。
+        /// 这里不做"该敌人是否被我方发现"的过滤 —— 出生点选择不是绘制行为,
+        /// 用它挑点不会给玩家任何屏幕上的敌情信息, 但能显著减少"出生即被架"。</para>
+        /// </summary>
+        protected Vector3 ChooseSpawn(Team team, Vector3? avoidNear = null)
+        {
+            var map = Map;
+            var fallback = new Vector3(0f, 0f, 0f);
+            if (map == null) return fallback;
+
+            List<Vector2> points = map.SpawnPoints(team);
+            if (points == null || points.Count == 0)
+            {
+                // 地图没给该队出生点: 退到安全区中心
+                Rect2 safe = map.SafeZone(team);
+                if (safe.Size.LengthSquared() > 1e-4f)
+                {
+                    Vector2 c = safe.GetCenter();
+                    return GroundToWorld(c);
+                }
+                GD.PrintErr($"[Mode] 地图 {map.Id} 没有 {team} 队出生点, 复活点回退到原点");
+                return fallback;
+            }
+
+            if (points.Count == 1)
+                return GroundToWorld(points[0]);
+
+            float bestScore = float.NegativeInfinity;
+            Vector2 best = points[0];
+
+            foreach (var p in points)
+            {
+                float nearest = NearestEnemyDistanceTopDown(team, p);
+                // 离敌人越远越好; 再用"离地图中心适中"做次级偏好, 避免大家都挤在角落
+                float centerBias = -Vector2.Distance(p, map.Bounds.GetCenter()) * 0.05f;
+                float score = nearest * 1f + centerBias;
+
+                if (avoidNear.HasValue)
+                {
+                    // 同一队同时复活多点时, 互相拉开一点距离, 避免叠在一起
+                    float d = TopDownDistance(p, MapData.WorldToTopDown(avoidNear.Value));
+                    if (d < 3f) score -= (3f - d) * 4f;
+                }
+
+                if (score > bestScore) { bestScore = score; best = p; }
+            }
+
+            return GroundToWorld(best);
+        }
+
+        /// <summary>该俯视点到最近存活敌人的距离 (米)。无敌人时返回一个很大的数。</summary>
+        private float NearestEnemyDistanceTopDown(Team team, Vector2 p)
+        {
+            float nearest = 9999f;
+            Team foe = Opposite(team);
+
+            foreach (var kv in State.Units)
+            {
+                var i = kv.Value;
+                if (i == null || i.Team != foe) continue;
+                if (i.State != UnitState.Alive) continue;
+                float d = TopDownDistance(p, new Vector2(i.PosX, i.PosZ));
+                if (d < nearest) nearest = d;
+            }
+
+            return nearest;
+        }
+
+        /// <summary>俯视坐标之间的欧氏距离 (地图单位 = 米)。</summary>
+        protected static float TopDownDistance(Vector2 a, Vector2 b) => (a - b).Length();
+
+        /// <summary>
+        /// 俯视坐标 -> 世界坐标, 高度取该点所在地面的顶面高度。
+        /// 不直接写死 0, 是因为地图上有 1.35m 的高台与 1.6m 的壁龛。
+        /// </summary>
+        protected Vector3 GroundToWorld(Vector2 topDown)
+        {
+            float top = FloorHeightAt(topDown);
+            return MapData.TopDownToWorld(topDown.X, topDown.Y, top + SpawnHover);
+        }
+
+        /// <summary>复活时在地面之上留的余量, 防止胶囊嵌进地面被弹飞。</summary>
+        private const float SpawnHover = 0.12f;
+
+        /// <summary>某俯视点的地面高度。没有覆盖地面时返回 0。</summary>
+        protected float FloorHeightAt(Vector2 topDown)
+        {
+            var map = Map;
+            if (map == null) return 0f;
+
+            float best = 0f;
+            bool found = false;
+            foreach (var f in map.Floors)
+            {
+                if (f == null) continue;
+                if (!f.Rect.HasPoint(topDown)) continue;
+                if (!found || f.Top > best) { best = f.Top; found = true; }
+            }
+            return found ? best : 0f;
+        }
+
+        /// <summary>朝地图中心的方向角 (弧度, 0 = +X)。复活朝向用。</summary>
+        protected float YawTowardMapCenter(Vector3 worldPos)
+        {
+            var map = Map;
+            if (map == null) return 0f;
+            Vector2 c = map.Bounds.GetCenter();
+            Vector2 to = c - MapData.WorldToTopDown(worldPos);
+            if (to.LengthSquared() < 1e-4f) return 0f;
+            // 俯视 (x,y) -> 世界 (x, -z): yaw = atan2(-dy, dx)
+            return MathF.Atan2(-to.Y, to.X);
+        }
+
+        /// <summary>复活一个单位: 挑点 -> 设位置/满血 -> 清目标物标记 -> 重置受伤记录。
+        /// 返回实际使用的世界坐标 (给特效/播报用)。</summary>
+        protected Vector3 RespawnUnit(UnitBody u, Vector3? avoidNear = null)
+        {
+            if (u == null) return Vector3.Zero;
+
+            Vector3 pos = ChooseSpawn(u.Team, avoidNear);
+            float yaw = YawTowardMapCenter(pos);
+            u.Respawn(pos, yaw);
+
+            var intel = State.GetOrCreate(u.UnitId);
+            ClearObjectiveFlags(intel);
+            intel.DiedAt = -1f;
+            intel.Reloading = false;
+            intel.Yaw = yaw;
+            _lastDamageAt.Remove(u.UnitId);
+
+            // 本地玩家的镜头必须跟着身体转, 否则会出现"身体朝前、画面朝后"。
+            // 走 Godot 的 call 机制找 PlayerController, 避免模式模块硬依赖具体控制器类型。
+            if (u.IsLocalController)
+                TryCallRespawnOnController(u, pos, yaw);
+
+            OnRespawned(u, pos);
+            return pos;
+        }
+
+        /// <summary>
+        /// 通知本地控制器执行复活 (重置武器/相机)。
+        /// 找不到控制器节点时打警告而不是静默失败 —— 这属于装配缺失, 必须能被发现。
+        /// </summary>
+        private void TryCallRespawnOnController(UnitBody u, Vector3 pos, float yaw)
+        {
+            Node? ctrl = FindNodeByPartialName(u, "PlayerController")
+                         ?? FindNodeByPartialName(u.GetParent(), "PlayerController");
+            if (ctrl == null)
+            {
+                GD.PrintErr($"[Mode] 本地单位 {u.UnitId} 复活, 但没找到 PlayerController 节点, 相机/武器未重置");
+                return;
+            }
+            if (!ctrl.HasMethod("Respawn"))
+            {
+                GD.PrintErr($"[Mode] {ctrl.Name} 没有 Respawn(Vector3, float) 方法, 无法重置本地控制器");
+                return;
+            }
+
+            ctrl.Call("Respawn", pos, yaw);
+        }
+
+        /// <summary>在节点子树里按名字片段找第一个匹配节点 (深度优先)。</summary>
+        private static Node? FindNodeByPartialName(Node? root, string partialName)
+        {
+            if (root == null) return null;
+            foreach (Node child in root.GetChildren())
+            {
+                if (child == null) continue;
+                string n = child.Name.ToString();
+                if (n.Contains(partialName)) return child;
+                Node? deeper = FindNodeByPartialName(child, partialName);
+                if (deeper != null) return deeper;
+            }
+            return null;
+        }
+
+        /// <summary>派生类钩子: 单位已复活。</summary>
+        protected virtual void OnRespawned(UnitBody u, Vector3 worldPos) { }
+
+        // ==================================================================
+        //  展示名
+        // ==================================================================
+
+        /// <summary>派生类给出中文展示名。</summary>
+        protected abstract string DisplayNameOf();
+
+        /// <summary>队伍展示名 (data/config_global.yaml 的 teams 段, 缺省用内置原创名)。</summary>
+        protected string TeamLabel(Team t)
+        {
+            var map = Cfg.Teams;
+            if (map != null)
+            {
+                if (t == Team.Red && map.ContainsKey("red")) return map["red"];
+                if (t == Team.Blue && map.ContainsKey("blue")) return map["blue"];
+            }
+            return t == Team.Red ? "赤焰" : (t == Team.Blue ? "苍流" : "中立");
+        }
+    }
+}

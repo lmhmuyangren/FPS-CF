@@ -1,0 +1,1070 @@
+using Godot;
+using IronFlow.Combat;
+using IronFlow.Core;
+using System;
+using System.Collections.Generic;
+
+namespace IronFlow.AI
+{
+    /// <summary>导航图上的一条边 (含高度差与坡度惩罚)。</summary>
+    public readonly struct NavEdge
+    {
+        /// <summary>目标节点在 <see cref="BotNavigator.Nodes"/> 中的下标。</summary>
+        public readonly int ToIndex;
+        /// <summary>通行代价 (米 + 坡度惩罚)。</summary>
+        public readonly float Cost;
+
+        public NavEdge(int toIndex, float cost)
+        {
+            ToIndex = toIndex;
+            Cost = cost;
+        }
+    }
+
+    /// <summary>
+    /// 由 <see cref="MapData.NavNodes"/> 构建的 waypoint 图 + A* 寻路 + 局部避让。
+    ///
+    /// <para>建图策略: 初始化时对每一对节点做"直连可行性"检查 ——
+    /// 先用 <see cref="MapData.SolidAtTopDown"/> 在俯视平面上按固定步长采样 (便宜),
+    /// 再对通过采样的候选边做一次世界几何射线 (准确, 但只在采样通过后才花这个钱)。
+    /// 结果缓存在 <see cref="_adjacency"/> 里, 每张地图只建一次。</para>
+    ///
+    /// <para>坐标系: <see cref="MapData"/> 用俯视 (x, y); 世界用 Godot (x, y, -z)。
+    /// 本类内部一律用**俯视 Vector2** 做寻路, 只在 <see cref="ToWorld"/> 时转换。</para>
+    /// </summary>
+    public sealed class BotNavigator
+    {
+        // ------------------------------------------------------------------
+        // 建图参数
+        // ------------------------------------------------------------------
+
+        /// <summary>两条 nav 节点之间允许直连的最大水平距离 (米)。</summary>
+        public float MaxLinkDistance = 22f;
+
+        /// <summary>单位半径 + 余量: 走廊中心离墙至少留这么远才算可走 (米)。</summary>
+        public float Clearance = 0.75f;
+
+        /// <summary>俯视采样的步长 (米)。越小越准越慢。</summary>
+        public float SampleStep = 0.6f;
+
+        /// <summary>
+        /// 可跨越的高度差 (米)。超过这个值就认为需要坡道/楼梯, 不能直连。
+        /// 地图上的坡道由 <see cref="MapBox.IsSlope"/> 描述, 会走单独的坡度检查。
+        /// </summary>
+        public float MaxStepHeight = 0.55f;
+
+        /// <summary>可接受的最大坡度 (tan)。0.9 ≈ 42°, 对应地图上的 ramp 楔形体。</summary>
+        public float MaxSlopeTan = 0.9f;
+
+        /// <summary>坡道代价倍率: 走坡比走平地累。</summary>
+        public float SlopeCostMultiplier = 1.35f;
+
+        /// <summary>是否在世界几何就绪时用物理射线复核每条候选边。</summary>
+        public bool UsePhysicsVerification = true;
+
+        // ------------------------------------------------------------------
+        // 运行时参数
+        // ------------------------------------------------------------------
+
+        /// <summary>卡住判定时长 (秒): 这么久没有接近目标就重新挑目标。</summary>
+        public float StuckTimeoutSec = 2.5f;
+
+        /// <summary>卡住判定的最小位移 (米)。</summary>
+        public float StuckDistanceEpsilon = 0.35f;
+
+        /// <summary>避让时与其他单位的期望间距 (米)。</summary>
+        public float AvoidanceRadius = 1.6f;
+
+        /// <summary>避让推力权重 (相对前进方向)。</summary>
+        public float AvoidanceWeight = 1.4f;
+
+        /// <summary>平移抖动幅度 (米/秒) —— 让 bots 不站成一条线。</summary>
+        public float StrafeJitter = 0.55f;
+
+        // ------------------------------------------------------------------
+        // 状态
+        // ------------------------------------------------------------------
+
+        private readonly MapData _map;
+        private readonly List<NavNode> _nodes = new();
+        private readonly List<List<NavEdge>> _adjacency = new();
+        private readonly List<Vector2> _nodeWorld = new();   // 每个节点的俯视坐标缓存
+
+        private bool _graphBuilt;
+        private bool _physicsVerified;
+        private UnitBody? _self;
+        private IReadOnlyList<UnitBody>? _peers;
+
+        /// <summary>
+        /// 可被其他导航器复用的"图模板"。图 (节点表 + 邻接表) 是只读的, 所以可以共享;
+        /// 路径/卡住检测/避让是每机器人可变状态, 绝不能共享。
+        /// </summary>
+        private BotNavigator? _graphTemplate;
+
+        // A* 复用缓冲 (避免每次寻路都分配)
+        private readonly List<float> _gScore = new();
+        private readonly List<int> _cameFrom = new();
+        private readonly List<byte> _closed = new();
+        private readonly List<int> _openHeap = new();
+        private readonly List<float> _openKey = new();
+
+        // 卡住检测
+        private Vector2 _stuckAnchor;
+        private float _stuckAnchorTime = -1f;
+        private float _lastProgressTime;
+        private Vector2 _lastPosition;
+        private float _lastReplanTime = -1f;
+
+        // 平移抖动
+        private float _strafePhase;
+        private int _strafeSign = 1;
+
+        /// <summary>地图数据 (提供 NavNodes / Boxes / SolidCells)。</summary>
+        public MapData Map => _map;
+
+        /// <summary>建好的节点表 (与 <see cref="MapData.NavNodes"/> 同序)。</summary>
+        public IReadOnlyList<NavNode> Nodes => _nodes;
+
+        /// <summary>邻接表 (下标 = <see cref="Nodes"/> 下标)。</summary>
+        public IReadOnlyList<List<NavEdge>> Adjacency => _adjacency;
+
+        /// <summary>图是否已建好。</summary>
+        public bool IsGraphBuilt => _graphBuilt;
+
+        /// <summary>
+        /// 当前导航目标 (世界坐标)。由 <see cref="BotBrain"/> 设置。
+        /// </summary>
+        public Vector3 GoalWorld { get; set; }
+
+        /// <summary>是否已到达目标。</summary>
+        public bool HasGoal { get; private set; }
+
+        /// <summary>当前路径 (世界坐标序列)。</summary>
+        public List<Vector3> PathWorld { get; } = new();
+
+        /// <summary>当前路径在俯视平面的等价物 (供调试绘制)。</summary>
+        public List<Vector2> PathTopDown { get; } = new();
+
+        /// <summary>路径索引 (指向 <see cref="PathWorld"/> 的下一个拐点)。</summary>
+        public int PathIndex { get; private set; }
+
+        /// <summary>被宿主注入的自身单位 (物理复核 + 避让用)。</summary>
+        public UnitBody? Self
+        {
+            get => _self;
+            set
+            {
+                _self = value;
+                _physicsVerified = false;   // 换了物理空间, 需要重新复核
+            }
+        }
+
+        /// <summary>被宿主注入的同场单位列表 (局部避让用)。</summary>
+        public IReadOnlyList<UnitBody>? Peers
+        {
+            get => _peers;
+            set => _peers = value;
+        }
+
+        public BotNavigator(MapData map)
+        {
+            _map = map ?? throw new ArgumentNullException(nameof(map));
+            foreach (var n in _map.NavNodes)
+            {
+                _nodes.Add(n);
+                _nodeWorld.Add(n.Pos);
+            }
+            _lastPosition = MapData.WorldToTopDown(Vector3.Zero);
+        }
+
+        // ------------------------------------------------------------------
+        // 每张地图的共享图缓存 —— N 个机器人不该各建一遍同样的图
+        // ------------------------------------------------------------------
+
+        private static readonly Dictionary<MapData, BotNavigator> Shared = new();
+
+        /// <summary>
+        /// 取得该地图的**共享图模板**。第一次调用时建图并缓存; 之后所有机器人都拿到同一个模板,
+        /// 因此 <see cref="BuildGraph"/> 的开销只付一次。
+        /// <para>用法: 每个机器人自己 new 一个 <see cref="BotNavigator"/>, 然后
+        /// <c>nav.AttachSharedGraph(BotNavigator.SharedGraphFor(map))</c>。
+        /// 图 (节点表 + 邻接表 + 地面高度) 是只读的所以可共享; 路径/卡住检测/避让这些
+        /// 每机器人可变状态留在各自实例里, 互不干扰。</para>
+        /// </summary>
+        public static BotNavigator SharedGraphFor(MapData map)
+        {
+            if (map == null) throw new ArgumentNullException(nameof(map));
+            lock (Shared)
+            {
+                if (Shared.TryGetValue(map, out var nav) && nav != null) return nav;
+                nav = new BotNavigator(map);
+                nav.BuildGraph(false);   // 栅格建图; 物理复核延后到有人注入 Self 时补做
+                Shared[map] = nav;
+                return nav;
+            }
+        }
+
+        /// <summary>清掉共享缓存 (换图时调用)。</summary>
+        public static void ClearSharedCache()
+        {
+            lock (Shared) Shared.Clear();
+        }
+
+        /// <summary>
+        /// 复用另一张已建好的图 (节点表 + 邻接表), 但保留自己的路径/卡住/避让状态。
+        /// <para>只在双方地图相同、且对方图已建好时生效; 否则静默返回 false,
+        /// 调用方仍可自己 <see cref="BuildGraph"/>。</para>
+        /// </summary>
+        public bool AttachSharedGraph(BotNavigator graph)
+        {
+            if (graph == null || ReferenceEquals(graph, this)) return false;
+            if (!ReferenceEquals(graph._map, _map)) return false;
+            if (!graph._graphBuilt) return false;
+
+            _nodes.Clear(); _nodes.AddRange(graph._nodes);
+            _nodeWorld.Clear(); _nodeWorld.AddRange(graph._nodeWorld);
+            _adjacency.Clear();
+            for (int i = 0; i < graph._adjacency.Count; i++)
+                _adjacency.Add(new List<NavEdge>(graph._adjacency[i]));
+
+            _graphTemplate = graph;
+            _graphBuilt = true;
+            // 物理复核状态跟随模板, 避免每个机器人重复打射线
+            _physicsVerified = graph._physicsVerified;
+            return true;
+        }
+
+        /// <summary>节点在 <see cref="Nodes"/> 中的下标; 找不到返回 -1。</summary>
+        public int NodeIndexOf(NavNode n) => _nodes.IndexOf(n);
+
+        // ------------------------------------------------------------------
+        // 建图
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 建立 waypoint 图。重复调用是安全的 (已建好则直接返回)。
+        /// </summary>
+        /// <param name="verifyWithPhysics">
+        /// 是否用世界几何射线复核候选边。第一次调用时若物理空间未就绪可传 false,
+        /// 之后 <see cref="EnsurePhysicsVerification"/> 会补做。
+        /// </param>
+        public void BuildGraph(bool verifyWithPhysics = true)
+        {
+            if (_graphBuilt) return;
+            _graphBuilt = true;
+
+            int n = _nodes.Count;
+            _adjacency.Clear();
+            for (int i = 0; i < n; i++) _adjacency.Add(new List<NavEdge>(8));
+
+            if (n == 0)
+            {
+                GD.PushWarning("[BotNavigator] 地图没有任何 nav 节点, AI 将无法寻路。");
+                return;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                Vector2 a = _nodeWorld[i];
+                for (int j = i + 1; j < n; j++)
+                {
+                    Vector2 b = _nodeWorld[j];
+                    Vector2 seg = b - a;
+                    float len = seg.Length();
+                    if (len < 1e-3f || len > MaxLinkDistance) continue;
+                    Vector2 dir = seg / len;
+
+                    // --- 便宜的第一道筛: 俯视栅格采样 ---
+                    if (!TopDownCorridorClear(a, dir, len)) continue;
+
+                    // --- 高度/坡度: 沿路径采样地图盒体, 求出地面高度曲线 ---
+                    float heightDelta = GroundHeightAlong(a, dir, len, out bool isRamp, out float maxSlope);
+                    if (!isRamp)
+                    {
+                        // 非坡道: 高度突变超过可跨越范围 = 需要跳/无法通行
+                        if (System.MathF.Abs(heightDelta) > MaxStepHeight) continue;
+                    }
+                    else if (maxSlope > MaxSlopeTan)
+                    {
+                        continue;   // 坡太陡, 走不上去
+                    }
+
+                    float cost = len * (isRamp ? SlopeCostMultiplier : 1f);
+                    _adjacency[i].Add(new NavEdge(j, cost));
+                    _adjacency[j].Add(new NavEdge(i, cost));   // 无向图: 地图 nav 是对称的
+                }
+            }
+
+            _physicsVerified = !verifyWithPhysics;
+            if (verifyWithPhysics) VerifyWithPhysics();
+        }
+
+        /// <summary>
+        /// 用世界几何射线复核已建好的边, 剔掉"栅格说能走但实际有墙"的边。
+        /// 物理空间未就绪时静默跳过 (栅格结果继续有效)。
+        /// <para>宿主应在场景进树、物理空间就绪后调用一次。图是共享模板时,
+        /// 复核会写回模板本身 (通过 <see cref="_graphTemplate"/>), 这样其他机器人不必重复打射线。</para>
+        /// </summary>
+        public void VerifyWithPhysics()
+        {
+            var target = _graphTemplate ?? this;
+            if (!target._graphBuilt || target._physicsVerified) return;
+            var self = _self;
+            if (self == null) return;
+            var space = self.GetWorld3D()?.DirectSpaceState;
+            if (space == null) return;
+
+            target._physicsVerified = true;
+
+            // 射线放在离地 1.0m 的高度 —— 太高会飞过矮掩体, 太低会被地面本身挡。
+            const float eyeY = 1.0f;
+
+            for (int i = 0; i < target._adjacency.Count; i++)
+            {
+                var list = target._adjacency[i];
+                for (int k = list.Count - 1; k >= 0; k--)
+                {
+                    int j = list[k].ToIndex;
+                    Vector3 a = ToWorld(target._nodeWorld[i], eyeY);
+                    Vector3 b = ToWorld(target._nodeWorld[j], eyeY);
+
+                    var exclude = new Godot.Collections.Array<Rid>();
+                    var selfRid = BotPerception.ColliderRidOf(self);
+                    if (selfRid.IsValid) exclude.Add(selfRid);
+
+                    var q = PhysicsRayQueryParameters3D.Create(a, b, BotPerception.LayerWorld, exclude);
+                    q.CollideWithBodies = true;
+                    q.CollideWithAreas = false;
+                    q.HitFromInside = false;
+                    q.HitBackFaces = true;
+
+                    Godot.Collections.Dictionary hit = space.IntersectRay(q);
+                    if (hit != null && hit.Count > 0)
+                    {
+                        // 实际有几何挡住 -> 删掉这条边 (双向)
+                        list.RemoveAt(k);
+                        var rev = target._adjacency[j];
+                        for (int r = rev.Count - 1; r >= 0; r--)
+                            if (rev[r].ToIndex == i) rev.RemoveAt(r);
+                    }
+                }
+            }
+
+            // 自己这份副本也同步成"已复核", 免得下一个机器人又打一遍
+            _physicsVerified = true;
+        }
+
+        /// <summary>俯视栅格走廊检查: 沿路径采样, 任一点落在实心格或离实心格太近就判不通。</summary>
+        private bool TopDownCorridorClear(Vector2 a, Vector2 dir, float len)
+        {
+            var map = _map;
+            int steps = System.MathF.Max(2, (int)(len / SampleStep));
+            for (int i = 0; i <= steps; i++)
+            {
+                float t = (i / (float)steps) * len;
+                Vector2 p = a + dir * t;
+                if (map.SolidAtTopDown(p.X, p.Y)) return false;
+
+                // 走廊宽度: 检查左右各一个偏移点。只看中心线会让 bot 贴着墙走然后卡住。
+                Vector2 perp = new(-dir.Y, dir.X);
+                if (map.SolidAtTopDown((p + perp * Clearance).X, (p + perp * Clearance).Y)) return false;
+                if (map.SolidAtTopDown((p - perp * Clearance).X, (p - perp * Clearance).Y)) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 沿路径求地面高度曲线。返回起点到终点的高度差。
+        /// <paramref name="isRamp"/> = 路径上确实踩到了坡道 (<see cref="MapBox.IsSlope"/>)。
+        /// </summary>
+        private float GroundHeightAlong(Vector2 a, Vector2 dir, float len, out bool isRamp, out float maxSlope)
+        {
+            isRamp = false;
+            maxSlope = 0f;
+
+            float h0 = GroundHeightAt(a);
+            float hPrev = h0;
+            int steps = System.MathF.Max(4, (int)(len / 0.5f));
+
+            for (int i = 1; i <= steps; i++)
+            {
+                float t = (i / (float)steps) * len;
+                Vector2 p = a + dir * t;
+                float h = GroundHeightAt(p);
+
+                // 检测这段是否踩在坡道上
+                if (!isRamp && RampAt(p) != null) isRamp = true;
+
+                float segLen = len / steps;
+                float slope = System.MathF.Abs(h - hPrev) / System.MathF.Max(0.01f, segLen);
+                if (slope > maxSlope) maxSlope = slope;
+                hPrev = h;
+            }
+
+            return hPrev - h0;
+        }
+
+        /// <summary>
+        /// 求某俯视点的可行走地面高度。
+        /// 规则: 取所有"底面 <= 该点可站立上限"的盒体顶面的最大值 (即站在最高的那个面上);
+        /// 没有任何盒体覆盖时取地图地面 (floors 里覆盖该点的最大 top, 默认 0)。
+        /// </summary>
+        public float GroundHeightAt(Vector2 topDown)
+        {
+            float best = float.NegativeInfinity;
+            var map = _map;
+
+            // 先看地面片
+            foreach (var f in map.Floors)
+            {
+                if (!f.Rect.HasPoint(topDown)) continue;
+                if (f.Top > best) best = f.Top;
+            }
+
+            // 再看盒体 (平台/坡道)。坡道按线性插值求高度。
+            foreach (var b in map.Boxes)
+            {
+                if (!b.Rect.HasPoint(topDown)) continue;
+                if (b.IsSlope)
+                {
+                    float h = SlopeHeightAt(b, topDown);
+                    if (h > best) best = h;
+                }
+                else
+                {
+                    // 平台: 顶面就是可站立高度
+                    if (b.Top > best) best = b.Top;
+                }
+            }
+
+            return float.IsNegativeInfinity(best) ? 0f : best;
+        }
+
+        /// <summary>坡道在给定俯视点的插值高度。</summary>
+        private static float SlopeHeightAt(MapBox b, Vector2 p)
+        {
+            Rect2 r = b.Rect;
+            float u;
+            switch (b.SlopeAxis)
+            {
+                case SlopeAxis.East:
+                    // 沿 +X 升高: u = 0 在低端 (西), 1 在高端 (东)
+                    u = SafeNorm01(p.X, r.Position.X, r.End.X);
+                    break;
+                case SlopeAxis.West:
+                    // 沿 -X 升高
+                    u = SafeNorm01(-p.X, -r.Position.X, -r.End.X);
+                    break;
+                case SlopeAxis.North:
+                    // 沿 +Y (俯视) 升高
+                    u = SafeNorm01(p.Y, r.Position.Y, r.End.Y);
+                    break;
+                case SlopeAxis.South:
+                    u = SafeNorm01(-p.Y, -r.Position.Y, -r.End.Y);
+                    break;
+                default:
+                    u = 0.5f;
+                    break;
+            }
+            float lo = System.MathF.Min(b.SlopeLow, b.SlopeHigh);
+            float hi = System.MathF.Max(b.SlopeLow, b.SlopeHigh);
+            return lo + (hi - lo) * u;
+        }
+
+        private static float SafeNorm01(float v, float lo, float hi)
+        {
+            float span = hi - lo;
+            if (System.MathF.Abs(span) < 1e-4f) return 0.5f;
+            return System.Math.Clamp((v - lo) / span, 0f, 1f);
+        }
+
+        /// <summary>找到覆盖该点的坡道盒体 (没有则 null)。</summary>
+        public MapBox? RampAt(Vector2 topDown)
+        {
+            foreach (var b in _map.Boxes)
+            {
+                if (!b.IsSlope) continue;
+                if (!b.Rect.HasPoint(topDown)) continue;
+                return b;
+            }
+            return null;
+        }
+
+        // ------------------------------------------------------------------
+        // 查询
+        // ------------------------------------------------------------------
+
+        /// <summary>俯视 -> 世界。</summary>
+        public Vector3 ToWorld(Vector2 topDown, float y = 0f) => MapData.TopDownToWorld(topDown.X, topDown.Y, y);
+
+        /// <summary>世界 -> 俯视。</summary>
+        public Vector2 ToTopDown(Vector3 world) => MapData.WorldToTopDown(world);
+
+        /// <summary>
+        /// 离世界坐标最近的 nav 节点。用平面距离 + 高度差惩罚 (避免选到楼上/楼下的同名点)。
+        /// </summary>
+        public NavNode? NearestNode(Vector3 worldPos)
+        {
+            if (_nodes.Count == 0) return null;
+            Vector2 td = MapData.WorldToTopDown(worldPos);
+            float best = float.MaxValue;
+            NavNode? bestNode = null;
+            for (int i = 0; i < _nodes.Count; i++)
+            {
+                float d = td.DistanceTo(_nodeWorld[i]);
+                // 高度差惩罚: 每差 1 米加 3 米等效距离, 防止选到垂直错开的节点
+                float dh = System.MathF.Abs(worldPos.Y - GroundHeightAt(_nodeWorld[i]));
+                float cost = d + dh * 3f;
+                if (cost >= best) continue;
+                best = cost;
+                bestNode = _nodes[i];
+            }
+            return bestNode;
+        }
+
+        /// <summary>按标签挑一个节点 (多个匹配时返回第一个)。</summary>
+        public NavNode? PickNodeByTag(string tag)
+        {
+            for (int i = 0; i < _nodes.Count; i++)
+                if (_nodes[i].Has(tag)) return _nodes[i];
+            return null;
+        }
+
+        /// <summary>
+        /// 按标签挑一个**离参考点最近**的节点。参考点为 null 时等价于 <see cref="PickNodeByTag"/>。
+        /// </summary>
+        public NavNode? PickNodeByTag(string tag, Vector3 referenceWorldPos)
+        {
+            NavNode? best = null;
+            float bestD = float.MaxValue;
+            Vector2 td = MapData.WorldToTopDown(referenceWorldPos);
+            for (int i = 0; i < _nodes.Count; i++)
+            {
+                if (!_nodes[i].Has(tag)) continue;
+                float d = td.DistanceTo(_nodeWorld[i]);
+                if (d >= bestD) continue;
+                bestD = d;
+                best = _nodes[i];
+            }
+            return best;
+        }
+
+        /// <summary>带某标签的所有节点。</summary>
+        public List<NavNode> NodesWithTag(string tag)
+        {
+            var res = new List<NavNode>(4);
+            for (int i = 0; i < _nodes.Count; i++)
+                if (_nodes[i].Has(tag)) res.Add(_nodes[i]);
+            return res;
+        }
+
+        /// <summary>带某标签的所有节点的下标。</summary>
+        public List<int> NodeIndicesWithTag(string tag)
+        {
+            var res = new List<int>(4);
+            for (int i = 0; i < _nodes.Count; i++)
+                if (_nodes[i].Has(tag)) res.Add(i);
+            return res;
+        }
+
+        /// <summary>
+        /// 在候选下标里挑离参考点最近的一个 (用于"随机挑一个 A 点掩体"这类行为)。
+        /// </summary>
+        public int NearestIndexOf(IEnumerable<int> candidates, Vector3 referenceWorldPos)
+        {
+            Vector2 td = MapData.WorldToTopDown(referenceWorldPos);
+            int best = -1;
+            float bestD = float.MaxValue;
+            foreach (int i in candidates)
+            {
+                if (i < 0 || i >= _nodes.Count) continue;
+                float d = td.DistanceTo(_nodeWorld[i]);
+                if (d >= bestD) continue;
+                bestD = d;
+                best = i;
+            }
+            return best;
+        }
+
+        /// <summary>取节点下标对应的俯视坐标。</summary>
+        public Vector2 NodePos(int index)
+            => index >= 0 && index < _nodeWorld.Count ? _nodeWorld[index] : Vector2.Zero;
+
+        /// <summary>取节点下标对应的世界坐标 (含地面高度)。</summary>
+        public Vector3 NodeWorldPos(int index)
+        {
+            Vector2 td = NodePos(index);
+            return ToWorld(td, GroundHeightAt(td));
+        }
+
+        /// <summary>
+        /// A* 寻路。返回**世界坐标**路径 (首点 = from, 末点 = to 附近的目标点)。
+        /// 找不到路径时返回空表 (调用方应改成直线靠近或直接换目标)。
+        /// </summary>
+        public List<Vector2> FindPath(Vector2 from, Vector2 to)
+        {
+            var res = new List<Vector2>();
+            if (!_graphBuilt) BuildGraph(false);
+            if (_nodes.Count < 2) return res;
+
+            int start = NearestNodeIndex(from);
+            int goal = NearestNodeIndex(to);
+            if (start < 0 || goal < 0) return res;
+
+            // 同一点 (或已在目标节点上) -> 直接过去
+            if (start == goal)
+            {
+                res.Add(from);
+                res.Add(to);
+                return res;
+            }
+
+            if (!AStar(start, goal)) return res;
+
+            // 回溯
+            var pathIdx = new List<int>();
+            int cur = goal;
+            int guard = 0;
+            while (cur != -1 && guard++ <= _nodes.Count)
+            {
+                pathIdx.Add(cur);
+                if (cur == start) break;
+                cur = _cameFrom[cur];
+            }
+            pathIdx.Reverse();
+            if (pathIdx.Count == 0 || pathIdx[0] != start) return res;
+
+            // 俯视坐标序列: 起点 + 中间节点 + 终点
+            res.Add(from);
+            for (int i = 1; i < pathIdx.Count - 1; i++) res.Add(_nodeWorld[pathIdx[i]]);
+            res.Add(to);
+
+            // 视线简化 (string-pulling): 能直连的拐点直接跳过, 让 bot 走直线而不是折线
+            return Simplify(res);
+        }
+
+        /// <summary>世界坐标版的 <see cref="FindPath"/>。</summary>
+        public List<Vector2> FindPathWorld(Vector3 from, Vector3 to)
+            => FindPath(MapData.WorldToTopDown(from), MapData.WorldToTopDown(to));
+
+        /// <summary>
+        /// A* 核心。结果写入 <see cref="_cameFrom"/> / <see cref="_gScore"/>。
+        /// </summary>
+        private bool AStar(int start, int goal)
+        {
+            int n = _nodes.Count;
+            if (_gScore.Count != n)
+            {
+                _gScore.Clear(); _cameFrom.Clear(); _closed.Clear();
+                for (int i = 0; i < n; i++)
+                {
+                    _gScore.Add(float.MaxValue);
+                    _cameFrom.Add(-1);
+                    _closed.Add(0);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    _gScore[i] = float.MaxValue;
+                    _cameFrom[i] = -1;
+                    _closed[i] = 0;
+                }
+            }
+
+            _openHeap.Clear();
+            _openKey.Clear();
+
+            Vector2 goalPos = _nodeWorld[goal];
+            _gScore[start] = 0f;
+            _cameFrom[start] = -1;
+            HeapPush(start, Heuristic(start, goalPos));
+
+            while (_openHeap.Count > 0)
+            {
+                int cur = HeapPop();
+                if (_closed[cur] != 0) continue;
+                _closed[cur] = 1;
+                if (cur == goal) return true;
+
+                var edges = _adjacency[cur];
+                for (int k = 0; k < edges.Count; k++)
+                {
+                    int nb = edges[k].ToIndex;
+                    if (_closed[nb] != 0) continue;
+                    float tentative = _gScore[cur] + edges[k].Cost;
+                    if (tentative >= _gScore[nb]) continue;
+                    _gScore[nb] = tentative;
+                    _cameFrom[nb] = cur;
+                    HeapPush(nb, Heuristic(nb, goalPos));
+                }
+            }
+            return false;
+        }
+
+        /// <summary>可采纳启发式: 欧氏距离 (忽略坡度惩罚, 所以不会高估)。</summary>
+        private float Heuristic(int index, Vector2 goalPos)
+            => _nodeWorld[index].DistanceTo(goalPos);
+
+        // --- 二叉小顶堆 (下标堆 + key 堆, 避免分配比较委托) ---
+
+        private void HeapPush(int nodeIndex, float key)
+        {
+            _openHeap.Add(nodeIndex);
+            _openKey.Add(key);
+            int i = _openHeap.Count - 1;
+            while (i > 0)
+            {
+                int parent = (i - 1) / 2;
+                if (_openKey[parent] <= _openKey[i]) break;
+                SwapHeap(parent, i);
+                i = parent;
+            }
+        }
+
+        private int HeapPop()
+        {
+            int top = _openHeap[0];
+            int last = _openHeap.Count - 1;
+            _openHeap[0] = _openHeap[last];
+            _openKey[0] = _openKey[last];
+            _openHeap.RemoveAt(last);
+            _openKey.RemoveAt(last);
+
+            int i = 0;
+            int count = _openHeap.Count;
+            while (true)
+            {
+                int l = i * 2 + 1, r = l + 1, smallest = i;
+                if (l < count && _openKey[l] < _openKey[smallest]) smallest = l;
+                if (r < count && _openKey[r] < _openKey[smallest]) smallest = r;
+                if (smallest == i) break;
+                SwapHeap(i, smallest);
+                i = smallest;
+            }
+            return top;
+        }
+
+        private void SwapHeap(int a, int b)
+        {
+            (int t, float k) = (_openHeap[a], _openKey[a]);
+            _openHeap[a] = _openHeap[b]; _openKey[a] = _openKey[b];
+            _openHeap[b] = t; _openKey[b] = k;
+        }
+
+        /// <summary>离俯视点最近的节点下标 (找不到返回 -1)。</summary>
+        public int NearestNodeIndex(Vector2 topDown)
+        {
+            if (_nodes.Count == 0) return -1;
+            int best = -1;
+            float bestD = float.MaxValue;
+            for (int i = 0; i < _nodes.Count; i++)
+            {
+                float d = topDown.DistanceTo(_nodeWorld[i]);
+                if (d >= bestD) continue;
+                bestD = d;
+                best = i;
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// 视线简化: 依次尝试跳过中间点, 只要两点之间直连可行 (栅格 + 高度) 就跳过。
+        /// </summary>
+        private List<Vector2> Simplify(List<Vector2> path)
+        {
+            if (path.Count <= 2) return path;
+            var res = new List<Vector2>(path.Count) { path[0] };
+            int i = 0;
+            while (i < path.Count - 1)
+            {
+                int furthest = i + 1;
+                for (int j = path.Count - 1; j > i + 1; j--)
+                {
+                    Vector2 a = path[i], b = path[j];
+                    Vector2 seg = b - a;
+                    float len = seg.Length();
+                    if (len < 1e-3f || len > MaxLinkDistance) continue;
+                    Vector2 dir = seg / len;
+                    if (!TopDownCorridorClear(a, dir, len)) continue;
+                    if (!HeightProfileOk(a, dir, len)) continue;
+                    furthest = j;
+                    break;
+                }
+                res.Add(path[furthest]);
+                i = furthest;
+            }
+            return res;
+        }
+
+        /// <summary>高度剖面是否可通行 (与建图用同一套判据)。</summary>
+        private bool HeightProfileOk(Vector2 a, Vector2 dir, float len)
+        {
+            bool isRamp = false;
+            float maxSlope = 0f;
+            float delta = GroundHeightAlong(a, dir, len, out isRamp, out maxSlope);
+            if (!isRamp) return System.MathF.Abs(delta) <= MaxStepHeight;
+            return maxSlope <= MaxSlopeTan;
+        }
+
+        // ------------------------------------------------------------------
+        // 目标管理 + 卡住处理
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 设定一个导航目标。会立刻重新规划路径。
+        /// </summary>
+        /// <returns>true = 规划出了非空路径。</returns>
+        public bool SetGoal(Vector3 worldTarget)
+        {
+            GoalWorld = worldTarget;
+            HasGoal = true;
+            _lastReplanTime = BotPerception.NowSeconds();
+            Vector2 from = _self != null
+                ? MapData.WorldToTopDown(_self.GlobalPosition)
+                : _lastPosition;
+            Vector2 to = MapData.WorldToTopDown(worldTarget);
+            Replan(from, to);
+
+            // 复位卡住检测
+            _stuckAnchor = from;
+            _stuckAnchorTime = BotPerception.NowSeconds();
+            _lastProgressTime = _stuckAnchorTime;
+            return PathTopDown.Count > 0;
+        }
+
+        /// <summary>清除目标。</summary>
+        public void ClearGoal()
+        {
+            HasGoal = false;
+            PathWorld.Clear();
+            PathTopDown.Clear();
+            PathIndex = 0;
+        }
+
+        /// <summary>重新规划 (从当前位置到当前目标)。</summary>
+        public void Replan(Vector2 from, Vector2 to)
+        {
+            PathTopDown.Clear();
+            PathWorld.Clear();
+            PathIndex = 0;
+            if (!HasGoal) return;
+
+            var td = FindPath(from, to);
+            if (td.Count == 0) return;
+            for (int i = 0; i < td.Count; i++)
+            {
+                PathTopDown.Add(td[i]);
+                PathWorld.Add(ToWorld(td[i], GroundHeightAt(td[i])));
+            }
+            PathIndex = PathTopDown.Count > 1 ? 1 : 0;
+        }
+
+        /// <summary>
+        /// 卡住检测。返回 true 表示"卡住了, 宿主应换目标"。
+        /// 判定: <see cref="StuckTimeoutSec"/> 秒内水平位移不足 <see cref="StuckDistanceEpsilon"/>。
+        /// </summary>
+        public bool UpdateStuckDetection(Vector3 currentWorldPos, float deltaTime)
+        {
+            Vector2 now = MapData.WorldToTopDown(currentWorldPos);
+            _lastPosition = now;
+            float t = BotPerception.NowSeconds();
+
+            if (_stuckAnchorTime < 0f)
+            {
+                _stuckAnchor = now;
+                _stuckAnchorTime = t;
+                _lastProgressTime = t;
+                return false;
+            }
+
+            // 有进展 -> 移动锚点
+            if (now.DistanceTo(_stuckAnchor) >= StuckDistanceEpsilon)
+            {
+                _stuckAnchor = now;
+                _stuckAnchorTime = t;
+                _lastProgressTime = t;
+                return false;
+            }
+
+            if (t - _lastProgressTime < StuckTimeoutSec) return false;
+
+            // 真的卡住了: 复位锚点, 让宿主重新挑目标
+            _stuckAnchor = now;
+            _stuckAnchorTime = t;
+            _lastProgressTime = t;
+            _ = deltaTime;   // 卡住判定基于真实时间, deltaTime 只用于宿主侧节流
+            return true;
+        }
+
+        /// <summary>强制重规划 (换目标 / 被躲开 / 卡住时调用)。</summary>
+        public void ForceReplan()
+        {
+            if (!HasGoal || _self == null) return;
+            float t = BotPerception.NowSeconds();
+            if (t - _lastReplanTime < 0.25f) return;   // 节流, 避免每帧重规划
+            _lastReplanTime = t;
+            Replan(MapData.WorldToTopDown(_self.GlobalPosition), MapData.WorldToTopDown(GoalWorld));
+        }
+
+        // ------------------------------------------------------------------
+        // 局部避让 + 转向
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 计算朝目标移动的速度向量 (含局部避让与平移抖动)。
+        /// 这是 <see cref="BotBrain"/> 每帧要调的主入口。
+        /// </summary>
+        /// <param name="currentWorldPos">自身当前位置。</param>
+        /// <param name="deltaTime">帧时长。</param>
+        /// <param name="desiredSpeed">期望速度 (m/s)。</param>
+        /// <param name="combatStrafe">
+        /// 战斗平移方向 (-1..1)。1 = 向右平移, -1 = 向左, 0 = 不平移。
+        /// 由 BotBrain 按 strafe_change_interval 切换。
+        /// </param>
+        /// <returns>世界空间速度向量 (Y 为 0)。</returns>
+        public Vector3 ComputeMoveVelocity(Vector3 currentWorldPos, float deltaTime,
+            float desiredSpeed, float combatStrafe = 0f)
+        {
+            _ = deltaTime;   // 速度是"目标速度", 不需要积分; 平滑由宿主做
+            _strafePhase += 0.016f;
+
+            Vector2 td = MapData.WorldToTopDown(currentWorldPos);
+
+            // 1) 沿路径前进的方向
+            Vector2 dir = PathDirection(td);
+
+            // 2) 局部避让: 推开附近的其他单位
+            Vector2 avoid = ComputeAvoidance(currentWorldPos, td);
+
+            // 3) 合成
+            Vector2 move = dir + avoid * AvoidanceWeight;
+
+            // 4) 战斗平移: 垂直于前进方向的侧移
+            if (System.MathF.Abs(combatStrafe) > 0.01f)
+            {
+                Vector2 right = new(dir.Y, -dir.X);   // 俯视 (x,y) 中"右"= (y,-x)
+                move += right * combatStrafe * 0.9f;
+            }
+
+            // 5) 平移抖动: 让 bots 不站成一条线
+            float jitter = MathF.Sin(_strafePhase * 2.1f) * StrafeJitter * _strafeSign;
+            if (System.MathF.Abs(combatStrafe) < 0.01f)
+            {
+                Vector2 right2 = new(dir.Y, -dir.X);
+                move += right2 * jitter;
+            }
+
+            if (move.LengthSquared() < 1e-6f) return Vector3.Zero;
+            Vector2 norm = move.Normalized();
+            return new Vector3(norm.X, 0f, -norm.Y) * desiredSpeed;
+        }
+
+        /// <summary>沿当前路径的前进方向 (俯视)。没有路径时指向目标。</summary>
+        public Vector2 PathDirection(Vector2 currentTopDown)
+        {
+            // 跳过已经走到的拐点 (含"离拐点太近"的容差)
+            const float waypointTolerance = 0.9f;
+            while (PathIndex < PathTopDown.Count &&
+                   currentTopDown.DistanceTo(PathTopDown[PathIndex]) < waypointTolerance)
+            {
+                PathIndex++;
+            }
+
+            if (PathIndex < PathTopDown.Count)
+            {
+                Vector2 seg = PathTopDown[PathIndex] - currentTopDown;
+                if (seg.LengthSquared() > 1e-6f) return seg.Normalized();
+            }
+
+            // 路径走完/不存在 -> 直接指向最终目标
+            if (HasGoal)
+            {
+                Vector2 toGoal = MapData.WorldToTopDown(GoalWorld) - currentTopDown;
+                if (toGoal.LengthSquared() > 1e-6f) return toGoal.Normalized();
+            }
+            return Vector2.Zero;
+        }
+
+        /// <summary>
+        /// 局部避让: 对附近单位施加一个反向推力, 距离越近推力越大。
+        /// </summary>
+        private Vector2 ComputeAvoidance(Vector3 selfWorld, Vector2 selfTd)
+        {
+            var peers = _peers;
+            var self = _self;
+            Vector2 result = Vector2.Zero;
+            if (peers == null || self == null) return result;
+
+            foreach (var p in peers)
+            {
+                if (p == null || p == self) continue;
+                if (!p.IsInsideTree()) continue;
+                if (p.State != IronFlow.Core.UnitState.Alive) continue;
+
+                Vector2 pTd = MapData.WorldToTopDown(p.GlobalPosition);
+                Vector2 away = selfTd - pTd;
+                float d = away.Length();
+                if (d < 1e-3f || d > AvoidanceRadius) continue;
+
+                // 高度差太大说明不在同一层 (例如楼上楼下), 不需要避让
+                float dh = System.MathF.Abs(selfWorld.Y - p.GlobalPosition.Y);
+                if (dh > MaxStepHeight * 2f) continue;
+
+                float strength = (AvoidanceRadius - d) / AvoidanceRadius;
+                result += away.Normalized() * strength;
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// 平移抖动方向周期性翻转 —— 由 BotBrain 在 strafe_change_interval 到时调用,
+        /// 保证"换向"这件事有一个明确的、来自配置的触发点。
+        /// </summary>
+        public void FlipStrafeSign()
+        {
+            _strafeSign = -_strafeSign;
+        }
+
+        /// <summary>当前平移符号 (1 = 正, -1 = 反)。</summary>
+        public int StrafeSign => _strafeSign;
+
+        /// <summary>当前路径是否已走完。</summary>
+        public bool IsPathFinished
+        {
+            get
+            {
+                if (!HasGoal) return true;
+                if (_self == null) return PathIndex >= PathTopDown.Count;
+                Vector2 td = MapData.WorldToTopDown(_self.GlobalPosition);
+                return td.DistanceTo(MapData.WorldToTopDown(GoalWorld)) < 1.2f;
+            }
+        }
+
+        /// <summary>到当前目标的水平距离 (米)。</summary>
+        public float DistanceToGoal(Vector3 worldPos)
+        {
+            if (!HasGoal) return float.MaxValue;
+            Vector2 a = MapData.WorldToTopDown(worldPos);
+            Vector2 b = MapData.WorldToTopDown(GoalWorld);
+            return a.DistanceTo(b);
+        }
+
+        /// <summary>
+        /// 判断某俯视点是否"可达"(存在至少一条边)。用于挑目标时排除孤立节点。
+        /// </summary>
+        public bool HasAnyLink(int index)
+            => index >= 0 && index < _adjacency.Count && _adjacency[index].Count > 0;
+
+        /// <summary>与某个 nav 节点重合的判定 (半径内)。</summary>
+        public bool AtNode(Vector3 worldPos, NavNode node, float radius = 1.5f)
+            => MapData.WorldToTopDown(worldPos).DistanceTo(node.Pos) <= radius;
+
+        /// <summary>该点是否在某个 POI 矩形内 (俯视坐标)。</summary>
+        public bool InPoiRect(Vector3 worldPos, MapPoi poi)
+            => poi.Rect.HasPoint(MapData.WorldToTopDown(worldPos));
+
+        /// <summary>把俯视路径转成世界路径 (含地面高度)。</summary>
+    }
+}

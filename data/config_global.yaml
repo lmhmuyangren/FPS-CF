@@ -1,0 +1,112 @@
+# =============================================================================
+# 铁流行动 / IRONFLOW PROTOCOL  —  全局常量与平衡参数
+# 所有数值均为原创，可直接改表调参，无需改动代码。
+# =============================================================================
+
+player:
+  # --- 生命 / 护甲 ---
+  max_health: 100.0
+  max_armor: 100.0
+  armor_cap_per_hit: 0.5          # 单次命中最多吸收的比例
+  respawn_delay_team: 3.0         # 团队竞技复活等待
+  respawn_delay_bomb: -1.0        # -1 = 本回合不再复活
+
+  # --- 移动 (单位: m/s, 上帝视角 +Y = -Z 世界坐标) ---
+  speed_run: 5.4
+  speed_walk: 3.1                 # 静步
+  speed_crouch: 1.7
+  speed_air_control: 0.30         # 空中可控比例
+  accel_ground: 12.0
+  accel_air: 2.0
+  friction: 9.0
+  hit_flinch_multiplier: 0.45     # 受击减速
+  hit_flinch_time: 0.28
+  jump_velocity: 5.0
+  crouch_height: 1.15
+  stand_height: 1.75
+  eye_height: 1.60
+  eye_height_crouch: 1.02
+  step_speed_threshold: 2.2       # 超过此速度产生脚步声
+
+  # --- 碰撞胶囊 ---
+  radius: 0.36
+
+  # --- 视角 ---
+  fov: 78.0
+  ads_fov: 58.0
+  mouse_sensitivity_default: 0.0022
+
+  # --- 手 / 枪 ---
+  melee_damage: 55.0
+  melee_range: 2.0
+  melee_cooldown: 0.62
+  grenade_cooldown: 0.95
+  switch_time_default: 0.55
+
+  # --- 生命恢复 ---
+  health_regen_delay: 6.0         # 团队竞技内脱战回血；爆破模式不生效
+  health_regen_rate: 22.0
+
+throwable:
+  # 通用投掷物物理
+  fuse: 1.7                       # 引信
+  cook_max: 2.6
+  throw_speed_min: 8.0
+  throw_speed_max: 19.0
+  throw_up_angle: 0.22
+  gravity_scale: 1.0
+  bounce_damping: 0.42
+  friction: 0.82
+  radius_damage: 3.6
+  body_physics_mass: 0.25
+
+bomb:
+  plant_hold_time: 3.2            # 按住鼠标左键下包时长
+  defuse_hold_time: 5.0
+  defuse_hold_time_kit: 2.5
+  plant_interrupt_damage: true    # 受击打断
+  defuse_interrupt_damage: true
+  explosion_radius: 9.0
+  explosion_damage_max: 480.0
+  explosion_delay_after_plant: 45.0
+
+match:
+  # 团队竞技
+  tdm_score_limit: 50
+  tdm_time_limit: 480.0
+  tdm_respawn_delay: 3.0
+  # 爆破
+  bomb_round_time: 105.0
+  bomb_defuse_time: 45.0          # 下包后剩余时间
+  bomb_round_prep: 12.0
+  bomb_rounds_to_win: 8
+  bomb_sideswap_round: 7
+  bomb_freeze_time: 3.0
+
+teams:
+  red: "赤焰 / EMBER"
+  blue: "苍流 / AZURE"
+
+scoring:
+  kill: 1
+  headshot_kill: 1
+  plant: 5
+  defuse: 5
+  round_win_elimination: 3
+  round_win_bomb: 4
+  round_win_time: 1
+
+bot:
+  tick_think: 0.12
+  reaction_time_min: 0.16
+  reaction_time_max: 0.42
+  aim_turn_speed: 7.5             # rad/s
+  aim_error_deg: 2.4
+  burst_pause_min: 0.12
+  burst_pause_max: 0.55
+  preferred_range: 12.0
+  hear_range: 34.0
+  sight_range: 90.0
+  fov_deg: 130.0
+  strafe_change_interval: [0.5, 1.4]
+  headshot_chance: 0.18

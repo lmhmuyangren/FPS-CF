@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    网络协议层的自检程序 (原 .wiretest_tmp 残留, 已正式化)。
+    覆盖 SnapshotMessage / UnitSnapshot 的量化与反量化往返、位标志、边界值。
+
+    运行:
+      tools/dotnet10/dotnet.exe run  (project: tests/NetContractsSmoke)
+
+    注意: 这是**独立可执行**工程, 引用主程序的 GodotSharp 与 IronFlow 源码。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>IronFlow.Tests</RootNamespace>
+    <AssemblyName>IronFlow.NetContractsSmoke</AssemblyName>
+    <BaseOutputPath>$(MSBuildProjectDirectory)\..\..\.build\tests\</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)\..\..\.build\testsobj\</BaseIntermediateOutputPath>
+    <NoWarn>CS8632</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="GodotSharp">
+      <HintPath>$(MSBuildProjectDirectory)\..\..\tools\godot\GodotSharp\Api\Release\GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 只编译被测的网络协议层, 不拉整个游戏 (否则要拖进 Godot 场景树依赖) -->
+    <Compile Include="..\..\src\Net\NetContracts.cs" />
+    <Compile Include="..\..\src\Core\RuntimeState.cs" />
+  </ItemGroup>
+
+</Project>

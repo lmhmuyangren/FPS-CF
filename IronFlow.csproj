@@ -1,0 +1,71 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    铁流行动 / IRONFLOW PROTOCOL
+    Godot 4.8 (mono) C# 程序集。
+
+    依赖策略 (重要):
+      本机网络无法访问 api.nuget.org, 因此**不使用 NuGet 上的 GodotSharp 包**,
+      改为直接引用随引擎一起下载到项目内的程序集:
+          tools/godot/GodotSharp/Api/{Debug,Release}/*.dll
+      这样 satisfies "所有依赖都在项目文件夹内" 的要求, 且版本与引擎严格一致。
+
+      Godot.NET.Sdk 仍保留 —— 它提供 [GlobalClass] / [Tool] 等源生成器所需的
+      MSBuild 接线; 若源生成器不可用, 下面的 fallback 引用保证编译不中断。
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <OutputType>Library</OutputType>
+
+    <BaseOutputPath>$(MSBuildProjectDirectory)\.build\bin\</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)\.build\obj\</BaseIntermediateOutputPath>
+
+    <RootNamespace>IronFlow</RootNamespace>
+    <AssemblyName>IronFlow</AssemblyName>
+
+    <Deterministic>true</Deterministic>
+
+    <!-- Godot 源生成器产生的可空告警在编辑器工程里很常见, 这里放宽 -->
+    <NoWarn>CS8632;CS0436;CS0649</NoWarn>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+
+    <!-- 避免 SDK 尝试从网络还原 -->
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <DisableImplicitNuGetFallbackFolder>true</DisableImplicitNuGetFallbackFolder>
+  </PropertyGroup>
+
+  <!-- ============ Godot 绑定程序集 (本地, 随引擎下载) ============ -->
+  <PropertyGroup>
+    <GodotSharpDir>$(MSBuildProjectDirectory)\tools\godot\GodotSharp\Api\$(Configuration)\</GodotSharpDir>
+    <GodotSharpDir Condition="!Exists('$(GodotSharpDir)GodotSharp.dll')">$(MSBuildProjectDirectory)\tools\godot\GodotSharp\Api\Release\</GodotSharpDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GodotSharpDir)GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotPlugins">
+      <HintPath>$(GodotSharpDir)GodotPlugins.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(GodotSharpDir)GodotSharpEditor.dll')">
+    <Reference Include="GodotSharpEditor">
+      <HintPath>$(GodotSharpDir)GodotSharpEditor.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- ============ 源码 ============ -->
+  <ItemGroup>
+    <Compile Remove=".build/**/*.cs" />
+    <Compile Remove="tools/**/*.cs" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,748 @@
+using Godot;
+using IronFlow.Player;
+using IronFlow.Core;
+
+namespace IronFlow.Combat
+{
+    /// <summary>武器状态机的状态。</summary>
+    public enum WeaponState : byte
+    {
+        Idle = 0,
+        Firing = 1,
+        Reloading = 2,
+        Deploying = 3,
+        BoltCycle = 4,
+        MeleeSwing = 5,
+        Throwing = 6,
+    }
+
+    /// <summary>
+    /// 一把武器的运行时实例: 弹药 / 状态机 / 散布 / 后坐力 / 开火表现。
+    ///
+    /// 设计要点:
+    /// - 所有数值来自 <see cref="WeaponDef"/> (data/weapons.yaml), 代码里不写任何伤害/射速字面量;
+    /// - 状态机集中在一处, PlayerController 只管"什么时候允许开火", 不管"开火内部怎么转";
+    /// - 命中判定全部走 <see cref="HitscanResolver"/>, 与机器人共用同一条路径。
+    /// </summary>
+    public partial class WeaponInstance : Node3D
+    {
+        // ---- 输入 ----
+        [Export] public WeaponDef? Def { get; set; }
+
+        [Export] public int OwnerUnitId { get; set; } = -1;
+        [Export] public Team OwnerTeam { get; set; } = Team.None;
+
+        /// <summary>玩家身体 (取位置/朝向/移动状态)。</summary>
+        [Export] public UnitBody? Body { get; set; }
+
+        /// <summary>相机 (取瞄准射线/FOV/ADS)。</summary>
+        [Export] public PlayerCamera? Cam { get; set; }
+
+        // ---- 投掷物物理 (由 PlayerController 从 config throwable 段灌入) ----
+        [Export] public float ThrowSpeedMin = 8.0f;
+        [Export] public float ThrowSpeedMax = 19.0f;
+        [Export] public float ThrowUpAngle = 0.22f;
+        [Export] public float ThrowableGravityScale = 1.0f;
+        [Export] public float ThrowableBounceDamping = 0.42f;
+        [Export] public float ThrowableFriction = 0.82f;
+        [Export] public float ThrowableRadiusDamage = 3.6f;
+        [Export] public float ThrowableMass = 0.25f;
+
+        // ---- 弹药 ----
+        public int MagAmmo { get; private set; }
+        public int ReserveAmmo { get; private set; }
+        public int MaxReserve => Def != null ? Def.MaxReserve : 0;
+        public int MagSize => Def != null ? Def.Mag : 0;
+
+        // ---- 状态 ----
+        public WeaponState State { get; private set; } = WeaponState.Idle;
+        public bool IsReloading => State == WeaponState.Reloading;
+        public bool IsDeploying => State == WeaponState.Deploying;
+        public bool CanFireNow => State == WeaponState.Idle || State == WeaponState.Firing;
+
+        /// <summary>当前散布角 (度), PlayerCamera/HUD 读取。</summary>
+        public float CurrentSpreadDeg { get; private set; }
+
+        /// <summary>后坐力模型 (相机直接引用它做冲拳)。</summary>
+        public RecoilModel Recoil { get; } = new();
+
+        /// <summary>开火事件 (给音效/枪声情报/网络用)。</summary>
+        public event System.Action<WeaponInstance, HitResult>? Fired;
+
+        /// <summary>换弹开始/结束。</summary>
+        public event System.Action<WeaponInstance, bool>? ReloadChanged;
+
+        /// <summary>切枪完成。</summary>
+        public event System.Action<WeaponInstance>? Deployed;
+
+        // ---- 内部计时 ----
+        private float _nextFireTime;
+        private float _reloadEndTime;
+        private float _deployEndTime;
+        private float _boltEndTime;
+        private float _meleeEndTime;
+        private float _throwEndTime;
+        private bool _reloadTactical;
+        private bool _triggerHeld;
+        private bool _triggerHeldPrev;
+        private int _shotsFired;
+        private int _throwCount;
+        private float _cookTime;
+        private float _cookMax;
+        private bool _cooking;
+        private Node3D? _viewModel;
+        private MeshInstance3D? _muzzleFlash;
+        private float _muzzleFlashTime;
+
+        public override void _Ready()
+        {
+            // 视图模型挂在相机下, 才能跟着视角一起动
+            BuildViewModel();
+        }
+
+        // ================================================================== 初始化
+
+        /// <summary>装载武器 (切枪时调用)。清空弹药状态并按 deploy_time 进入 deploying。</summary>
+        public void Load(WeaponDef def, bool fullAmmo = true)
+        {
+            Def = def;
+            Recoil.Weapon = def;
+            State = WeaponState.Deploying;
+
+            if (def != null)
+            {
+                if (fullAmmo)
+                {
+                    MagAmmo = def.Mag;
+                    ReserveAmmo = def.Reserve;
+                }
+                else
+                {
+                    MagAmmo = System.MathF.Min(MagAmmo, def.Mag);
+                    ReserveAmmo = System.MathF.Min(ReserveAmmo, def.MaxReserve);
+                }
+                _throwCount = def.IsThrowable ? def.Count : 0;
+            }
+
+            _deployEndTime = (float)Time.GetTicksMsec() / 1000f + (def != null ? def.DeployTime : 0.5f);
+            _nextFireTime = _deployEndTime;
+            _shotsFired = 0;
+            CurrentSpreadDeg = def != null ? def.SpreadBase : 0f;
+            RebuildViewModel();
+            Deployed?.Invoke(this);
+        }
+
+        /// <summary>保留当前弹药量的换枪 (用于"捡枪"之类, 暂时不用)。</summary>
+        public void RefillAmmo()
+        {
+            var d = Def;
+            if (d == null) return;
+            MagAmmo = d.Mag;
+            ReserveAmmo = d.Reserve;
+        }
+
+        // ================================================================== 每帧
+
+        public override void _Process(double delta)
+        {
+            float dt = (float)delta;
+            var d = Def;
+            if (d == null) return;
+
+            float now = (float)Time.GetTicksMsec() / 1000f;
+
+            switch (State)
+            {
+                case WeaponState.Deploying:
+                    if (now >= _deployEndTime)
+                    {
+                        State = WeaponState.Idle;
+                        Deployed?.Invoke(this);
+                    }
+                    break;
+
+                case WeaponState.Reloading:
+                    if (now >= _reloadEndTime) FinishReload();
+                    break;
+
+                case WeaponState.BoltCycle:
+                    if (now >= _boltEndTime) State = WeaponState.Idle;
+                    break;
+
+                case WeaponState.MeleeSwing:
+                    if (now >= _meleeEndTime) State = WeaponState.Idle;
+                    break;
+
+                case WeaponState.Throwing:
+                    UpdateCooking(dt);
+                    if (now >= _throwEndTime) State = WeaponState.Idle;
+                    break;
+            }
+
+            UpdateSpread(dt, d);
+            UpdateRecoil(dt);
+            UpdateMuzzleFlash(dt);
+            UpdateViewModelMotion(dt, d);
+        }
+
+        // ================================================================== 开火
+
+        /// <summary>
+        /// 尝试开火。由 PlayerController 在 fire 动作按下时调用 (auto 武器每帧调, semi/bolt 只在按下瞬间调)。
+        /// 返回 true 表示这一帧真的打出去了一发。
+        /// </summary>
+        public bool TryFire(bool triggerHeld, bool ads)
+        {
+            _triggerHeld = triggerHeld;
+
+            // 半自动/栓动 weapons 的"新按下"沿: 只有本帧从松到紧才算一次扣扳机。
+            //  latch 必须在任何提前 return 之前清除, 否则空仓时卡住 latch 会导致
+            //  "打空一梭子后重新装弹, 按住扳机却打不出第二发"。
+            var d0 = Def;
+            bool semiOrBolt = d0 != null && d0.FireMode != "auto";
+            bool freshPull = triggerHeld && !_triggerHeldPrev;
+            _triggerHeldPrev = triggerHeld;
+
+            var d = Def;
+            if (d == null || Body == null) return false;
+
+            float now = (float)Time.GetTicksMsec() / 1000f;
+
+            if (State == WeaponState.Deploying || State == WeaponState.Reloading) return false;
+            if (now < _nextFireTime) return false;
+
+            if (d.IsThrowable) return TryThrow(ads);
+            if (d.IsMelee) return TryMelee();
+            if (semiOrBolt && !freshPull) return false;
+
+            return TryGunFire(triggerHeld, ads, now, d);
+        }
+
+        private bool TryGunFire(bool triggerHeld, bool ads, float now, WeaponDef d)
+        {
+            if (MagAmmo <= 0)
+            {
+                if (triggerHeld) TryReload();
+                return false;
+            }
+
+            if (State == WeaponState.BoltCycle) return false;
+
+            // ---- 消耗弹药 ----
+            MagAmmo--;
+            _shotsFired++;
+            _nextFireTime = now + d.Interval;
+
+            // ---- 弹道 ----
+            Vector3 origin = Cam != null ? Cam.GetAimOrigin() : Body.GlobalPosition + Vector3.Up * 1.5f;
+            Vector3 dir = Cam != null ? Cam.GetAimRay() : -Body.GlobalTransform.Basis.Z;
+            float spread = CurrentSpreadDeg;
+
+            // 射程: 用武器自身衰减表的最远距离 ×2 作为弹道上限, 保证衰减段完整生效
+            float range = BulletRange(d);
+
+            var hit = HitscanResolver.Resolve(origin, dir, range, spread, d, OwnerUnitId, OwnerTeam, Body);
+
+            ApplyHit(hit, d);
+
+            // ---- 后坐力 / 散布 ----
+            Recoil.OnShot(d);
+            AddSpreadPerShot(d);
+
+            // ---- 表现 ----
+            SpawnMuzzleFlash(d);
+            if (d.TracerEvery > 0 && _shotsFired % d.TracerEvery == 0)
+                SpawnTracer(origin, hit);
+
+            // ---- 状态推进 ----
+            if (d.FireMode == "bolt" && d.BoltTime > 0f)
+            {
+                State = WeaponState.BoltCycle;
+                _boltEndTime = now + d.BoltTime;
+            }
+            else
+            {
+                State = WeaponState.Firing;
+            }
+
+            Fired?.Invoke(this, hit);
+            return true;
+        }
+
+        private void ApplyHit(HitResult hit, WeaponDef d)
+        {
+            if (!hit.Hit || hit.TargetUnitId < 0) return;
+
+            var target = hit.TargetNode as UnitBody;
+            if (target == null) return;
+            if (target.State != UnitState.Alive) return;
+
+            bool headshot = hit.Bone == HitBone.Head;
+
+            var req = new DamageRequest
+            {
+                AttackerUnitId = OwnerUnitId,
+                AttackerTeam = OwnerTeam,
+                WeaponId = d.Id,
+                BaseDamage = hit.RawDamage,
+                Headshot = headshot,
+                Distance = hit.Distance,
+                SourcePosition = Cam != null ? Cam.GetAimOrigin() : Body != null ? Body.GlobalPosition : Vector3.Zero,
+                IsExplosion = false,
+                ExplosionRadius = 0f,
+                Backstab = false,
+            };
+
+            var pipeline = DamagePipeline.Current;
+            if (pipeline != null) pipeline.Apply(in req, target);
+            else target.ApplyDamage(hit.RawDamage, headshot, OwnerUnitId, req.SourcePosition);
+        }
+
+        /// <summary>弹道射程 = 衰减表最远点 ×2, 没有衰减表时用武器默认。</summary>
+        private static float BulletRange(WeaponDef d)
+        {
+            float max = 0f;
+            foreach (var (dist, _) in d.Falloff) max = System.MathF.Max(max, dist);
+            return max > 0f ? max * 2f : 120f;
+        }
+
+        // ================================================================== 近战
+
+        private bool TryMelee()
+        {
+            var d = Def;
+            if (d == null || Body == null) return false;
+
+            float now = (float)Time.GetTicksMsec() / 1000f;
+            if (now < _nextFireTime) return false;
+            if (State == WeaponState.MeleeSwing) return false;
+
+            State = WeaponState.MeleeSwing;
+            _meleeEndTime = now + d.SwingTime;
+            _nextFireTime = now + d.Cooldown;
+
+            // 近战命中: 圆锥检测 (范围 = d.Range, 角度 = 60 度锥)
+            Vector3 origin = Cam != null ? Cam.GetAimOrigin() : Body.GlobalPosition + Vector3.Up * 1.5f;
+            Vector3 dir = Cam != null ? Cam.GetAimRay() : -Body.GlobalTransform.Basis.Z;
+            if (dir.LengthSquared() < 1e-6f) dir = new Vector3(0f, 0f, -1f);
+            dir = dir.Normalized();
+
+            float bestDot = Mathf.Cos(30f * Mathf.DegToRad);   // 60 度锥
+            UnitBody? best = null;
+            float bestDist = 0f;
+
+            var tree = GetTree();
+            if (tree != null)
+            {
+                foreach (Node n in tree.GetNodesInGroup(Ballistics.GroupUnits))
+                {
+                    if (n is not UnitBody ub) continue;
+                    if (ub.State != UnitState.Alive) continue;
+                    if (ub.UnitId == OwnerUnitId) continue;
+
+                    Vector3 to = ub.CenterPosition - origin;
+                    float dist = to.Length();
+                    if (dist > d.Range) continue;
+                    if (dist < 0.001f) continue;
+
+                    float dot = dir.Dot(to / dist);
+                    if (dot < bestDot) continue;
+
+                    best = ub;
+                    bestDist = dist;
+                }
+            }
+
+            if (best != null)
+            {
+                // 背刺判定: 目标背对本方向 = 打在背后
+                bool backstab = IsBackstab(best, dir);
+                var req = new DamageRequest
+                {
+                    AttackerUnitId = OwnerUnitId,
+                    AttackerTeam = OwnerTeam,
+                    WeaponId = d.Id,
+                    BaseDamage = d.Damage,
+                    Headshot = false,
+                    Distance = bestDist,
+                    SourcePosition = origin,
+                    IsExplosion = false,
+                    ExplosionRadius = 0f,
+                    Backstab = backstab,
+                };
+
+                var pipeline = DamagePipeline.Current;
+                if (pipeline != null) pipeline.Apply(in req, best);
+                else best.ApplyDamage(d.Damage, false, OwnerUnitId, origin);
+            }
+
+            Fired?.Invoke(this, new HitResult
+            {
+                Hit = best != null,
+                Bone = HitBone.Limb,
+                Distance = bestDist,
+                WorldPos = origin + dir * (best != null ? bestDist : d.Range),
+                WorldNormal = Vector3.Up,
+                TargetUnitId = best != null ? best.UnitId : -1,
+                TargetNode = best,
+                RawDamage = d.Damage,
+            });
+            return true;
+        }
+
+        private static bool IsBackstab(UnitBody target, Vector3 attackDir)
+        {
+            // 目标的"前方"是它的 -Z (Godot 约定), 投到水平面。
+            // 攻击方向也投到水平面; 两者点积大 = 我们是顺着目标面朝的方向打过去 = 打在它背后。
+            Vector3 targetForward = -target.GlobalTransform.Basis.Z;
+            targetForward.Y = 0f;
+            if (targetForward.LengthSquared() < 1e-4f) return false;
+            targetForward = targetForward.Normalized();
+
+            Vector3 away = attackDir;
+            away.Y = 0f;
+            if (away.LengthSquared() < 1e-4f) return false;
+            away = away.Normalized();
+
+            return targetForward.Dot(away) > 0.35f;
+        }
+
+        // ================================================================== 投掷物
+
+        private bool TryThrow(bool ads)
+        {
+            var d = Def;
+            if (d == null) return false;
+
+            float now = (float)Time.GetTicksMsec() / 1000f;
+            if (_throwCount <= 0) return false;
+            if (now < _nextFireTime) return false;
+
+            _throwCount--;
+            _cooking = false;
+            _cookTime = 0f;
+            State = WeaponState.Throwing;
+            _throwEndTime = now + Mathf.Max(0.15f, d.SwingTime);
+            _nextFireTime = now + 0.95f;   // grenade_cooldown 由 PlayerController 统一管, 这里兜底
+
+            SpawnProjectile(d, now);
+            return true;
+        }
+
+        private void UpdateCooking(float dt)
+        {
+            if (!_cooking) return;
+            _cookTime += dt;
+        }
+
+        /// <summary>开始蓄力 (按住投掷键)。cookMax 来自 config 的 throwable.cook_max。</summary>
+        public void BeginCook(float cookMax)
+        {
+            _cooking = true;
+            _cookTime = 0f;
+            _cookMax = System.MathF.Max(0.1f, cookMax);
+        }
+
+        /// <summary>松手: 停止烹饪计时。真正的"扔出"由 TryThrow 完成。</summary>
+        public void ReleaseCook()
+        {
+            _cooking = false;
+        }
+
+        /// <summary>当前已捏住的时间 (给 HUD 提示用)。</summary>
+        public float CookedTime => _cookTime;
+
+        private void SpawnProjectile(WeaponDef d, float now)
+        {
+            var tree = GetTree();
+            if (tree == null || tree.CurrentScene == null) return;
+
+            var proj = new ThrowableProjectile();
+            proj.Name = "Projectile_" + d.Id;
+            tree.CurrentScene.AddChild(proj);
+
+            // 投掷起点/方向: 用相机的瞄准射线, 保证"看到哪扔到哪"
+            Vector3 origin = Cam != null ? Cam.GetAimOrigin()
+                              : Body != null ? Body.GlobalPosition + Vector3.Up * 1.5f
+                              : Vector3.Zero;
+            Vector3 dir = Cam != null ? Cam.GetAimRay() : new Vector3(0f, 0f, -1f);
+
+            // 起手偏移: 从眼睛前方一点生成, 避免贴着墙扔时卡进几何体
+            proj.GlobalPosition = origin + dir * 0.4f + Vector3.Up * 0.1f;
+
+            // 速度: 武器系数 throw_speed × config 的投掷速度区间中值。
+            // 蓄力越久扔得越远 (cook 比例映射到 min..max)。
+            float weaponScale = d.ThrowSpeed > 0f ? d.ThrowSpeed : 1f;
+            float charge = _cookMax > 0f ? System.Math.Clamp(_cookTime / _cookMax, 0f, 1f) : 0.5f;
+            float speed = Mathf.Lerp(ThrowSpeedMin, ThrowSpeedMax, charge) * weaponScale;
+
+            // 把所有配置一次性交给投掷物 (引信/物理/伤害都从数据表+config 来)
+            proj.Configure(d, OwnerUnitId, OwnerTeam,
+                           fuse: d.Fuse,
+                           cookMax: _cookMax,
+                           throwSpeedMin: ThrowSpeedMin,
+                           throwSpeedMax: ThrowSpeedMax,
+                           throwUpAngle: ThrowUpAngle,
+                           gravityScale: ThrowableGravityScale,
+                           bounceDamping: ThrowableBounceDamping,
+                           friction: ThrowableFriction,
+                           radiusDamage: ThrowableRadiusDamage,
+                           mass: ThrowableMass);
+
+            proj.Throw(dir, speed);
+
+            // 烹饪时间会缩短实际引信 (捏得越久, 落地后爆得越早)
+            if (_cookTime > 0f)
+                proj.ReduceFuse(System.MathF.Max(0.25f, _cookTime));
+
+            _cooking = false;
+            _cookTime = 0f;
+
+            Fired?.Invoke(this, default);
+        }
+
+        // ================================================================== 换弹
+
+        public bool TryReload()
+        {
+            var d = Def;
+            if (d == null || !d.IsGun) return false;
+            if (State == WeaponState.Reloading || State == WeaponState.Deploying) return false;
+            if (MagAmmo >= d.Mag || ReserveAmmo <= 0) return false;
+
+            _reloadTactical = MagAmmo > 0;
+            float dur = _reloadTactical ? d.ReloadTactical : d.ReloadEmpty;
+            State = WeaponState.Reloading;
+            _reloadEndTime = (float)Time.GetTicksMsec() / 1000f + dur;
+            Recoil.Reset();
+            ReloadChanged?.Invoke(this, true);
+            return true;
+        }
+
+        private void FinishReload()
+        {
+            var d = Def;
+            if (d == null) { State = WeaponState.Idle; return; }
+
+            int need = d.Mag - MagAmmo;
+            int take = System.MathF.Min(need, ReserveAmmo);
+            MagAmmo += take;
+            ReserveAmmo -= take;
+
+            State = WeaponState.Idle;
+            ReloadChanged?.Invoke(this, false);
+        }
+
+        /// <summary>打断换弹 (切枪/死亡)。</summary>
+        public void CancelReload()
+        {
+            if (State != WeaponState.Reloading) return;
+            State = WeaponState.Idle;
+            ReloadChanged?.Invoke(this, false);
+        }
+
+        // ================================================================== 散布 / 后坐力
+
+        private void UpdateSpread(float dt, WeaponDef d)
+        {
+            // 移动惩罚: 速度越快散布越大, 蹲下/静步反而更准
+            float moveFactor = 1f;
+            if (Body != null)
+            {
+                moveFactor = 1f + Body.Speed01 * (d.SpreadMove - 1f) * d.MovePenalty;
+                if (Body.IsCrouching) moveFactor *= 0.7f;
+                if (Body.IsWalking) moveFactor *= 0.85f;
+                if (Body.IsAirborne) moveFactor *= 1.6f;
+            }
+
+            // ADS 收散布
+            float adsFactor = 1f;
+            if (Cam != null) adsFactor = Mathf.Lerp(1f, AdsSpreadScale, Cam.Ads01);
+
+            float target = d.SpreadBase * moveFactor * adsFactor;
+
+            // 向目标值收敛: spread_recovery 是"每秒恢复的度数", 直接乘 dt 就是本帧步长。
+            // 之前误写成 recovery*dt*10 会让恢复快 10 倍, 连发散布根本涨不起来。
+            float recovery = d.SpreadRecovery * dt;
+            CurrentSpreadDeg = Mathf.MoveToward(CurrentSpreadDeg, target, recovery);
+            CurrentSpreadDeg = System.Math.Clamp(CurrentSpreadDeg, d.SpreadBase * 0.5f, d.SpreadMax);
+
+            if (Cam != null) Cam.CurrentSpreadDeg = CurrentSpreadDeg;
+        }
+
+        /// <summary>开镜时的散布折扣 (数据表无此字段, 见报告"假设")。</summary>
+        public const float AdsSpreadScale = 0.45f;
+
+        private void AddSpreadPerShot(WeaponDef d)
+        {
+            CurrentSpreadDeg = System.MathF.Min(d.SpreadMax, CurrentSpreadDeg + d.SpreadAddPerShot);
+        }
+
+        private void UpdateRecoil(float dt)
+        {
+            if (!_triggerHeld) Recoil.OnRelease();
+            Recoil.Update(dt);
+        }
+
+        // ================================================================== 表现
+
+        private void BuildViewModel()
+        {
+            var d = Def;
+            string cls = d != null ? d.ClassId : "";
+            _viewModel = ViewModelFactory.Build(cls);
+            _viewModel.Name = "ViewModel";
+            AddChild(_viewModel);
+
+            // 枪口闪光: 一个小的自发光盒, 平时隐藏
+            _muzzleFlash = new MeshInstance3D
+            {
+                Name = "MuzzleFlash",
+                Mesh = new BoxMesh { Size = new Vector3(0.06f, 0.06f, 0.12f) },
+                Visible = false,
+            };
+            _muzzleFlash.MaterialOverride = new StandardMaterial3D
+            {
+                AlbedoColor = new Color(1f, 0.85f, 0.5f),
+                ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            };
+            _viewModel.AddChild(_muzzleFlash);
+        }
+
+        private void RebuildViewModel()
+        {
+            var old = _viewModel;
+            _viewModel = null;
+            if (old != null) old.QueueFree();
+
+            BuildViewModel();
+            if (Cam != null) Cam.ViewModel = _viewModel;
+        }
+
+        private void SpawnMuzzleFlash(WeaponDef d)
+        {
+            if (_muzzleFlash == null) return;
+            float scale = d.MuzzleFlashScale;
+            _muzzleFlash.Scale = new Vector3(scale, scale, scale);
+            _muzzleFlash.Visible = true;
+            _muzzleFlashTime = 0.045f;
+        }
+
+        private void UpdateMuzzleFlash(float dt)
+        {
+            if (_muzzleFlash == null || !_muzzleFlash.Visible) return;
+            _muzzleFlashTime -= dt;
+            if (_muzzleFlashTime <= 0f) _muzzleFlash.Visible = false;
+        }
+
+        private void SpawnTracer(Vector3 origin, HitResult hit)
+        {
+            // 曳光弹: 一条细长的自发光盒子, 从枪口拉到命中点, 极短时间后消失。
+            // 用 CreateTimer 而不是每帧遍历列表: 曳光弹存活期只有几帧, 定时器开销更低。
+            Vector3 dir = hit.WorldPos - origin;
+            float len = dir.Length();
+            if (len < 0.1f) return;
+            dir /= len;
+
+            Vector3 end = hit.Hit ? hit.WorldPos : origin + dir * 60f;
+            Vector3 mid = (origin + end) * 0.5f;
+
+            var tracer = new MeshInstance3D
+            {
+                Mesh = new BoxMesh { Size = new Vector3(0.015f, 0.015f, len) },
+                MaterialOverride = new StandardMaterial3D
+                {
+                    AlbedoColor = new Color(1f, 0.9f, 0.6f),
+                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                    Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+                    AlphaScissorThreshold = 0.1f,
+                },
+            };
+
+            var tree = GetTree();
+            if (tree == null || tree.CurrentScene == null) return;
+            tree.CurrentScene.AddChild(tracer);
+            tracer.GlobalPosition = mid;
+            tracer.LookAt(end, Vector3.Up);
+
+            tree.CreateTimer(0.05).Timeout += () =>
+            {
+                if (GodotObject.IsInstanceValid(tracer)) tracer.QueueFree();
+            };
+        }
+
+        private void UpdateViewModelMotion(float dt, WeaponDef d)
+        {
+            var vm = _viewModel;
+            if (vm == null) return;
+
+            // 换弹/切枪/近战时给视图模型一个明显的动作, 让状态"看得见"
+            float now = (float)Time.GetTicksMsec() / 1000f;
+            Vector3 target = Vector3.Zero;
+
+            switch (State)
+            {
+                case WeaponState.Reloading:
+                    float prog = ReloadProgress(now);
+                    target = new Vector3(0f, -0.12f * Mathf.Sin(prog * Mathf.Pi), 0.05f);
+                    break;
+                case WeaponState.Deploying:
+                    target = new Vector3(0f, -0.25f, 0.15f);
+                    break;
+                case WeaponState.MeleeSwing:
+                    float mp = MeleeProgress(now);
+                    target = new Vector3(Mathf.Sin(mp * Mathf.Pi) * 0.25f, 0.05f, -0.2f * mp);
+                    break;
+                case WeaponState.BoltCycle:
+                    float bp = BoltProgress(now);
+                    target = new Vector3(0.04f * bp, 0f, 0.06f * bp);
+                    break;
+            }
+
+            vm.Position = vm.Position.MoveToward(target, 6f * dt);
+        }
+
+        private float ReloadProgress(float now)
+        {
+            if (State != WeaponState.Reloading) return 0f;
+            float dur = _reloadTactical ? (Def != null ? Def.ReloadTactical : 1f) : (Def != null ? Def.ReloadEmpty : 1f);
+            float elapsed = _reloadEndTime - now;
+            return dur > 0f ? 1f - System.Math.Clamp(elapsed / dur, 0f, 1f) : 1f;
+        }
+
+        private float MeleeProgress(float now)
+        {
+            if (Def == null || State != WeaponState.MeleeSwing) return 0f;
+            float elapsed = _meleeEndTime - now;
+            return Def.SwingTime > 0f ? 1f - System.Math.Clamp(elapsed / Def.SwingTime, 0f, 1f) : 1f;
+        }
+
+        private float BoltProgress(float now)
+        {
+            if (Def == null || State != WeaponState.BoltCycle) return 0f;
+            float elapsed = _boltEndTime - now;
+            return Def.BoltTime > 0f ? 1f - System.Math.Clamp(elapsed / Def.BoltTime, 0f, 1f) : 1f;
+        }
+
+        // ================================================================== 外部接口
+
+        /// <summary>给 HUD 用: 当前武器是否还有备弹。</summary>
+        public bool HasReserveAmmo => ReserveAmmo > 0;
+
+        /// <summary>给 HUD 用: 剩余投掷物数量。</summary>
+        public int ThrowableCount => _throwCount;
+
+        /// <summary>重置 (复活时调用)。</summary>
+        public void ResetForRespawn()
+        {
+            CancelReload();
+            State = WeaponState.Idle;
+            Recoil.Reset();
+            CurrentSpreadDeg = Def != null ? Def.SpreadBase : 0f;
+            _triggerHeld = false;
+            _triggerHeldPrev = false;
+            _cooking = false;
+            _cookTime = 0f;
+        }
+    }
+}

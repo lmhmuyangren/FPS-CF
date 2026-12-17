@@ -1,0 +1,36 @@
+[gd_scene load_steps=3 format=3 uid="uid://ironflow_match"]
+
+[ext_resource type="Script" path="res://src/Game/MatchRunner.cs" id="1_runner"]
+[ext_resource type="PackedScene" path="res://scenes/units/unit.tscn" id="2_unit"]
+
+[node name="Match" type="Node3D"]
+script = ExtResource("1_runner")
+
+[node name="WorldRoot" type="Node3D" parent="."]
+
+[node name="UnitRoot" type="Node3D" parent="."]
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.707107, 0.707107, 0, -0.707107, 0.707107, 0, 24, 0)
+light_energy = 1.05
+shadow_enabled = true
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+
+[node name="HudLayer" type="CanvasLayer" parent="."]
+
+[node name="HudRoot" type="Control" parent="HudLayer"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+
+[node name="RadarHost" type="Control" parent="HudLayer/HudRoot"]
+layout_mode = 1
+
+[node name="TacticalMapHost" type="Control" parent="HudLayer/HudRoot"]
+layout_mode = 1
+visible = false

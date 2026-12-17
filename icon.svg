@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- 铁流行动 / IRONFLOW PROTOCOL — 原创图标: 准星 + 流向箭头 -->
+  <rect width="128" height="128" rx="18" fill="#141821"/>
+  <circle cx="64" cy="64" r="38" fill="none" stroke="#3d4657" stroke-width="5"/>
+  <circle cx="64" cy="64" r="20" fill="none" stroke="#e8543f" stroke-width="4"/>
+  <path d="M64 18 L64 44 M64 84 L64 110 M18 64 L44 64 M84 64 L110 64"
+        stroke="#e8543f" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="64" cy="64" r="6" fill="#4a9de8"/>
+  <path d="M30 98 L52 76 L98 30" stroke="#4a9de8" stroke-width="4"
+        stroke-linecap="round" fill="none" opacity="0.55"/>
+</svg>

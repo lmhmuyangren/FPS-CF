@@ -1,0 +1,1321 @@
+using Godot;
+using IronFlow.Combat;
+using IronFlow.Core;
+using System;
+using System.Collections.Generic;
+
+namespace IronFlow.AI
+{
+    /// <summary>
+    /// 机器人开火所需的最小武器契约。
+    /// <para>宿主 (任务 B 的 <c>IronFlow.Combat.WeaponInstance</c>) 只要包一层适配器即可:
+    /// <c>CanFireNow</c> 映射到"弹匣有余弹 且 不在换弹 且 冷却结束",
+    /// <c>FireAt</c> 映射到"把枪口转向 aimDirection 并打一发 hitscan",
+    /// <c>Reload</c> 映射到装填。</para>
+    /// </summary>
+    public interface IBotWeapon
+    {
+        /// <summary>true = 此刻可以开火 (弹匣非空、不在换弹、冷却结束)。</summary>
+        bool CanFireNow { get; }
+
+        /// <summary>
+        /// 朝指定方向开火。
+        /// </summary>
+        /// <param name="worldTargetPoint">希望命中的世界点 (头部或躯干)。</param>
+        /// <param name="aimDirection">枪口朝向 (单位向量)。命中判定以此为准, 而不是直接指向 targetPoint。</param>
+        void FireAt(Vector3 worldTargetPoint, Vector3 aimDirection);
+
+        /// <summary>装填。</summary>
+        void Reload();
+    }
+
+    /// <summary>
+    /// 目标点行为契约 (爆破模式的下包/拆包)。
+    /// <para>任务 D 的 <c>IronFlow.Modes.Demolition</c> 实现它并注入到 <see cref="BotBrain.Objective"/>。
+    /// 未注入时机器人只会站到包点上, 不会假装下包。</para>
+    /// </summary>
+    public interface IObjectiveHandler
+    {
+        /// <summary>开始下包/拆包。返回 false = 当前不允许 (例如不是持包者)。</summary>
+        bool BeginObjective(UnitBody actor);
+
+        /// <summary>每帧推进进度。返回 true = 已完成。</summary>
+        bool TickObjective(UnitBody actor, float deltaTime);
+
+        /// <summary>被打断/放弃。</summary>
+        void CancelObjective(UnitBody actor);
+
+        /// <summary>该单位是否携带 C4。</summary>
+        bool IsCarrier(UnitBody actor);
+
+        /// <summary>当前该单位应去的目标包点 id ("A"/"B")。</summary>
+        string TargetSiteId(UnitBody actor);
+    }
+
+    /// <summary>机器人战术状态。</summary>
+    public enum BotState : byte
+    {
+        Patrol = 0,      // 沿路线巡逻
+        Alert = 1,       // 听到/看到动静, 正在靠近或转头
+        Engage = 2,      // 交火中
+        Reposition = 3,  // 换个位置打
+        Flank = 4,       // 绕后
+        GuardSite = 5,   // 守点
+        Retreat = 6,     // 残血撤退
+        Dead = 7,        // 已死亡, 等复活
+    }
+
+    /// <summary>出生时的角色分工。</summary>
+    public enum BotRole : byte
+    {
+        Attacker = 0,    // 进攻: 推 site_a / site_b / mid
+        Defender = 1,    // 防守: 守 guard_a / guard_b / nest_*
+        PushMid = 2,     // 团队竞技: 全员压中 / 压敌方出生
+    }
+
+    /// <summary>
+    /// 机器人大脑 —— 驱动一个已存在的 <see cref="UnitBody"/>, 不继承它。
+    ///
+    /// <para>宿主场景的搭建方式:</para>
+    /// <code>
+    /// Node3D (单位根)
+    ///  └─ UnitBody            (res://scenes/units/unit.tscn, 任务 G/B 提供)
+    ///       └─ BotBrain       (本脚本, 作为 UnitBody 的子节点或场景根)
+    /// </code>
+    /// <para>然后在 Inspector 里把 <c>Body</c> 指到那个 UnitBody。
+    /// 宿主负责在生成机器人前调用 <see cref="Configure"/> 注入地图/状态/武器/导航。</para>
+    ///
+    /// <para>决策频率由 <c>config_global.yaml</c> 的 <c>bot.tick_think</c> 控制 (默认 0.12s),
+    /// 而不是每帧。每帧只做移动与开火这两件必须高频的事。</para>
+    /// </summary>
+    public partial class BotBrain : Node
+    {
+        // ------------------------------------------------------------------
+        // 注入点
+        // ------------------------------------------------------------------
+
+        /// <summary>被驱动的单位。必须由宿主在启动前设置。</summary>
+        [Export] public UnitBody? Body { get; set; }
+
+        /// <summary>武器。为 null 时机器人只会移动不会开火 (便于单元测试/占位)。</summary>
+        [Export] public IBotWeapon? Weapon { get; set; }
+
+        /// <summary>目标点处理器 (爆破模式)。为 null 时下包行为退化为"站住不动"。</summary>
+        [Export] public IObjectiveHandler? Objective { get; set; }
+
+        /// <summary>导航图。为 null 时 <see cref="_Ready"/> 里会按 Map 自动建。</summary>
+        [Export] public BotNavigator? Navigator { get; set; }
+
+        /// <summary>感知层。为 null 时 <see cref="_Ready"/> 里会自动建。</summary>
+        [Export] public BotPerception? Perception { get; set; }
+
+        /// <summary>共享运行时状态 (雷达数据源)。由宿主注入。</summary>
+        public RuntimeState? Runtime { get; set; }
+
+        /// <summary>地图数据。由宿主注入; 导航图与出生点都从这里取。</summary>
+        public MapData? Map { get; set; }
+
+        /// <summary>同场所有单位 (避让 + 找敌人 + 声音归因)。由宿主注入。</summary>
+        public IReadOnlyList<UnitBody>? PeerUnits { get; set; }
+
+        /// <summary>爆破模式: 是否应该去下包。由 Demolition 模式每帧/每 tick 设置。</summary>
+        [Export] public bool ShouldPlant { get; set; }
+
+        /// <summary>当前模式 id ("team_deathmatch" / "demolition")。影响复活延迟与角色分配。</summary>
+        [Export] public string ModeId { get; set; } = "team_deathmatch";
+
+        /// <summary>当前角色。由 <see cref="AssignRole"/> 在出生时设定; 宿主也可覆盖。</summary>
+        [Export] public BotRole Role { get; set; } = BotRole.Attacker;
+
+        /// <summary>当前战术状态 (只读, 给 HUD/调试用)。</summary>
+        public BotState CurrentState { get; private set; } = BotState.Patrol;
+
+        /// <summary>当前锁定的敌人 (只读)。</summary>
+        public UnitBody? Target { get; private set; }
+
+        /// <summary>调试: 把状态机变化打到控制台。</summary>
+        [Export] public bool DebugLog { get; set; }
+
+        // ------------------------------------------------------------------
+        // 来自 config_global.yaml 的 bot: 段 —— 由 Configure() 注入, 这里只放兜底默认值
+        // ------------------------------------------------------------------
+
+        private float _tickThink = 0.12f;
+        private float _reactionMin = 0.16f;
+        private float _reactionMax = 0.42f;
+        private float _aimTurnSpeed = 7.5f;
+        private float _aimErrorRad = 0.042f;      // 2.4°
+        private float _burstPauseMin = 0.12f;
+        private float _burstPauseMax = 0.55f;
+        private float _preferredRange = 12.0f;
+        private float _hearRange = 34.0f;
+        private float _sightRange = 90.0f;
+        private float _fovRad = MathHelper.DegreesToRadians(130.0f);
+        private float _strafeMin = 0.5f;
+        private float _strafeMax = 1.4f;
+        private float _headshotChance = 0.18f;
+
+        // 移动参数 (对齐 config 的 player: 段)
+        private float _speedRun = 5.4f;
+        private float _speedWalk = 3.1f;
+        private float _respawnDelay = 3.0f;
+
+        // ------------------------------------------------------------------
+        // 运行时状态
+        // ------------------------------------------------------------------
+
+        private float _thinkTimer;
+        private float _reactionTimer;        // > 0 表示还在反应延迟里, 不开枪
+        private float _burstTimer;           // > 0 表示正在射击间隔里
+        private int _shotsInBurst;
+        private float _strafeTimer;
+        private float _strafeDir;            // -1..1
+        private float _respawnTimer;
+        private float _objectiveProgress;
+        private bool _planting;
+        private float _repositionTimer;
+        private float _guardHoldTimer;
+
+        private readonly List<NavNode> _patrolRoute = new();
+        private int _patrolIndex;
+        private bool _routeReversed;
+        private System.Random _rng = new();
+
+        private float _yaw;                  // 当前朝向 (弧度, 0 = +X)
+        private float _pitch;
+        private Vector2 _lastFootstepAnchor;  // 上次报脚步时的俯视位置
+        private float _stepSpeedThreshold = 2.2f;   // config: player.step_speed_threshold
+        private float _stepDistance = 2.2f;         // 每走这么多米报一次脚步
+
+        /// <summary>是否已初始化完成。</summary>
+        public bool IsReady { get; private set; }
+
+        // ------------------------------------------------------------------
+        // 宿主入口
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 宿主在把机器人放进场景前调用一次, 注入所有外部依赖并读取配置表。
+        /// <paramref name="configBot"/> 是 <c>data/config_global.yaml</c> 里 <c>bot:</c> 段的键值表
+        /// (通常来自 <c>GameConfig.Current.Bots</c>); 传 null 时用本文件的兜底默认值。
+        /// <para>导航图按地图缓存, 多机器人共享同一张图 (建图只跑一次)。</para>
+        /// </summary>
+        public void Configure(MapData map, RuntimeState? runtime,
+            Godot.Collections.Dictionary? configBot = null, Godot.Collections.Dictionary? configPlayer = null)
+        {
+            Map = map;
+            Runtime = runtime;
+            ReadConfig(configBot, configPlayer);
+
+            // 导航图: 图是每地图共享的 (建图只跑一次), 但路径/卡住/避让状态是每机器人自己的
+            if (Navigator == null || !ReferenceEquals(Navigator.Map, map))
+                Navigator = new BotNavigator(map);
+            if (!Navigator.IsGraphBuilt)
+            {
+                var shared = BotNavigator.SharedGraphFor(map);
+                if (!Navigator.AttachSharedGraph(shared))
+                    Navigator.BuildGraph(false);   // 共享模板不可用时退回自建 (栅格)
+            }
+            Navigator.Self = Body;
+            Navigator.Peers = PeerUnits;
+
+            // 感知层
+            if (Perception == null) Perception = new BotPerception(Body, runtime, map);
+            else Perception.Bind(map, runtime);
+            Perception.SetObserver(Body);
+            Perception.SightRange = _sightRange;
+            Perception.FovDeg = MathHelper.RadiansToDegrees(_fovRad);
+            Perception.HearRange = _hearRange;
+            Perception.PeerUnits = PeerUnits;
+            Perception.SoundHeard += OnSoundHeard;
+
+            if (Body != null)
+            {
+                _yaw = Body.GlobalRotation.Y;
+                _pitch = Body.GlobalRotation.X;
+            }
+        }
+
+        /// <summary>从配置表读取 bot: 段。所有键名与 data/config_global.yaml 一致。</summary>
+        private void ReadConfig(Godot.Collections.Dictionary? bot, Godot.Collections.Dictionary? player)
+        {
+            if (bot != null)
+            {
+                _tickThink = Num(bot, "tick_think", _tickThink);
+                _reactionMin = Num(bot, "reaction_time_min", _reactionMin);
+                _reactionMax = Num(bot, "reaction_time_max", _reactionMax);
+                _aimTurnSpeed = Num(bot, "aim_turn_speed", _aimTurnSpeed);
+                _aimErrorRad = MathHelper.DegreesToRadians(Num(bot, "aim_error_deg", 2.4f));
+                _burstPauseMin = Num(bot, "burst_pause_min", _burstPauseMin);
+                _burstPauseMax = Num(bot, "burst_pause_max", _burstPauseMax);
+                _preferredRange = Num(bot, "preferred_range", _preferredRange);
+                _hearRange = Num(bot, "hear_range", _hearRange);
+                _sightRange = Num(bot, "sight_range", _sightRange);
+                _headshotChance = Num(bot, "headshot_chance", _headshotChance);
+
+                // strafe_change_interval 是个 [min, max] 数组
+                if (bot.Contains("strafe_change_interval"))
+                {
+                    var arr = bot["strafe_change_interval"] as Godot.Collections.Array;
+                    if (arr != null && arr.Count >= 2)
+                    {
+                        _strafeMin = (float)arr[0].AsDouble();
+                        _strafeMax = (float)arr[1].AsDouble();
+                    }
+                }
+            }
+
+            if (player != null)
+            {
+                _speedRun = Num(player, "speed_run", _speedRun);
+                _speedWalk = Num(player, "speed_walk", _speedWalk);
+                _respawnDelay = Num(player, "respawn_delay_team", _respawnDelay);
+            }
+        }
+
+        private static float Num(Godot.Collections.Dictionary d, string key, float def)
+        {
+            if (!d.Contains(key)) return def;
+            Variant v = d[key];
+            return v.VariantType switch
+            {
+                Variant.Type.Int => v.AsDouble(),
+                Variant.Type.Float => (float)v.AsDouble(),
+                _ => def,
+            };
+        }
+
+        /// <summary>
+        /// 出生/复活后调用: 分配角色、挑巡逻路线、进入 Patrol。
+        /// 宿主在实例化机器人后调用一次; <see cref="Body"/> 的 Respawn 之后也会被内部调用。
+        /// </summary>
+        public void Spawn(BotRole role, Vector3 spawnWorldPos)
+        {
+            Role = role;
+            Target = null;
+            _planting = false;
+            _objectiveProgress = 0f;
+            _shotsInBurst = 0;
+            _burstTimer = 0f;
+            _reactionTimer = 0f;
+            _repositionTimer = 0f;
+            _respawnTimer = 0f;
+            _guardHoldTimer = 0f;
+            _thinkTimer = 0f;
+            _strafeTimer = 0f;
+            _strafeDir = 0f;
+            _lastFootstepAnchor = default;
+
+            if (Body != null)
+            {
+                Body.GlobalPosition = spawnWorldPos;
+                _yaw = Body.GlobalRotation.Y;
+            }
+
+            BuildPatrolRoute();
+            SetState(BotState.Patrol);
+
+            if (Navigator != null)
+            {
+                var first = NextPatrolNode();
+                if (first != null) Navigator.SetGoal(NodeWorldOf(first));
+            }
+
+            if (DebugLog)
+                GD.Print($"[BotBrain] {Body?.UnitId} 出生 role={Role} state=Patrol");
+        }
+
+        // ------------------------------------------------------------------
+        // Godot 生命周期
+        // ------------------------------------------------------------------
+
+        public override void _EnterTree()
+        {
+            base._EnterTree();
+
+            // Body 可能是在 Inspector 里指的, 也可能宿主还没设 —— 两种情况都要能起来
+            if (Body == null)
+            {
+                Body = GetParentOrNull<UnitBody>();
+                if (Body == null)
+                    GD.PushWarning("[BotBrain] 没有 Body: 请在 Inspector 里指派, 或把 BotBrain 挂在 UnitBody 下面。");
+            }
+
+            if (Map != null && Perception == null)
+            {
+                // 宿主只设了 Map 没调 Configure 的兜底路径
+                Perception = new BotPerception(Body, Runtime, Map);
+                Perception.SoundHeard += OnSoundHeard;
+            }
+            if (Map != null && Navigator == null)
+            {
+                Navigator = new BotNavigator(Map);
+                if (!Navigator.IsGraphBuilt)
+                {
+                    var shared = BotNavigator.SharedGraphFor(Map);
+                    if (!Navigator.AttachSharedGraph(shared)) Navigator.BuildGraph(false);
+                }
+            }
+            if (Navigator != null && Body != null) Navigator.Self = Body;
+            if (Navigator != null) Navigator.Peers = PeerUnits;
+            if (Perception != null) Perception.PeerUnits = PeerUnits;
+
+            // 物理空间此时才真正就绪 (_EnterTree 里世界已挂上), 补做建图时的射线复核。
+            // 只跑一次: VerifyWithPhysics 内部有 _physicsVerified 门闩。
+            Navigator?.VerifyWithPhysics();
+
+            IsReady = true;
+        }
+
+        public override void _ExitTree()
+        {
+            base._ExitTree();
+            if (Perception != null)
+            {
+                Perception.SoundHeard -= OnSoundHeard;
+                Perception.Dispose();
+            }
+            IsReady = false;
+        }
+
+        public override void _Process(double delta)
+        {
+            var body = Body;
+            if (!IsReady || body == null) return;
+            if (!GodotObject.IsInstanceValid(body)) return;
+
+            // --- 死亡: 等复活延迟后重生并回到 Patrol ---
+            if (body.State != UnitState.Alive)
+            {
+                HandleDeath((float)delta);
+                return;
+            }
+
+            float dt = (float)delta;
+
+            // --- 思考节拍 ---
+            _thinkTimer -= dt;
+            if (_thinkTimer <= 0f)
+            {
+                _thinkTimer = _tickThink;
+                Think();
+            }
+
+            // --- 高频部分: 移动 + 开火 ---
+            TickMovement(dt);
+            TickCombat(dt);
+            EmitFootsteps();
+        }
+
+        // ------------------------------------------------------------------
+        // 死亡 / 复活
+        // ------------------------------------------------------------------
+
+        private void HandleDeath(float dt)
+        {
+            if (CurrentState != BotState.Dead) SetState(BotState.Dead);
+
+            Target = null;
+            _planting = false;
+            Navigator?.ClearGoal();
+
+            // respawn_delay_bomb = -1 表示本回合不再复活 —— 那种模式下宿主不会把机器人放回来,
+            // 这里只需要保持 Dead 状态即可。
+            float delay = ModeId == "demolition" ? -1f : _respawnDelay;
+            if (delay < 0f) return;
+
+            _respawnTimer -= dt;
+            if (_respawnTimer > 0f) return;
+
+            // 到点了: 挑一个离已知敌人最远的出生点
+            Vector3 pos = PickSafeSpawn();
+            float yaw = FaceTowardMapCenter(pos);
+            Body!.Respawn(pos, yaw);
+
+            _respawnTimer = 0f;
+            Spawn(Role, pos);
+            if (DebugLog) GD.Print($"[BotBrain] {Body.UnitId} 复生于 {pos}");
+        }
+
+        /// <summary>
+        /// 挑一个"离已知敌人最远"的出生点。
+        /// <para>注意: 这里读的"已知敌人"来自 <see cref="BotPerception.Memory"/> (私有记忆) 与
+        /// 我方 UnitIntel, **不是**全图透视 —— 机器人只知道它自己感知到的东西。</para>
+        /// </summary>
+        private Vector3 PickSafeSpawn()
+        {
+            var map = Map;
+            var body = Body;
+            if (map == null || body == null) return body != null ? body.GlobalPosition : Vector3.Zero;
+
+            var spawns = map.SpawnPoints(body.Team);
+            if (spawns == null || spawns.Count == 0)
+                return MapData.TopDownToWorld(map.Bounds.GetCenter().X, map.Bounds.GetCenter().Y, 0f);
+
+            // 收集威胁点 (私有记忆里最近被感知到的敌人位置)
+            var threats = new List<Vector2>();
+            if (Perception != null)
+            {
+                foreach (var m in Perception.Memory)
+                {
+                    if (m.Team == Team.None || m.Team == body.Team) continue;
+                    if (!m.IsFresh(12f)) continue;
+                    threats.Add(MapData.WorldToTopDown(m.LastPos));
+                }
+            }
+
+            Vector2 best = spawns[0];
+            float bestScore = float.NegativeInfinity;
+            foreach (var s in spawns)
+            {
+                float score = 0f;
+                if (threats.Count == 0)
+                {
+                    // 没有威胁情报 -> 随便挑一个 (用确定性哈希保证每次不一样但不随机抖动)
+                    score = BotPerceptionHash(s);
+                }
+                else
+                {
+                    float nearest = float.MaxValue;
+                    foreach (var t in threats)
+                    {
+                        float d = s.DistanceTo(t);
+                        if (d < nearest) nearest = d;
+                    }
+                    score = nearest + BotPerceptionHash(s) * 0.5f;   // 小随机量避免 everyone 挤同一点
+                }
+                if (score <= bestScore) continue;
+                bestScore = score;
+                best = s;
+            }
+            return MapData.TopDownToWorld(best.X, best.Y, 0f);
+        }
+
+        private static float BotPerceptionHash(Vector2 v)
+        {
+            int seed = (int)(v.X * 37f) * 7919 + (int)(v.Y * 37f);
+            uint x = (uint)seed;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            return (x % 1000u) / 1000f;
+        }
+
+        private float FaceTowardMapCenter(Vector3 pos)
+        {
+            var map = Map;
+            if (map == null) return 0f;
+            Vector2 c = map.Bounds.GetCenter();
+            Vector2 to = c - MapData.WorldToTopDown(pos);
+            if (to.LengthSquared() < 1e-4f) return 0f;
+            // 俯视 (x,y) -> 世界 (x, -z): yaw = atan2(-dy, dx)
+            return MathF.Atan2(-to.Y, to.X);
+        }
+
+        // ------------------------------------------------------------------
+        // 角色分配
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 按模式与队伍分配角色。
+        /// <para>团队竞技: 全员 <see cref="BotRole.PushMid"/> —— 大家都往中/敌方出生压。</para>
+        /// <para>爆破: 按 <see cref="IObjectiveHandler.TargetSiteId"/> 或随机分成进攻方/防守方,
+        /// 进攻方拿 site_a/site_b/mid 节点, 防守方拿 guard_a/guard_b/nest_* 节点。</para>
+        /// </summary>
+        public void AssignRole()
+        {
+            var body = Body;
+            if (body == null) return;
+
+            if (ModeId == "team_deathmatch")
+            {
+                Role = BotRole.PushMid;
+                return;
+            }
+
+            // 爆破: 持包者一定算进攻方
+            if (Objective != null && Objective.IsCarrier(body))
+            {
+                Role = BotRole.Attacker;
+                return;
+            }
+
+            // 没有目标点信息时按 UnitId 奇偶分队 (确定性, 不会每次都变)
+            int parity = Math.Abs(body.UnitId) % 2;
+            Role = parity == 0 ? BotRole.Attacker : BotRole.Defender;
+
+            if (DebugLog) GD.Print($"[BotBrain] {body.UnitId} 分配角色 {Role}");
+        }
+
+        // ------------------------------------------------------------------
+        // 巡逻路线
+        // ------------------------------------------------------------------
+
+        /// <summary>按角色挑一条巡逻/驻守路线 (基于节点 tag)。</summary>
+        private void BuildPatrolRoute()
+        {
+            var nav = Navigator;
+            _patrolRoute.Clear();
+            _patrolIndex = 0;
+            _routeReversed = false;
+            if (nav == null || !nav.IsGraphBuilt) nav?.BuildGraph(false);
+            if (nav == null) return;
+
+            List<NavNode> pool;
+            switch (Role)
+            {
+                case BotRole.Defender:
+                    // 守点: guard_a / guard_b / nest_*
+                    pool = new List<NavNode>();
+                    pool.AddRange(nav.NodesWithTag("guard_a"));
+                    pool.AddRange(nav.NodesWithTag("guard_b"));
+                    foreach (var n in nav.Nodes)
+                        foreach (var t in n.Tags)
+                            if (t.StartsWith("nest_") && !pool.Contains(n)) pool.Add(n);
+                    if (pool.Count == 0) pool.AddRange(nav.NodesWithTag("site_a"));
+                    break;
+
+                case BotRole.PushMid:
+                    // 团队竞技: 压中路
+                    pool = nav.NodesWithTag("mid");
+                    if (pool.Count == 0) pool.AddRange(nav.NodesWithTag("route_mid"));
+                    if (pool.Count == 0) pool.AddRange(nav.Nodes);
+                    break;
+
+                default:
+                    // 进攻: site_a / site_b / mid 轮换
+                    pool = new List<NavNode>();
+                    pool.AddRange(nav.NodesWithTag("site_a"));
+                    pool.AddRange(nav.NodesWithTag("site_b"));
+                    pool.AddRange(nav.NodesWithTag("mid"));
+                    if (pool.Count == 0) pool.AddRange(nav.Nodes);
+                    break;
+            }
+
+            if (pool.Count == 0) return;
+
+            // 从离自己最近的那个开始, 避免"出生在家门口却要去地图另一头"
+            Vector2 me = Body != null ? MapData.WorldToTopDown(Body.GlobalPosition) : Vector2.Zero;
+            int best = 0;
+            float bestD = float.MaxValue;
+            for (int i = 0; i < pool.Count; i++)
+            {
+                float d = me.DistanceTo(pool[i].Pos);
+                if (d >= bestD) continue;
+                bestD = d;
+                best = i;
+            }
+            _patrolRoute.Add(pool[best]);
+
+            // 再挑 2 个不同的点, 形成一条小环线
+            int guard = 0;
+            while (_patrolRoute.Count < 3 && guard++ < pool.Count * 3)
+            {
+                var cand = pool[_rng.Next(pool.Count)];
+                bool dup = false;
+                foreach (var p in _patrolRoute) if (p == cand) { dup = true; break; }
+                if (dup) continue;
+                _patrolRoute.Add(cand);
+            }
+        }
+
+        private NavNode? NextPatrolNode()
+        {
+            if (_patrolRoute.Count == 0) return null;
+            _patrolIndex++;
+            if (_patrolIndex >= _patrolRoute.Count)
+            {
+                _patrolIndex = 0;
+                _routeReversed = !_routeReversed;
+                if (_routeReversed) _patrolRoute.Reverse();
+            }
+            return _patrolRoute[_patrolIndex];
+        }
+
+        // ------------------------------------------------------------------
+        // 状态机
+        // ------------------------------------------------------------------
+
+        private void SetState(BotState s)
+        {
+            if (CurrentState == s) return;
+            CurrentState = s;
+            if (DebugLog && Body != null)
+                GD.Print($"[BotBrain] {Body.UnitId}: {CurrentState}");
+        }
+
+        /// <summary>每个 tick_think 跑一次的决策。</summary>
+        private void Think()
+        {
+            var body = Body;
+            if (body == null || !GodotObject.IsInstanceValid(body)) return;
+            if (body.State != UnitState.Alive) { SetState(BotState.Dead); return; }
+
+            Perception?.PruneMemory(20f);
+            Perception?.PruneSoundCache();
+
+            // 刷新目标: 优先已锁定的, 其次扫一遍找新的
+            UpdateTarget();
+
+            // 低血 -> 撤退
+            if (body.Health <= body.MaxHealth * 0.25f && CurrentState != BotState.Retreat)
+            {
+                SetState(BotState.Retreat);
+                _repositionTimer = 0f;
+            }
+
+            switch (CurrentState)
+            {
+                case BotState.Patrol: TickPatrol(body); break;
+                case BotState.Alert: TickAlert(body); break;
+                case BotState.Engage: TickEngage(body); break;
+                case BotState.Reposition: TickReposition(body); break;
+                case BotState.Flank: TickFlank(body); break;
+                case BotState.GuardSite: TickGuardSite(body); break;
+                case BotState.Retreat: TickRetreat(body); break;
+                case BotState.Dead: break;
+            }
+
+            // 下包意图优先级最高 (爆破模式)
+            if (ShouldPlant) TickPlantIntent(body);
+        }
+
+        /// <summary>刷新/校验当前锁定目标。</summary>
+        private void UpdateTarget()
+        {
+            var body = Body;
+            var per = Perception;
+            if (body == null || per == null) return;
+
+            // 已有目标还看得见就继续用 (避免目标在两人之间跳动)
+            if (Target != null)
+            {
+                if (!GodotObject.IsInstanceValid(Target) || Target.State != UnitState.Alive)
+                {
+                    Target = null;
+                }
+                else if (per.CanSee(Target))
+                {
+                    return;
+                }
+                else
+                {
+                    // 暂时看不见: 给 2 秒缓冲再丢
+                    var mem = per.GetMemory(Target.UnitId);
+                    if (mem == null || !mem.IsFresh(2.0f)) Target = null;
+                }
+            }
+
+            if (Target != null) return;
+
+            Target = per.NearestVisibleEnemy();
+            if (Target != null && CurrentState is BotState.Patrol or BotState.GuardSite)
+                SetState(BotState.Alert);
+        }
+
+        private void TickPatrol(UnitBody body)
+        {
+            var nav = Navigator;
+            if (nav == null) return;
+
+            // 走到巡逻点就换下一个
+            if (nav.IsPathFinished)
+            {
+                var next = NextPatrolNode();
+                if (next != null) nav.SetGoal(NodeWorldOf(next));
+            }
+            else if (nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            {
+                // 卡住 -> 重挑路线上的点
+                var next = NextPatrolNode();
+                if (next != null) nav.SetGoal(NodeWorldOf(next));
+            }
+
+            // 防守方在守点区域里站着不动更符合战术
+            if (Role == BotRole.Defender && InOwnSite(body))
+            {
+                SetState(BotState.GuardSite);
+                _guardHoldTimer = 0f;
+            }
+        }
+
+        private void TickAlert(UnitBody body)
+        {
+            var nav = Navigator;
+            var per = Perception;
+            if (nav == null || per == null) return;
+
+            if (Target != null && per.CanSee(Target))
+            {
+                SetState(BotState.Engage);
+                _reactionTimer = _reactionMin + (float)_rng.NextDouble() * (_reactionMax - _reactionMin);
+                return;
+            }
+
+            // 有记忆里的最后位置 -> 走过去看看
+            Vector3? lastKnown = null;
+            foreach (var m in per.Memory)
+            {
+                if (m.Team == Team.None || m.Team == body.Team) continue;
+                if (!m.IsFresh(8f)) continue;
+                lastKnown = m.LastPos;
+                break;
+            }
+
+            if (lastKnown.HasValue)
+            {
+                if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+                    nav.SetGoal(lastKnown.Value);
+
+                // 走到附近还没人 -> 放弃, 回巡逻
+                if (nav.DistanceToGoal(body.GlobalPosition) < 2.5f)
+                {
+                    _repositionTimer += _tickThink;
+                    if (_repositionTimer > 3f)
+                    {
+                        _repositionTimer = 0f;
+                        Target = null;
+                        SetState(BotState.Patrol);
+                        BuildPatrolRoute();
+                    }
+                }
+            }
+            else
+            {
+                // 什么都没剩下 -> 回巡逻
+                Target = null;
+                SetState(BotState.Patrol);
+            }
+        }
+
+        private void TickEngage(UnitBody body)
+        {
+            var per = Perception;
+            if (per == null) { SetState(BotState.Patrol); return; }
+
+            if (Target == null || !per.CanSee(Target))
+            {
+                // 看不见了 -> 去最后已知位置 (Alert), 而不是愣在原地
+                if (Target == null) { SetState(BotState.Patrol); return; }
+                SetState(BotState.Alert);
+                return;
+            }
+
+            float dist = body.GlobalPosition.DistanceTo(Target.GlobalPosition);
+
+            // 残血 -> 撤
+            if (body.Health <= body.MaxHealth * 0.25f)
+            {
+                SetState(BotState.Retreat);
+                return;
+            }
+
+            // 太远 -> 靠近; 太近 -> 后撤到 preferred_range
+            if (dist > _preferredRange * 1.8f)
+            {
+                SetState(BotState.Reposition);
+                _repositionTimer = 0f;
+            }
+            else if (dist < _preferredRange * 0.45f)
+            {
+                // 太近了, 靠 strafe 拉开一点距离 (在 TickMovement 里体现)
+                _strafeDir = _rng.Next(2) == 0 ? 1f : -1f;
+            }
+
+            // 偶尔绕后: 距离合适且没被打的时候
+            if (_repositionTimer <= 0f && _rng.NextDouble() < 0.06f)
+            {
+                SetState(BotState.Flank);
+                _repositionTimer = 4f + (float)_rng.NextDouble() * 4f;
+            }
+            else
+            {
+                _repositionTimer -= _tickThink;
+            }
+        }
+
+        private void TickReposition(UnitBody body)
+        {
+            var nav = Navigator;
+            var per = Perception;
+            if (nav == null || per == null) { SetState(BotState.Patrol); return; }
+
+            if (Target == null) { SetState(BotState.Patrol); return; }
+
+            float dist = body.GlobalPosition.DistanceTo(Target.GlobalPosition);
+            if (dist <= _preferredRange * 1.3f && per.CanSee(Target))
+            {
+                SetState(BotState.Engage);
+                return;
+            }
+
+            // 挑一个离目标既不太近也不太远的点
+            if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            {
+                var node = PickRingNode(Target.GlobalPosition, _preferredRange);
+                if (node != null) nav.SetGoal(NodeWorldOf(node));
+                else nav.SetGoal(Target.GlobalPosition);
+            }
+
+            _repositionTimer += _tickThink;
+            if (_repositionTimer > 6f) { _repositionTimer = 0f; SetState(BotState.Engage); }
+        }
+
+        private void TickFlank(UnitBody body)
+        {
+            var nav = Navigator;
+            var per = Perception;
+            if (nav == null || per == null) { SetState(BotState.Patrol); return; }
+
+            if (Target == null) { SetState(BotState.Patrol); return; }
+
+            _repositionTimer -= _tickThink;
+            if (_repositionTimer <= 0f)
+            {
+                SetState(BotState.Engage);
+                return;
+            }
+
+            // 绕后 = 去目标侧后方约 90° 的节点
+            if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            {
+                var node = PickFlankNode(Target.GlobalPosition, body.GlobalRotation.Y);
+                if (node != null) nav.SetGoal(NodeWorldOf(node));
+            }
+
+            // 绕路途中发现更好打的目标就切回交火
+            if (per.CanSee(Target)) SetState(BotState.Engage);
+        }
+
+        private void TickGuardSite(UnitBody body)
+        {
+            var nav = Navigator;
+            if (nav == null) return;
+
+            _guardHoldTimer += _tickThink;
+
+            // 守点时每隔一段时间换个站位, 避免成为固定靶
+            if (_guardHoldTimer > 6f + (float)_rng.NextDouble() * 6f)
+            {
+                _guardHoldTimer = 0f;
+                var node = RandomNodeWithTags(nav, new[] { "guard_a", "guard_b", "site_a", "site_b" });
+                if (node != null) nav.SetGoal(NodeWorldOf(node));
+            }
+
+            // 敌人打到家门口 -> 回到巡逻/交火
+            if (Target != null)
+            {
+                float d = nav.DistanceToGoal(body.GlobalPosition);
+                if (d < 8f || PerceiveThreatNear(body, 18f)) SetState(BotState.Engage);
+            }
+        }
+
+        private void TickRetreat(UnitBody body)
+        {
+            var nav = Navigator;
+            if (nav == null) return;
+
+            // 撤退 = 往自家出生点方向跑
+            if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            {
+                var map = Map;
+                if (map != null && Body != null)
+                {
+                    var spawns = map.SpawnPoints(Body.Team);
+                    if (spawns != null && spawns.Count > 0)
+                    {
+                        var nearest = spawns[0];
+                        float bestD = float.MaxValue;
+                        foreach (var s in spawns)
+                        {
+                            float d = MapData.WorldToTopDown(body.GlobalPosition).DistanceTo(s);
+                            if (d >= bestD) continue;
+                            bestD = d;
+                            nearest = s;
+                        }
+                        nav.SetGoal(MapData.TopDownToWorld(nearest.X, nearest.Y, 0f));
+                    }
+                }
+            }
+
+            // 血回上来了 ( prototype 里靠脱战回血) 或者跑到安全区就回巡逻
+            if (body.Health > body.MaxHealth * 0.5f)
+            {
+                SetState(BotState.Patrol);
+                BuildPatrolRoute();
+            }
+        }
+
+        /// <summary>下包意图: 站在包点里不动, 推进目标点进度。</summary>
+        private void TickPlantIntent(UnitBody body)
+        {
+            var map = Map;
+            if (map == null) return;
+
+            // 找当前所在的 site POI
+            MapPoi? site = null;
+            foreach (var p in map.Poi)
+            {
+                if (p.Kind != "site_a" && p.Kind != "site_b") continue;
+                if (!p.Rect.HasPoint(MapData.WorldToTopDown(body.GlobalPosition))) continue;
+                site = p;
+                break;
+            }
+
+            if (site == null)
+            {
+                if (_planting) { _planting = false; _objectiveProgress = 0f; Objective?.CancelObjective(body); }
+                return;
+            }
+
+            // 站定
+            Navigator?.ClearGoal();
+
+            if (!_planting)
+            {
+                if (Objective == null)
+                {
+                    // 没有目标点处理器: 只是站着, 不假装下包
+                    return;
+                }
+                if (!Objective.IsCarrier(body)) return;
+                if (!Objective.BeginObjective(body)) return;
+                _planting = true;
+                _objectiveProgress = 0f;
+            }
+
+            if (Objective != null && Objective.TickObjective(body, _tickThink))
+            {
+                _planting = false;
+                _objectiveProgress = 0f;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 感知事件
+        // ------------------------------------------------------------------
+
+        /// <summary>听到声音 -> 进入 Alert, 并把注意力转向声源方向。</summary>
+        private void OnSoundHeard(SoundCue cue)
+        {
+            var body = Body;
+            if (body == null || !GodotObject.IsInstanceValid(body)) return;
+            if (body.State != UnitState.Alive) return;
+            if (CurrentState == BotState.Dead) return;
+
+            // 响度太低 (= 很远/隔墙) 的声音不值得中断当前行为
+            if (cue.Loudness01 < 0.25f && CurrentState is BotState.Engage or BotState.GuardSite) return;
+
+            // 把朝向粗略转向声源 (不是精确瞄准 —— 声音只有方向)
+            Vector3 to = cue.WorldPos - body.GlobalPosition;
+            if (to.LengthSquared() > 1e-4f)
+                _yaw = MathF.Atan2(-to.Z, to.X);
+
+            if (CurrentState is BotState.Patrol or BotState.GuardSite)
+            {
+                SetState(BotState.Alert);
+                _repositionTimer = 0f;
+            }
+
+            // 归因到具体单位时直接锁定, 省得再扫一遍
+            if (cue.SourceUnitId >= 0 && Perception != null && Perception.PeerUnits != null)
+            {
+                foreach (var u in Perception.PeerUnits)
+                {
+                    if (u == null || u.UnitId != cue.SourceUnitId) continue;
+                    if (u.Team == body.Team) continue;
+                    Target = u;
+                    break;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 移动 (每帧)
+        // ------------------------------------------------------------------
+
+        private void TickMovement(float dt)
+        {
+            var body = Body;
+            var nav = Navigator;
+            if (body == null || nav == null) return;
+
+            float speed = _speedRun;
+            bool inCombat = CurrentState is BotState.Engage or BotState.Reposition or BotState.Flank;
+
+            // 交火时放慢脚步 (也降低脚步声暴露)
+            if (inCombat) speed = _speedWalk * 1.15f;
+            if (_planting) speed = 0f;
+
+            // strafe 方向按 strafe_change_interval 切换
+            _strafeTimer -= dt;
+            if (_strafeTimer <= 0f)
+            {
+                _strafeTimer = _strafeMin + (float)_rng.NextDouble() * (_strafeMax - _strafeMin);
+                _strafeDir = _rng.Next(3) switch { 0 => -1f, 1 => 1f, _ => 0f };
+                nav.FlipStrafeSign();
+            }
+
+            Vector3 desired = nav.ComputeMoveVelocity(body.GlobalPosition, dt, speed,
+                inCombat ? _strafeDir : 0f);
+
+            // 平滑加速 (避免瞬间起步/急停)
+            Vector3 accel = (desired - body.Velocity) * System.MathF.Min(1f, dt * 10f);
+            body.Velocity = new Vector3(body.Velocity.X + accel.X, body.Velocity.Y, body.Velocity.Z + accel.Z);
+
+            // 重力: CharacterBody3D 自己不会加重力, 需要 AI 侧补
+            if (!body.IsOnFloor())
+                body.Velocity += Vector3.Down * 9.8f * dt;
+            else if (body.Velocity.Y < 0f)
+                body.Velocity.Y = -0.5f;   // 贴地, 防止下坡时飘
+
+            body.MoveAndSlide();
+
+            // 朝向: 交火时瞄准目标, 否则朝移动方向
+            float targetYaw = _yaw;
+            if (Target != null && GodotObject.IsInstanceValid(Target) && inCombat)
+                targetYaw = AimYawToward(Target.GlobalPosition);
+            else if (desired.LengthSquared() > 0.01f)
+                targetYaw = MathF.Atan2(-desired.Z, desired.X);
+
+            _yaw = RotateToward(_yaw, targetYaw, _aimTurnSpeed * dt);
+            body.GlobalRotation = new Vector3(_pitch, _yaw, 0f);
+
+            // 把运动状态同步给 intel (雷达速度提示 / 脚步声判定)
+            float speed01 = speed > 0.01f ? System.Math.Clamp(body.Velocity.Length() / _speedRun, 0f, 1f) : 0f;
+            body.ReportMotion(speed01, _yaw, false, inCombat);
+        }
+
+        /// <summary>脚步声: 移动超过阈值距离就报一次, 静步时不报。</summary>
+        private void EmitFootsteps()
+        {
+            var body = Body;
+            if (body == null) return;
+            if (body.State != UnitState.Alive) return;
+
+            // config: player.step_speed_threshold = 2.2 m/s —— 慢于这个速度不算脚步声
+            if (body.Velocity.Length() < _stepSpeedThreshold) return;
+
+            Vector2 td = MapData.WorldToTopDown(body.GlobalPosition);
+            if (_lastFootstepAnchor.X == 0f && _lastFootstepAnchor.Y == 0f)
+            {
+                _lastFootstepAnchor = td;
+                return;
+            }
+
+            // 每走够 stepDistance 报一次脚步 (对齐真实脚步节奏, 而不是每帧刷屏)
+            if (td.DistanceTo(_lastFootstepAnchor) < _stepDistance) return;
+            _lastFootstepAnchor = td;
+
+            // 静步: 主动慢走或交火中的谨慎移动不发声。
+            // 这是"静步有意义"的另一半 —— 另一半在 BotPerception.ReportFootstep 的 silent 分支。
+            bool silent = body.IsWalking || CurrentState == BotState.Engage;
+            BotPerception.ReportFootstep(body.GlobalPosition, body.Team, body.UnitId, silent);
+        }
+
+        // ------------------------------------------------------------------
+        // 战斗 (每帧)
+        // ------------------------------------------------------------------
+
+        private void TickCombat(float dt)
+        {
+            var body = Body;
+            var wpn = Weapon;
+            if (body == null || wpn == null) return;
+            if (body.State != UnitState.Alive) return;
+            if (_planting) return;
+
+            // 反应延迟: 刚看到人时有一段不可开火的窗口
+            if (_reactionTimer > 0f)
+            {
+                _reactionTimer -= dt;
+                return;
+            }
+
+            if (Target == null || !GodotObject.IsInstanceValid(Target)) return;
+            if (Target.State != UnitState.Alive) return;
+
+            // 射击间隔 (burst pause)
+            if (_burstTimer > 0f)
+            {
+                _burstTimer -= dt;
+                return;
+            }
+
+            if (!wpn.CanFireNow)
+            {
+                wpn.Reload();
+                _burstTimer = 0.25f;
+                return;
+            }
+
+            // 瞄准: 转向目标 + aim_error_deg 抖动 + 偶尔瞄头
+            Vector3 aimPoint = AimPoint(Target);
+            Vector3 from = BotPerception.EyeHeightOf(body);
+            Vector3 dir = (aimPoint - from).Normalized();
+            dir = ApplyAimError(dir);
+
+            wpn.FireAt(aimPoint, dir);
+
+            // 连发节奏: 打几发停一下
+            _shotsInBurst++;
+            if (_shotsInBurst >= 3 + _rng.Next(4))
+            {
+                _shotsInBurst = 0;
+                _burstTimer = _burstPauseMin + (float)_rng.NextDouble() * (_burstPauseMax - _burstPauseMin);
+            }
+            else
+            {
+                _burstTimer = 0.1f;   // 连发中的最小间隔, 实际射速由武器的 CanFireNow 决定
+            }
+        }
+
+        /// <summary>选瞄准点: 按 headshot_chance 决定瞄头还是瞄躯干。</summary>
+        private Vector3 AimPoint(UnitBody target)
+        {
+            if (_rng.NextDouble() < _headshotChance) return target.HeadPosition;
+            return target.CenterPosition;
+        }
+
+        /// <summary>给瞄准方向叠加 aim_error_deg 量级的抖动。</summary>
+        private Vector3 ApplyAimError(Vector3 dir)
+        {
+            if (_aimErrorRad <= 0f) return dir;
+            float yawErr = (float)((_rng.NextDouble() * 2.0 - 1.0) * _aimErrorRad);
+            float pitchErr = (float)((_rng.NextDouble() * 2.0 - 1.0) * _aimErrorRad * 0.6f);
+            // 绕世界上轴转 yaw, 再绕右轴转 pitch
+            Basis yawB = Basis.Identity.Rotated(Vector3.Up, yawErr);
+            Vector3 d1 = yawB * dir;
+            Vector3 right = d1.Cross(Vector3.Up).Normalized();
+            Basis pitchB = Basis.Identity.Rotated(right, pitchErr);
+            return (pitchB * d1).Normalized();
+        }
+
+        /// <summary>把当前朝向以 aim_turn_speed 限幅转向目标 yaw。</summary>
+        private float AimYawToward(Vector3 worldTarget)
+        {
+            Vector3 to = worldTarget - BotPerception.EyeHeightOf(Body!);
+            if (to.LengthSquared() < 1e-6f) return _yaw;
+            return MathF.Atan2(-to.Z, to.X);
+        }
+
+        /// <summary>角度限幅旋转 (处理 ±π 环绕)。</summary>
+        private static float RotateToward(float current, float target, float maxDelta)
+        {
+            float diff = WrapPi(target - current);
+            if (System.MathF.Abs(diff) <= maxDelta) return WrapPi(target);
+            return WrapPi(current + System.MathF.Sign(diff) * maxDelta);
+        }
+
+        private static float WrapPi(float a)
+        {
+            // .NET 的 MathF 没有 Tau 常量, 这里用 2*PI 明确写出来
+            const float twoPi = 6.283185307179586f;
+            while (a > MathF.PI) a -= twoPi;
+            while (a < -MathF.PI) a += twoPi;
+            return a;
+        }
+
+        // ------------------------------------------------------------------
+        // 节点挑选辅助
+        // ------------------------------------------------------------------
+
+        private Vector3 NodeWorldOf(NavNode n)
+        {
+            var nav = Navigator;
+            if (nav == null) return MapData.TopDownToWorld(n.Pos.X, n.Pos.Y, 0f);
+            // 用节点表里的同一下标转世界坐标, 避免 IndexOf 线性查找 (每次寻路都会调)
+            int idx = nav.NodeIndexOf(n);
+            if (idx < 0) return MapData.TopDownToWorld(n.Pos.X, n.Pos.Y, 0f);
+            return nav.NodeWorldPos(idx);
+        }
+
+        /// <summary>挑一个"离参考点大约 ringRadius 米"的节点 (用于拉开/靠近距离)。</summary>
+        private NavNode? PickRingNode(Vector3 reference, float ringRadius)
+        {
+            var nav = Navigator;
+            if (nav == null) return null;
+            Vector2 refTd = MapData.WorldToTopDown(reference);
+
+            NavNode? best = null;
+            float bestScore = float.MaxValue;
+            foreach (var n in nav.Nodes)
+            {
+                float d = refTd.DistanceTo(n.Pos);
+                float score = System.MathF.Abs(d - ringRadius);
+                if (score >= bestScore) continue;
+                bestScore = score;
+                best = n;
+            }
+            return best;
+        }
+
+        /// <summary>挑一个在目标侧后方 (约 90°) 的节点 (用于绕后)。</summary>
+        private NavNode? PickFlankNode(Vector3 targetPos, float targetYaw)
+        {
+            var nav = Navigator;
+            if (nav == null) return null;
+            Vector2 refTd = MapData.WorldToTopDown(targetPos);
+            Vector2 toMe = MapData.WorldToTopDown(Body != null ? Body.GlobalPosition : Vector3.Zero) - refTd;
+
+            // 目标朝向的垂直方向 (左右各一, 取离自己更远的那个 = 真正的"绕后")
+            Vector2 fwd = new(MathF.Cos(targetYaw), -MathF.Sin(targetYaw));
+            Vector2 sideA = new(-fwd.Y, fwd.X);
+            Vector2 sideB = -sideA;
+
+            NavNode? best = null;
+            float bestScore = float.MaxValue;
+            foreach (var n in nav.Nodes)
+            {
+                Vector2 off = n.Pos - refTd;
+                float dotA = off.Dot(sideA);
+                float dotB = off.Dot(sideB);
+                float sideScore = System.MathF.Min(dotA, dotB);   // 越"在侧面外侧"越好
+                float dist = off.Length();
+                if (dist < 6f || dist > 40f) continue;
+                float score = -sideScore + System.MathF.Abs(dist - 16f) * 0.5f;
+                if (score >= bestScore) continue;
+                bestScore = score;
+                best = n;
+            }
+            _ = toMe;
+            return best;
+        }
+
+        /// <summary>随机挑一个带指定 tag 之一的节点。</summary>
+        private NavNode? RandomNodeWithTags(BotNavigator nav, string[] tags)
+        {
+            var pool = new List<NavNode>();
+            foreach (var t in tags) pool.AddRange(nav.NodesWithTag(t));
+            if (pool.Count == 0) return null;
+            return pool[_rng.Next(pool.Count)];
+        }
+
+        /// <summary>自己是否站在自家包点范围内。</summary>
+        private bool InOwnSite(UnitBody body)
+        {
+            var map = Map;
+            if (map == null) return false;
+            Vector2 td = MapData.WorldToTopDown(body.GlobalPosition);
+            foreach (var p in map.Poi)
+            {
+                if (p.Kind != "site_a" && p.Kind != "site_b") continue;
+                if (p.Rect.HasPoint(td)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>附近 radius 米内是否有敌人 (用私有记忆粗判, 不做额外射线)。</summary>
+        private bool PerceiveThreatNear(UnitBody body, float radius)
+        {
+            var per = Perception;
+            if (per == null) return false;
+            Vector2 td = MapData.WorldToTopDown(body.GlobalPosition);
+            foreach (var m in per.Memory)
+            {
+                if (m.Team == Team.None || m.Team == body.Team) continue;
+                if (!m.IsFresh(5f)) continue;
+                if (MapData.WorldToTopDown(m.LastPos).DistanceTo(td) <= radius) return true;
+            }
+            return false;
+        }
+    }
+}

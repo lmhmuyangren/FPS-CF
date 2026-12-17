@@ -1,0 +1,251 @@
+using Godot;
+using IronFlow.Core;
+using System;
+
+namespace IronFlow.Combat
+{
+    /// <summary>命中部位。由命中盒节点名归一化得到。</summary>
+    public enum HitBone : byte
+    {
+        Body = 0,
+        Head = 1,
+        Limb = 2,
+        Armor = 3,
+        World = 4,
+        Prop = 5,
+    }
+
+    /// <summary>
+    /// 一次射线命中的完整结果。
+    /// <see cref="RawDamage"/> 已含距离衰减与穿透衰减, **不含**爆头/护甲 ——
+    /// 那两步属于 <see cref="DamagePipeline"/> 的职责, 这样职责边界清晰。
+    /// </summary>
+    /// <summary>
+    /// 注意: 这里刻意**不用** `readonly struct` —— 调用方 (WeaponInstance / 投掷物 / 机器人)
+    /// 全部用对象初始化器语法 `new HitResult { ... }` 构造, 那要求字段可写。
+    /// </summary>
+    public struct HitResult
+    {
+        public bool Hit;
+        public HitBone Bone;
+        public float Distance;
+        public Vector3 WorldPos;
+        public Vector3 WorldNormal;
+        public int TargetUnitId;
+        public Node3D? TargetNode;
+        public float RawDamage;
+        public bool Penetrated;
+        public int PenetrationCount;
+    }
+
+    /// <summary>
+    /// 一次伤害申请的完整上下文 —— 玩家与机器人共用同一条结算路径,
+    /// 保证"我对机器人造成的伤害"与"机器人对我造成的伤害"数值规则完全一致。
+    /// </summary>
+    public struct DamageRequest
+    {
+        public int AttackerUnitId;
+        public Team AttackerTeam;
+        public string WeaponId;
+        public float BaseDamage;
+        public bool Headshot;
+        public float Distance;
+        public Vector3 SourcePosition;
+        public bool IsExplosion;
+        public float ExplosionRadius;
+        public bool Backstab;
+    }
+
+    /// <summary>
+    /// 伤害结算管线。挂在 <c>GameSession</c> 下, 单例访问。
+    /// 负责: 爆头倍率 -> 护甲吸收 -> 扣血 -> 事件广播 -> 死亡处理。
+    /// </summary>
+    public partial class DamagePipeline : Node
+    {
+        public static DamagePipeline? Current { get; private set; }
+
+        /// <summary>护甲吸收效率: 被护甲吸收的部分只有这个比例真正减免伤害。</summary>
+        [Export] public float ArmorAbsorbRatio = 0.6f;
+
+        /// <summary>单次命中护甲最多吸收伤害的比例 (config: armor_cap_per_hit)。</summary>
+        [Export] public float ArmorCapPerHit = 0.5f;
+
+        public override void _EnterTree()
+        {
+            base._EnterTree();
+            Current = this;
+        }
+
+        public override void _ExitTree()
+        {
+            base._ExitTree();
+            if (Current == this) Current = null;
+        }
+
+        /// <summary>申请一次伤害。返回实际扣除的生命值。</summary>
+        public float Apply(in DamageRequest req, UnitBody victim)
+        {
+            if (victim == null || victim.State != UnitState.Alive) return 0f;
+
+            float dmg = req.BaseDamage;
+            if (req.Headshot) dmg *= HeadshotMultOf(req.WeaponId);
+            if (req.Backstab) dmg *= 2.2f;
+
+            // 护甲吸收: 先按"放大后的伤害"算上限, 再按比例减免。
+            if (victim.Armor > 0f)
+            {
+                float cap = dmg * ArmorCapPerHit;
+                float absorbed = MathF.Min(victim.Armor, cap);
+                victim.SetArmor(victim.Armor - absorbed);
+                dmg -= absorbed * ArmorAbsorbRatio;
+            }
+
+            victim.ApplyDamage(dmg, req.Headshot, req.AttackerUnitId, req.SourcePosition);
+            return dmg;
+        }
+
+        private static float HeadshotMultOf(string weaponId)
+        {
+            var wt = Game.GameConfig.Current?.Weapons;
+            var w = wt?.Get(weaponId);
+            return w != null ? w.HeadshotMult : 3.0f;
+        }
+    }
+
+    /// <summary>
+    /// 可被控制器驱动的单位实体。玩家与机器人共用。
+    /// 本文件是**契约文件**: 其它模块按此接口读写单位状态, 不要破坏已有公开成员。
+    /// </summary>
+    public partial class UnitBody : CharacterBody3D
+    {
+        // ---- 身份 ----
+        [Export] public int UnitId { get; set; } = -1;
+        [Export] public Team Team { get; set; } = Team.None;
+        [Export] public string DisplayName { get; set; } = "";
+        [Export] public int SlotNumber { get; set; }
+
+        // ---- 生命 ----
+        [Export] public float MaxHealth = 100f;
+        [Export] public float MaxArmor = 100f;
+
+        public float Health { get; private set; } = 100f;
+        public float Armor { get; private set; } = 100f;
+        public UnitState State { get; private set; } = UnitState.Alive;
+
+        /// <summary>true = 由本地玩家输入驱动; false = 由 AI 或网络快照驱动。</summary>
+        public bool IsLocalController { get; set; }
+
+        /// <summary>该单位在 RuntimeState 中的情报条目 (小地图/大地图的数据源)。</summary>
+        public UnitIntel? Intel { get; set; }
+
+        public event Action<UnitIntel>? IntelChanged;
+        public event Action<float, bool>? Damaged;
+        public event Action<UnitBody>? Died;
+
+        // ---- 移动状态 (给脚步声/散布/雷达速度提示用) ----
+        public float Speed01 { get; private set; }
+        public bool IsCrouching { get; private set; }
+        public bool IsWalking { get; private set; }
+        public bool IsAirborne => !IsOnFloor();
+        public float MoveYawRad { get; private set; }
+
+        protected virtual void Awake()
+        {
+            Health = MaxHealth;
+            Armor = MaxArmor;
+        }
+
+        public virtual void SetHealth(float v)
+        {
+            Health = Math.Clamp(v, 0f, MaxHealth);
+            SyncIntel();
+        }
+
+        public virtual void SetArmor(float v)
+        {
+            Armor = Math.Clamp(v, 0f, MaxArmor);
+            SyncIntel();
+        }
+
+        public virtual void ApplyDamage(float amount, bool headshot, int attackerId, Vector3 fromPos)
+        {
+            if (State != UnitState.Alive) return;
+
+            Health = MathF.Max(0f, Health - amount);
+            Damaged?.Invoke(amount, headshot);
+            SyncIntel();
+
+            if (Health <= 0f)
+                Kill(attackerId, headshot);
+        }
+
+        protected virtual void Kill(int byUnitId, bool headshot)
+        {
+            State = UnitState.Dead;
+
+            if (Intel != null)
+            {
+                Intel.State = UnitState.Dead;
+                Intel.Health01 = 0f;
+                Intel.DiedAt = (float)Time.GetTicksMsec() / 1000f;
+            }
+
+            Died?.Invoke(this);
+        }
+
+        public virtual void Respawn(Vector3 worldPos, float yaw)
+        {
+            GlobalPosition = worldPos;
+            Health = MaxHealth;
+            Armor = MaxArmor;
+            State = UnitState.Alive;
+            Velocity = Vector3.Zero;
+
+            if (Intel != null)
+            {
+                Intel.State = UnitState.Alive;
+                Intel.Health01 = 1f;
+                Intel.Armor01 = 1f;
+                Intel.PosX = worldPos.X;
+                Intel.PosY = worldPos.Y;
+                Intel.PosZ = worldPos.Z;
+                Intel.Yaw = yaw;
+            }
+
+            SyncIntel();
+        }
+
+        /// <summary>由移动代码每帧调用, 同步速度/姿态到 intel。</summary>
+        public void ReportMotion(float speed01, float yawRad, bool crouch, bool walk)
+        {
+            Speed01 = speed01;
+            MoveYawRad = yawRad;
+            IsCrouching = crouch;
+            IsWalking = walk;
+            SyncIntel();
+        }
+
+        protected void SyncIntel()
+        {
+            var i = Intel;
+            if (i == null) return;
+
+            Vector3 p = GlobalPosition;
+            i.PosX = p.X;
+            i.PosY = p.Y;
+            i.PosZ = p.Z;
+            i.Health01 = MaxHealth > 0f ? Health / MaxHealth : 0f;
+            i.Armor01 = MaxArmor > 0f ? Armor / MaxArmor : 0f;
+            i.Team = Team;
+            i.State = State;
+
+            IntelChanged?.Invoke(i);
+        }
+
+        /// <summary>头部碰撞点 (给命中判定用)。</summary>
+        public virtual Vector3 HeadPosition => GlobalPosition + Vector3.Up * 1.55f;
+
+        /// <summary>躯干中心 (给命中判定用)。</summary>
+        public virtual Vector3 CenterPosition => GlobalPosition + Vector3.Up * 1.05f;
+    }
+}

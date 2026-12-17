@@ -1,0 +1,147 @@
+# =============================================================================
+# 地图 01 —— 「断轨货场 / RAILYARD CUT」
+# 紧凑三线对抗图，适合 5v5 ~ 8v8，团队竞技与爆破通用。
+# 坐标系: 俯视 X→右, Y→上 (对应 Godot 世界 X, -Z)。单位: 米。
+# 布局: 南(下)=赤焰出生  北(上)=苍流出生
+#       A 路(左) / 中路(中) / B 路(右)
+# 所有名称、布局均为原创。
+# =============================================================================
+
+id: railyard_cut
+display_name: "断轨货场"
+display_name_en: "RAILYARD CUT"
+description: "废弃编组站货场。三线推进，中央高台控制全场视野，A 区堆场适合冲锋，B 区仓库长廊适合架狙。"
+supported_modes: [team_deathmatch, demolition]
+recommended_players: [5, 8, 10, 16]
+
+# 地图边界 (俯视矩形)，用于雷达裁剪与边界绘制
+bounds: {x0: 0, y0: 0, x1: 64, y1: 64}
+
+# 生成/雷达用网格
+grid: {cell: 4.0}
+
+# ------------------------------ 地面 (floor) ------------------------------
+# rect: [x0, y0, x1, y1] 俯视矩形; top = 顶面世界高度
+floors:
+  - {id: ground, mat: concrete_floor, rect: [0, 0, 64, 64], top: 0.0}
+  - {id: apron_s, mat: asphalt,       rect: [0, 0, 64, 9],  top: 0.0}
+  - {id: apron_n, mat: asphalt,       rect: [0, 55, 64, 64], top: 0.0}
+
+# ------------------------------ 墙体 (wall) ------------------------------
+# rect: [x0, y0, x1, y1]; bottom/top: 世界高度区间
+# mat 见 data/materials.yaml；destructible 由材质决定，可在此覆盖
+walls:
+
+  # ===== 外边界 =====
+  - {id: w_bord_w, mat: wall_solid, rect: [0, 0, 1.2, 64],   bottom: 0, top: 5.0}
+  - {id: w_bord_e, mat: wall_solid, rect: [62.8, 0, 64, 64], bottom: 0, top: 5.0}
+  - {id: w_bord_s, mat: wall_solid, rect: [0, 0, 64, 1.2],   bottom: 0, top: 5.0}
+  - {id: w_bord_n, mat: wall_solid, rect: [0, 62.8, 64, 64], bottom: 0, top: 5.0}
+
+  # ===== A 路(左) 与 中路 分隔墙 =====
+  - {id: w_a_mid_1, mat: wall_solid, rect: [17, 20, 18.6, 33], bottom: 0, top: 3.4}
+  - {id: w_a_mid_2, mat: wall_solid, rect: [17, 40, 18.6, 48], bottom: 0, top: 3.4}
+
+  # ===== 中路 与 B 路(右) 分隔墙 =====
+  - {id: w_mid_b_1, mat: wall_solid, rect: [45.4, 20, 47, 30], bottom: 0, top: 3.4}
+  - {id: w_mid_b_2, mat: wall_solid, rect: [45.4, 38, 47, 50], bottom: 0, top: 3.4}
+
+  # ===== 中路中央高台 (狙击控制点) =====
+  - {id: p_mid_platform, mat: platform, rect: [27, 29, 37, 39], bottom: 0, top: 1.35}
+  - {id: p_mid_stair_w,  mat: ramp,     rect: [23.5, 32, 27, 36], bottom: 0, top: 1.35, slope: west}
+  - {id: p_mid_stair_e,  mat: ramp,     rect: [37, 32, 40.5, 36], bottom: 0, top: 1.35, slope: east}
+  - {id: w_mid_container_1, mat: wall_solid, rect: [28, 41, 34, 43], bottom: 0, top: 2.6}
+  - {id: w_mid_container_2, mat: wall_solid, rect: [30, 24, 36, 26], bottom: 0, top: 2.6}
+
+  # ===== A 区 (左下) 包点掩体 =====
+  - {id: c_a_crate_1, mat: cover_crate,  rect: [5.5, 5.5, 7.5, 7.5],  bottom: 0, top: 1.10}
+  - {id: c_a_crate_2, mat: cover_crate,  rect: [9.5, 9.0, 11.5, 11.0], bottom: 0, top: 1.10}
+  - {id: c_a_crate_3, mat: cover_crate,  rect: [6.0, 12.5, 8.0, 14.5], bottom: 0, top: 1.10}
+  - {id: c_a_barrier_1, mat: cover_barrier, rect: [12.0, 5.0, 15.0, 6.0], bottom: 0, top: 1.0}
+  - {id: c_a_container, mat: wall_solid, rect: [2.5, 15.0, 9.0, 18.0], bottom: 0, top: 2.7}
+  - {id: c_a_wall_low_1, mat: wall_low, rect: [10.0, 16.5, 16.0, 17.7], bottom: 0, top: 1.25}
+  # A 区狙击位(左侧二层壁龛)
+  - {id: p_a_nest, mat: platform, rect: [1.2, 24, 6.0, 29], bottom: 0, top: 1.6}
+  - {id: r_a_nest, mat: ramp, rect: [6.0, 25, 9.0, 28], bottom: 0, top: 1.6, slope: east}
+  - {id: w_a_nest_back, mat: wall_solid, rect: [1.2, 23, 1.8, 30], bottom: 0, top: 3.4}
+
+  # ===== B 区 (右下) 包点掩体 =====
+  - {id: c_b_crate_1, mat: cover_crate,  rect: [56.0, 6.0, 58.0, 8.0],  bottom: 0, top: 1.10}
+  - {id: c_b_crate_2, mat: cover_crate,  rect: [52.0, 10.0, 54.0, 12.0], bottom: 0, top: 1.10}
+  - {id: c_b_crate_3, mat: cover_crate,  rect: [57.0, 13.0, 59.0, 15.0], bottom: 0, top: 1.10}
+  - {id: c_b_barrier_1, mat: cover_barrier, rect: [49.0, 5.0, 52.0, 6.0], bottom: 0, top: 1.0}
+  - {id: c_b_container, mat: wall_solid, rect: [55.0, 16.0, 61.5, 19.0], bottom: 0, top: 2.7}
+  - {id: w_b_wall_low_1, mat: wall_low, rect: [48.0, 16.5, 54.0, 17.7], bottom: 0, top: 1.25}
+  # B 区仓库长廊 (狙击位)
+  - {id: w_b_corr_n, mat: wall_solid, rect: [47, 20.5, 62.8, 21.6], bottom: 0, top: 3.4}
+  - {id: w_b_corr_glass, mat: glass, rect: [47, 21.6, 53, 22.2], bottom: 0, top: 2.4}
+
+  # ===== 出生区隔断 (安全区) =====
+  - {id: w_spawn_s_1, mat: wall_solid, rect: [20, 1.2, 22, 6.0], bottom: 0, top: 3.0}
+  - {id: w_spawn_s_2, mat: wall_solid, rect: [42, 1.2, 44, 6.0], bottom: 0, top: 3.0}
+  - {id: w_spawn_n_1, mat: wall_solid, rect: [20, 58, 22, 62.8], bottom: 0, top: 3.0}
+  - {id: w_spawn_n_2, mat: wall_solid, rect: [42, 58, 44, 62.8], bottom: 0, top: 3.0}
+
+  # ===== 南/北 中部通道隔墙 =====
+  - {id: w_s_mid, mat: wall_low, rect: [26, 12, 38, 13.2], bottom: 0, top: 1.25}
+  - {id: w_n_mid, mat: wall_low, rect: [26, 50.8, 38, 52], bottom: 0, top: 1.25}
+
+# ------------------------------ POI (兴趣点) ------------------------------
+# 小地图与大地图共用；rect 用于绘制区域标签框
+poi:
+  - {id: spawn_red,  kind: spawn_red,   label: "赤焰出生点",   pos: [32, 5],    rect: [22, 1.2, 42, 9]}
+  - {id: spawn_blue, kind: spawn_blue,  label: "苍流出生点",   pos: [32, 59],   rect: [22, 55, 42, 62.8]}
+  - {id: site_a,     kind: site_a,      label: "A 堆场",       pos: [8, 10],    rect: [3, 3, 16.5, 19]}
+  - {id: site_b,     kind: site_b,      label: "B 仓库",       pos: [55, 10],   rect: [47.5, 3, 61, 19]}
+  - {id: mid,        kind: mid,         label: "中部高台",     pos: [32, 34],   rect: [23, 24, 41, 44]}
+  - {id: nest_a,     kind: sniper_nest, label: "A 壁龛狙击位", pos: [3.6, 26.5], rect: [1.2, 23, 6, 29]}
+  - {id: nest_b,     kind: sniper_nest, label: "B 长廊狙击位", pos: [50, 24.5], rect: [47, 21.6, 58, 27]}
+  - {id: choke_a,    kind: choke,       label: "A 窄口",       pos: [17.8, 36.5], rect: [16, 33, 20, 40]}
+  - {id: choke_b,    kind: choke,       label: "B 窄口",       pos: [46.2, 34],   rect: [44.4, 30, 48, 38]}
+
+# ------------------------------ 出生点 ------------------------------
+spawns:
+  red:
+    safe_rect: [22, 1.2, 42, 9]
+    points:
+      - [24, 3]    - [27, 3]    - [30, 3]    - [33, 3]
+      - [36, 3]    - [39, 3]    - [24, 5.5]  - [27, 5.5]
+      - [30, 5.5]  - [33, 5.5]  - [36, 5.5]  - [39, 5.5]
+      - [25, 8]    - [29, 8]    - [34, 8]    - [38, 8]
+  blue:
+    safe_rect: [22, 55, 42, 62.8]
+    points:
+      - [24, 61]   - [27, 61]   - [30, 61]   - [33, 61]
+      - [36, 61]   - [39, 61]   - [24, 58.5] - [27, 58.5]
+      - [30, 58.5] - [33, 58.5] - [36, 58.5] - [39, 58.5]
+      - [25, 56]   - [29, 56]   - [34, 56]   - [38, 56]
+
+# ------------------------------ 机器人路径点 ------------------------------
+nav:
+  - {id: n_s_a,     pos: [14, 8],     tag: [route_a]}
+  - {id: n_s_mid,   pos: [32, 14],    tag: [route_mid]}
+  - {id: n_s_b,     pos: [50, 8],     tag: [route_b]}
+  - {id: n_a_out,   pos: [13, 20],    tag: [site_a]}
+  - {id: n_a_in,    pos: [8, 13],     tag: [site_a]}
+  - {id: n_a_nest,  pos: [4, 26.5],   tag: [nest_a, site_a]}
+  - {id: n_choke_a, pos: [17.8, 36.5], tag: [choke_a]}
+  - {id: n_mid_w,   pos: [25, 34],    tag: [mid]}
+  - {id: n_mid_c,   pos: [32, 34],    tag: [mid]}
+  - {id: n_mid_e,   pos: [39, 34],    tag: [mid]}
+  - {id: n_choke_b, pos: [46.2, 34],  tag: [choke_b]}
+  - {id: n_b_in,    pos: [55, 12],    tag: [site_b]}
+  - {id: n_b_nest,  pos: [51, 24.5],  tag: [nest_b, site_b]}
+  - {id: n_b_out,   pos: [51, 20],    tag: [site_b]}
+  - {id: n_nw,      pos: [12, 46],    tag: [route_a]}
+  - {id: n_ne,      pos: [52, 46],    tag: [route_b]}
+  - {id: n_n_mid,   pos: [32, 50],    tag: [route_mid]}
+  - {id: n_guard_a1, pos: [6, 8],     tag: [guard_a]}
+  - {id: n_guard_a2, pos: [13, 14],   tag: [guard_a]}
+  - {id: n_guard_b1, pos: [57, 9],    tag: [guard_b]}
+  - {id: n_guard_b2, pos: [50, 14],   tag: [guard_b]}
+
+# 预置路线 (大地图"路线绘制"的默认参考线)
+preset_routes:
+  - {id: rt_a,    label: "A 冲锋线",  points: [[32, 6], [24, 9], [16, 12], [10, 14], [8, 10]]}
+  - {id: rt_mid,  label: "中路推进",  points: [[32, 6], [32, 16], [30, 26], [32, 34], [32, 46], [32, 58]]}
+  - {id: rt_b,    label: "B 侧袭",    points: [[32, 6], [42, 10], [50, 13], [55, 11], [55, 18]]}

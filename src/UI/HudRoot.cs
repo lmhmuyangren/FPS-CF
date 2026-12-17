@@ -1,0 +1,874 @@
+using Godot;
+using IronFlow.Core;
+using System;
+using System.Collections.Generic;
+
+namespace IronFlow.UI
+{
+    /// <summary>一个武器槽位在 HUD 条带上的显示信息。</summary>
+    public readonly struct WeaponSlotView
+    {
+        /// <summary>槽位号 1-4 (1 主武器 / 2 副武器 / 3 近战 / 4 投掷物)。</summary>
+        public readonly int Slot;
+        /// <summary>显示名 (枪名或类别名)。</summary>
+        public readonly string Label;
+        /// <summary>是否为当前激活槽位。</summary>
+        public readonly bool Active;
+        /// <summary>是否正在换弹 (只对手枪/步枪有意义)。</summary>
+        public readonly bool Reloading;
+        /// <summary>剩余弹药 (-1 = 不适用, 例如近战)。</summary>
+        public readonly int Ammo;
+
+        public WeaponSlotView(int slot, string label, bool active, bool reloading, int ammo)
+        {
+            Slot = slot;
+            Label = label ?? "";
+            Active = active;
+            Reloading = reloading;
+            Ammo = ammo;
+        }
+    }
+
+    /// <summary>C4 / 目标物状态, 供 HUD 的中央状态条与进度条使用。</summary>
+    public readonly struct BombStatusView
+    {
+        /// <summary>C4 是否在场 (有人携带或已放置)。</summary>
+        public readonly bool Present;
+        /// <summary>是否已放置。</summary>
+        public readonly bool Planted;
+        /// <summary>是否已被拆除。</summary>
+        public readonly bool Defused;
+        /// <summary>是否已爆炸。</summary>
+        public readonly bool Exploded;
+        /// <summary>包点 id ("A"/"B"/"")。</summary>
+        public readonly string SiteId;
+        /// <summary>放置后的引信倒计时 (秒)。未放置为负。</summary>
+        public readonly float TimeToExplode;
+        /// <summary>目标物操作进度 0..1 (下包或拆包)。</summary>
+        public readonly float Progress01;
+        /// <summary>true = 正在拆包 (进度条换成拆包配色)。</summary>
+        public readonly bool Defusing;
+        /// <summary>本地玩家是否持有 C4。</summary>
+        public readonly bool CarriedByLocal;
+
+        public BombStatusView(bool present, bool planted, bool defused, bool exploded,
+            string siteId, float timeToExplode, float progress01, bool defusing, bool carriedByLocal)
+        {
+            Present = present;
+            Planted = planted;
+            Defused = defused;
+            Exploded = exploded;
+            SiteId = siteId ?? "";
+            TimeToExplode = timeToExplode;
+            Progress01 = progress01;
+            Defusing = defusing;
+            CarriedByLocal = carriedByLocal;
+        }
+    }
+
+    /// <summary>
+    /// 对局 HUD 根节点 —— 屏幕中央准星 + 四角信息 + 顶部比分条。
+    ///
+    /// <para>信息层级 (从最重要到最次要, 决定它们在屏幕上的位置与字号):</para>
+    /// <list type="number">
+    /// <item>准星 (中央, 随散布张开) + 命中标记 —— 唯一必须永远可见的东西</item>
+    /// <item>右下: 弹药 mag/reserve —— 开火时视线本就在这附近</item>
+    /// <item>左下: 生命 + 护甲 —— 受击时余光能扫到</item>
+    /// <item>顶部中央: 比分 + 回合计时 + 阶段 —— 决策级信息, 不抢中央视线</item>
+    /// <item>底部中央: C4 状态与下包/拆包进度 —— 爆破模式才出现</item>
+    /// <item>右上: 击杀播报 (由 <see cref="KillFeed"/> 负责)</item>
+    /// </list>
+    ///
+    /// <para><b>本类不拥有雷达/战术大地图</b>: 只通过 <see cref="AttachMapViews"/> 收下引用,
+    /// 用来做"按 M 时把大地图显示出来"这一件事。地图本身怎么画是任务 C 的事。</para>
+    ///
+    /// <para>所有绘制都是即时模式 (_Draw), 不创建任何子节点、不加载任何素材,
+    /// 因此这个类可以在任何场景里直接挂上去就跑。</para>
+    /// </summary>
+    public partial class HudRoot : Control
+    {
+        // ==================================================================
+        //  状态 (全部由外部 setter 写入; HUD 自己不猜规则)
+        // ==================================================================
+
+        // ---- 准星 ----
+        private float _spreadDeg;
+        private float _hitmarkerTimer;
+        private bool _hitmarkerHeadshot;
+        private bool _hitmarkerKill;
+
+        // ---- 生命 / 护甲 ----
+        private float _health = 100f;
+        private float _maxHealth = 100f;
+        private float _armor = 100f;
+        private float _maxArmor = 100f;
+
+        // ---- 弹药 ----
+        private int _magAmmo;
+        private int _reserveAmmo;
+        private int _magSize;
+        private bool _reloading;
+
+        // ---- 武器槽位条 ----
+        private readonly List<WeaponSlotView> _slots = new();
+        private int _activeSlot = 1;
+
+        // ---- 顶部 ----
+        private int _redScore;
+        private int _blueScore;
+        private float _timerSeconds = -1f;
+        private string _phaseText = "";
+        private string _modeLabel = "";
+
+        // ---- C4 / 目标物 ----
+        private BombStatusView _bomb;
+
+        // ---- 死亡 / 复活 ----
+        private float _respawnCountdown = -1f;
+
+        // ---- 地图视图引用 (只读引用, 不管理其生命周期) ----
+        private Node? _radarView;
+        private Node? _tacticalMapView;
+        private bool _mapExpanded;
+
+        // ---- 时钟 ----
+        private double _now;
+
+        // ==================================================================
+        //  生命周期
+        // ==================================================================
+
+        public override void _Ready()
+        {
+            // 铺满父节点并吃掉所有绘制区域
+            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            MouseFilter = Control.MouseFilterEnum.Ignore;
+
+            // 生命/护甲上限优先取配置, 没配置就用 100 (与 player.max_health 默认一致)
+            var cfg = IronFlow.Game.GameConfig.Current;
+            if (cfg != null)
+            {
+                _maxHealth = cfg.Player.MaxHealth > 0f ? cfg.Player.MaxHealth : 100f;
+                _maxArmor = cfg.Player.MaxArmor > 0f ? cfg.Player.MaxArmor : 100f;
+                _health = _maxHealth;
+                _armor = _maxArmor;
+                _modeLabel = ModeLabel(cfg);
+            }
+            else
+            {
+                _modeLabel = "对局";
+            }
+
+            GD.Print("[HUD] HudRoot 就绪");
+        }
+
+        public override void _Process(double delta)
+        {
+            _now += delta;
+
+            bool dirty = false;
+
+            // 命中标记自动消失
+            if (_hitmarkerTimer > 0d)
+            {
+                _hitmarkerTimer -= delta;
+                if (_hitmarkerTimer <= 0d) { _hitmarkerTimer = 0d; dirty = true; }
+                else dirty = true;
+            }
+
+            if (dirty) QueueRedraw();
+        }
+
+        public override void _Draw()
+        {
+            Vector2 c = Size * 0.5f;
+
+            DrawVignette();
+            DrawCrosshair(c);
+            DrawHitmarker(c);
+            DrawHealthArmor();
+            DrawAmmo();
+            DrawWeaponSlots();
+            DrawTopScore();
+            DrawBombStatus();
+            DrawHints();
+            DrawRespawnOverlay();
+        }
+
+        private static string ModeLabel(IronFlow.Game.GameConfig cfg)
+        {
+            // 模式名从配置里取不到 (它不属于 config_global.yaml), 这里用模式 id 的中文映射
+            return "对局";
+        }
+
+        // ==================================================================
+        //  对外 setter (HUD 的唯一输入口)
+        // ==================================================================
+
+        /// <summary>
+        /// 设置当前散布 (度)。准星四臂按它张开 —— 这是"枪准不准"最直接的反馈。
+        /// </summary>
+        public void SetSpread(float deg)
+        {
+            float v = float.IsNaN(deg) ? 0f : Math.Max(0f, deg);
+            if (Math.Abs(v - _spreadDeg) < 0.01f) return;
+            _spreadDeg = v;
+            QueueRedraw();
+        }
+
+        /// <summary>
+        /// 显示命中标记。三种形态视觉上必须可区分:
+        /// 普通 = 白色四斜线; 爆头 = 金色四斜线 + 外圈; 击杀 = 红色放大 + 外圈。
+        /// </summary>
+        /// <param name="headshot">是否爆头。</param>
+        /// <param name="kill">是否致死 (致死会盖掉爆头样式)。</param>
+        public void ShowHitmarker(bool headshot, bool kill)
+        {
+            _hitmarkerHeadshot = headshot;
+            _hitmarkerKill = kill;
+            // 存活时间: 命中 0.18s, 爆头 0.26s, 击杀 0.45s —— 越长越"值得看一眼"
+            _hitmarkerTimer = kill ? 0.45d : (headshot ? 0.26d : 0.18d);
+            QueueRedraw();
+        }
+
+        /// <summary>设置弹药显示 (弹匣 / 备弹)。magSize 传 0 表示"不显示低弹药比例条"。</summary>
+        public void SetAmmo(int mag, int reserve)
+        {
+            if (mag == _magAmmo && reserve == _reserveAmmo) return;
+            _magAmmo = mag;
+            _reserveAmmo = reserve;
+            // 弹匣容量: 没被显式设置过时用"本次见过的最大值"推断, 避免依赖武器表
+            if (mag > _magSize) _magSize = mag;
+            QueueRedraw();
+        }
+
+        /// <summary>显式设置弹匣容量 (装配层知道武器表, 由它给准确值)。</summary>
+        public void SetMagSize(int magSize)
+        {
+            if (magSize == _magSize) return;
+            _magSize = magSize;
+            QueueRedraw();
+        }
+
+        /// <summary>设置"正在换弹"状态 (弹药数字变灰 + 显示 RELOAD)。</summary>
+        public void SetReloading(bool reloading)
+        {
+            if (reloading == _reloading) return;
+            _reloading = reloading;
+            QueueRedraw();
+        }
+
+        /// <summary>设置生命与生命上限。</summary>
+        public void SetHealth(float health, float maxHealth)
+        {
+            if (maxHealth > 0f) _maxHealth = maxHealth;
+            float h = float.IsNaN(health) ? 0f : health;
+            if (Math.Abs(h - _health) < 0.01f && Math.Abs(_maxHealth - maxHealth) < 0.01f) return;
+            _health = Math.Max(0f, h);
+            QueueRedraw();
+        }
+
+        /// <summary>设置护甲与护甲上限 (上限 0 = 本模式没有护甲, 不画护甲条)。</summary>
+        public void SetArmor(float armor, float maxArmor)
+        {
+            _maxArmor = maxArmor;
+            float a = float.IsNaN(armor) ? 0f : armor;
+            if (Math.Abs(a - _armor) < 0.01f) return;
+            _armor = Math.Max(0f, a);
+            QueueRedraw();
+        }
+
+        /// <summary>设置顶部比分 (红 : 蓝)。</summary>
+        public void SetScore(int red, int blue)
+        {
+            if (red == _redScore && blue == _blueScore) return;
+            _redScore = red;
+            _blueScore = blue;
+            QueueRedraw();
+        }
+
+        /// <summary>设置顶部倒计时 (秒)。传负数表示"不计时", 只显示阶段文案。</summary>
+        public void SetTimer(float seconds)
+        {
+            if (Math.Abs(seconds - _timerSeconds) < 0.05f) return;
+            _timerSeconds = seconds;
+            QueueRedraw();
+        }
+
+        /// <summary>设置阶段/比分文案 (模式写入 RuntimeState.MatchPhaseText 的那句)。</summary>
+        public void SetPhaseText(string text)
+        {
+            if (text == _phaseText) return;
+            _phaseText = text ?? "";
+            QueueRedraw();
+        }
+
+        /// <summary>设置武器槽位条 (1 主 / 2 副 / 3 近战 / 4 投掷)。</summary>
+        public void SetWeaponSlots(params WeaponSlotView[] slots)
+        {
+            if (slots == null) return;
+            _slots.Clear();
+            _slots.AddRange(slots);
+            QueueRedraw();
+        }
+
+        /// <summary>设置当前激活槽位 (1-4)。槽位条高亮它。</summary>
+        public void SetActiveSlot(int slot)
+        {
+            if (slot == _activeSlot) return;
+            _activeSlot = slot;
+            QueueRedraw();
+        }
+
+        /// <summary>设置复活倒计时 (秒)。传负数表示"活着, 不显示"。</summary>
+        public void SetRespawnCountdown(float seconds)
+        {
+            if (Math.Abs(seconds - _respawnCountdown) < 0.05f) return;
+            _respawnCountdown = seconds;
+            QueueRedraw();
+        }
+
+        /// <summary>设置 C4 / 目标物状态 (中央进度条 + 右上 C4 徽标)。</summary>
+        public void SetBombStatus(BombStatusView status)
+        {
+            _bomb = status;
+            QueueRedraw();
+        }
+
+        /// <summary>设置模式标签 (顶栏左上角的小字)。</summary>
+        public void SetModeLabel(string label)
+        {
+            if (label == _modeLabel) return;
+            _modeLabel = label ?? "";
+            QueueRedraw();
+        }
+
+        /// <summary>
+        /// 收下雷达与战术大地图的引用。
+        /// <para>HUD **不绘制也不管理**它们 —— 只用来在按 M 时切换大地图的可见性,
+        /// 以及在大地图展开时把雷达淡出。地图内容完全由任务 C 的模块负责。</para>
+        /// </summary>
+        public void AttachMapViews(Node radar, Node tacticalMap)
+        {
+            _radarView = radar;
+            _tacticalMapView = tacticalMap;
+            ApplyMapVisibility();
+            GD.Print($"[HUD] 地图视图已接入: 雷达 {(radar != null ? radar.Name.ToString() : "null")}, " +
+                     $"大地图 {(tacticalMap != null ? tacticalMap.Name.ToString() : "null")}");
+        }
+
+        /// <summary>按 M 切换战术大地图 (project.godot 的 toggle_map)。</summary>
+        public override void _UnhandledInput(InputEvent @event)
+        {
+            if (@event is InputEventKey k && k.Pressed && !k.Echo && k.Keycode == Key.M)
+            {
+                _mapExpanded = !_mapExpanded;
+                ApplyMapVisibility();
+                GetViewport().SetInputAsHandled();
+            }
+        }
+
+        /// <summary>大地图是否处于展开状态 (给地图模块/调试用)。</summary>
+        public bool MapExpanded => _mapExpanded;
+
+        private void ApplyMapVisibility()
+        {
+            if (_tacticalMapView != null) _tacticalMapView.Visible = _mapExpanded;
+            if (_radarView != null) _radarView.Visible = !_mapExpanded;
+        }
+
+        // ==================================================================
+        //  绘制: 中央准星
+        // ==================================================================
+
+        private void DrawCrosshair(Vector2 c)
+        {
+            // 死亡时不画准星 —— 此时准星没有意义, 反而干扰观战/等待
+            if (_respawnCountdown >= 0f) return;
+
+            // 散布 -> 像素偏移。系数 9 是"每度散布张开多少像素"的经验值:
+            // 静止时散布约 0.5 度 -> 偏移 4.5px (紧凑); 扫射时 4 度 -> 36px (明显炸开)。
+            float gap = 4f + _spreadDeg * 9f;
+            float len = 7f;
+            float thick = 2f;
+            Color col = HudTokens.CrosshairColor;
+
+            // 四臂 (上/下/左/右)
+            DrawRectThick(c + new Vector2(-thick * 0.5f, -gap - len), new Vector2(thick, len), col);
+            DrawRectThick(c + new Vector2(-thick * 0.5f, gap), new Vector2(thick, len), col);
+            DrawRectThick(c + new Vector2(-gap - len, -thick * 0.5f), new Vector2(len, thick), col);
+            DrawRectThick(c + new Vector2(gap, -thick * 0.5f), new Vector2(len, thick), col);
+
+            // 中心点: 散布小的时候给一个精确点, 大了就淡出 (避免和四臂糊在一起)
+            float dotAlpha = Math.Clamp(1f - _spreadDeg / 4f, 0f, 1f) * 0.9f;
+            if (dotAlpha > 0.02f)
+                DrawCircleCentered(c, 1.4f, new Color(col, dotAlpha));
+        }
+
+        // ==================================================================
+        //  绘制: 命中标记
+        // ==================================================================
+
+        private void DrawHitmarker(Vector2 c)
+        {
+            if (_hitmarkerTimer <= 0d) return;
+
+            float life = (float)(_hitmarkerKill ? 0.45d : (_hitmarkerHeadshot ? 0.26d : 0.18d));
+            float t = Math.Clamp((float)_hitmarkerTimer / life, 0f, 1f);
+            Color col = _hitmarkerKill ? HudTokens.KillColor
+                       : (_hitmarkerHeadshot ? HudTokens.HeadshotColor
+                       : HudTokens.HitmarkerColor);
+            col = new Color(col, col.A * t);
+
+            // 击杀比命中的斜线更长更粗, 一眼能分辨
+            float inner = _hitmarkerKill ? 7f : (_hitmarkerHeadshot ? 6f : 5f);
+            float outer = inner + (_hitmarkerKill ? 9f : 7f);
+            float thick = _hitmarkerKill ? 2.6f : 2f;
+
+            DrawDiagonalTick(c, inner, outer, thick, col, 1, 1);
+            DrawDiagonalTick(c, inner, outer, thick, col, 1, -1);
+            DrawDiagonalTick(c, inner, outer, thick, col, -1, 1);
+            DrawDiagonalTick(c, inner, outer, thick, col, -1, -1);
+
+            // 爆头/击杀额外画一个外圈, 强化"这一枪不一样"
+            if (_hitmarkerHeadshot || _hitmarkerKill)
+            {
+                float r = outer + 5f + (1f - t) * 6f;
+                DrawArcCentered(c, r, -0.4f, 0.4f, 22, new Color(col, col.A * 0.55f), 1.6f, true);
+            }
+        }
+
+        /// <summary>画一条命中标记的斜线 (sx/sy 为象限方向)。</summary>
+        private void DrawDiagonalTick(Vector2 c, float inner, float outer, float thick,
+            Color col, float sx, float sy)
+        {
+            Vector2 dir = new(sx, sy).Normalized();
+            Vector2 a = c + dir * inner;
+            Vector2 b = c + dir * outer;
+            // 用两条平行细线模拟"有厚度的斜线", 避免单条 DrawLine 在细线上发虚。
+            // 法向量 = 方向旋转 90 度 (x,y) -> (-y,x); 不用 Vector2.Cross/Orthogonal,
+            // 因为它们是静态方法, 直接写分量最不容易出错。
+            Vector2 n = new(-dir.Y, dir.X) * (thick * 0.5f);
+            DrawLineRaw(a + n, b + n, col, thick);
+            DrawLineRaw(a - n, b - n, col, thick);
+            DrawLineRaw(a, b, col, thick);
+        }
+
+        // ==================================================================
+        //  绘制: 左下 生命 / 护甲
+        // ==================================================================
+
+        private void DrawHealthArmor()
+        {
+            float m = HudTokens.Margin;
+            float w = 210f;
+            float x = m;
+            float y = Size.Y - m - 46f;
+
+            // ---- 生命 ----
+            float hp = _maxHealth > 0f ? Math.Clamp(_health / _maxHealth, 0f, 1f) : 0f;
+            Color hpCol = HudTokens.HealthColorFor(hp);
+
+            // 危急时脉动: 用正弦让红条"呼吸", 比静态红色更能引起注意
+            if (hp <= 0.3f)
+            {
+                float pulse = 0.75f + 0.25f * (float)Math.Sin(_now * 7.0);
+                hpCol = new Color(hpCol, Math.Min(1f, hpCol.A * pulse + 0.25f));
+            }
+
+            DrawBar(new Rect2(x, y, w, 13f), hp, hudBg(), hpCol);
+            HudTokens.TextOutlined(this, $"{(int)Math.Ceiling(_health)}",
+                new Vector2(x, y - 26f), hpCol, HudTokens.FontLarge, 3);
+            HudTokens.Text(this, $"/ {(int)_maxHealth}",
+                new Vector2(x + HudTokens.Measure(this, $"{(int)Math.Ceiling(_health)}",
+                    HudTokens.FontLarge).X + 4f, y - 18f), HudTokens.TextDim, HudTokens.FontBody);
+            HudTokens.Text(this, "生命", new Vector2(x + w - 24f, y - 18f),
+                new Color(HudTokens.TextFaint, 0.8f), HudTokens.FontSmall);
+
+            // ---- 护甲 ----
+            if (_maxArmor > 0f)
+            {
+                float ay = y + 18f;
+                float ap = Math.Clamp(_armor / _maxArmor, 0f, 1f);
+                DrawBar(new Rect2(x, ay, w * 0.72f, 8f), ap, hudBg(), HudTokens.ArmorColor);
+                HudTokens.Text(this, $"护甲 {(int)Math.Ceiling(_armor)}",
+                    new Vector2(x, ay + 11f), HudTokens.TextDim, HudTokens.FontSmall);
+            }
+        }
+
+        // ==================================================================
+        //  绘制: 右下 弹药
+        // ==================================================================
+
+        private void DrawAmmo()
+        {
+            float m = HudTokens.Margin;
+            float right = Size.X - m;
+            float y = Size.Y - m - 46f;
+
+            string magText = _reloading ? "--" : _magAmmo.ToString();
+            Color magCol = _reloading
+                ? HudTokens.TextDim
+                : HudTokens.AmmoColorFor(_magAmmo, _magSize);
+
+            Vector2 magSize = HudTokens.Measure(this, magText, HudTokens.FontXLarge);
+            HudTokens.TextOutlined(this, magText,
+                new Vector2(right - magSize.X, y - 12f), magCol, HudTokens.FontXLarge, 3);
+
+            // 备弹: 弹匣右侧下方
+            string resText = _reserveAmmo > 0 ? $"/ {_reserveAmmo}" : "";
+            if (!string.IsNullOrEmpty(resText))
+            {
+                Vector2 rs = HudTokens.Measure(this, resText, HudTokens.FontLarge);
+                HudTokens.Text(this, resText,
+                    new Vector2(right - rs.X, y + 16f), HudTokens.TextDim, HudTokens.FontLarge);
+            }
+
+            // 低弹药: 弹匣容量条 + 提示
+            if (_magSize > 0 && !_reloading && _magAmmo > 0)
+            {
+                float p = Math.Clamp((float)_magAmmo / _magSize, 0f, 1f);
+                float bw = 120f;
+                DrawBar(new Rect2(right - bw, y - 22f, bw, 4f), p, hudBg(), magCol);
+            }
+
+            if (_reloading)
+            {
+                HudTokens.TextRight(this, "换弹中", new Vector2(right, y + 34f),
+                    HudTokens.AmmoLow, HudTokens.FontSmall);
+            }
+            else if (_magAmmo == 0)
+            {
+                // 空仓是最需要提醒的状态 —— 用大字直接说
+                HudTokens.TextRight(this, "按 R 装填", new Vector2(right, y + 34f),
+                    HudTokens.AmmoEmpty, HudTokens.FontSmall);
+            }
+        }
+
+        // ==================================================================
+        //  绘制: 武器槽位条 (弹药上方)
+        // ==================================================================
+
+        private void DrawWeaponSlots()
+        {
+            if (_slots.Count == 0) return;
+
+            float m = HudTokens.Margin;
+            float slotW = 96f, slotH = 22f, gap = 5f;
+            float totalW = _slots.Count * slotW + (_slots.Count - 1) * gap;
+            float x = Size.X - m - totalW;
+            float y = Size.Y - m - 46f - 40f;
+
+            foreach (var s in _slots)
+            {
+                var r = new Rect2(x, y, slotW, slotH);
+                var bg = s.Active ? new Color(HudTokens.PanelBg.R, HudTokens.PanelBg.G,
+                    HudTokens.PanelBg.B, 0.92f) : new Color(0.03f, 0.04f, 0.06f, 0.45f);
+                DrawRect(r, bg);
+
+                // 激活槽位画一条队伍色高亮条 (左缘), 未激活画暗边
+                if (s.Active)
+                    DrawRect(new Rect2(r.Position, new Vector2(2.5f, r.Size.Y)), HudTokens.TeamColor(CurrentTeam()));
+                else
+                    DrawRect(new Rect2(r.Position, new Vector2(r.Size.X, 1f)), HudTokens.PanelEdge);
+
+                // 槽位号
+                HudTokens.Text(this, s.Slot.ToString(), r.Position + new Vector2(7f, 4f),
+                    s.Active ? HudTokens.Text : HudTokens.TextFaint, HudTokens.FontBody);
+
+                // 名称 (截断到能放下)
+                string label = Truncate(s.Label, slotW - 46f);
+                HudTokens.Text(this, label, r.Position + new Vector2(20f, 4f),
+                    s.Active ? HudTokens.Text : HudTokens.TextDim, HudTokens.FontBody);
+
+                // 换弹中: 右下角一个小标记
+                if (s.Reloading)
+                {
+                    var dot = r.End - new Vector2(8f, 8f);
+                    DrawCircleCentered(dot, 3f, HudTokens.AmmoLow);
+                }
+
+                x += slotW + gap;
+            }
+        }
+
+        private Team CurrentTeam()
+        {
+            var st = IronFlow.Game.GameSession.Instance?.State;
+            return st?.Local?.Team ?? Team.None;
+        }
+
+        // ==================================================================
+        //  绘制: 顶部中央 比分 / 计时 / 阶段
+        // ==================================================================
+
+        private void DrawTopScore()
+        {
+            float cx = Size.X * 0.5f;
+            float y = 12f;
+
+            // ---- 底板 ----
+            float panelW = 330f, panelH = 46f;
+            var panel = new Rect2(cx - panelW * 0.5f, y, panelW, panelH);
+            DrawRect(panel, HudTokens.PanelBg);
+            DrawRect(new Rect2(panel.Position, new Vector2(panel.Size.X, 1f)), HudTokens.PanelEdge);
+
+            // ---- 比分 ----
+            string redText = _redScore.ToString();
+            string blueText = _blueScore.ToString();
+            float numSize = HudTokens.FontLarge;
+            Vector2 rs = HudTokens.Measure(this, redText, (int)numSize);
+            Vector2 bs = HudTokens.Measure(this, blueText, (int)numSize);
+
+            float numY = y + 6f;
+            float sepX = cx;
+
+            HudTokens.TextOutlined(this, redText,
+                new Vector2(sepX - 30f - rs.X, numY), HudTokens.TeamColor(Team.Red), (int)numSize, 3);
+            HudTokens.TextOutlined(this, blueText,
+                new Vector2(sepX + 30f, numY), HudTokens.TeamColor(Team.Blue), (int)numSize, 3);
+
+            // 分隔符
+            HudTokens.TextCentered(this, ":", new Vector2(sepX, numY + 12f),
+                HudTokens.TextDim, (int)HudTokens.FontMedium);
+
+            // ---- 计时 ----
+            if (_timerSeconds >= 0f)
+            {
+                bool urgent = _timerSeconds <= 10f;
+                Color tc = urgent ? HudTokens.HealthCritical : HudTokens.Text;
+                string clock = urgent
+                    ? HudTokens.FormatShortClock(_timerSeconds)
+                    : HudTokens.FormatClock(_timerSeconds);
+                HudTokens.TextCentered(this, clock, new Vector2(cx, y + panelH + 2f),
+                    tc, (int)HudTokens.FontMedium);
+            }
+
+            // ---- 阶段文案 ----
+            if (!string.IsNullOrEmpty(_phaseText))
+            {
+                HudTokens.TextCentered(this, _phaseText,
+                    new Vector2(cx, y + panelH + ( _timerSeconds >= 0f ? 22f : 2f)),
+                    HudTokens.TextDim, (int)HudTokens.FontSmall);
+            }
+
+            // ---- 左上角模式标签 ----
+            if (!string.IsNullOrEmpty(_modeLabel))
+                HudTokens.Text(this, _modeLabel,
+                    new Vector2(HudTokens.Margin, HudTokens.Margin * 0.5f),
+                    HudTokens.TextFaint, (int)HudTokens.FontSmall);
+        }
+
+        // ==================================================================
+        //  绘制: C4 状态与目标物进度条
+        // ==================================================================
+
+        private void DrawBombStatus()
+        {
+            var b = _bomb;
+            bool showBanner = b.Present || b.Planted || b.Defused || b.Exploded;
+            bool showProgress = b.Progress01 > 0.001f && b.Progress01 < 0.999f;
+            if (!showBanner && !showProgress) return;
+
+            float cx = Size.X * 0.5f;
+            float y = Size.Y - HudTokens.Margin - 118f;
+
+            // ---- C4 徽标 ----
+            if (showBanner)
+            {
+                string line;
+                Color col;
+
+                if (b.Exploded) { line = "C4 已起爆"; col = HudTokens.BombDanger; }
+                else if (b.Defused) { line = "C4 已被拆除"; col = HudTokens.DefuseProgress; }
+                else if (b.Planted)
+                {
+                    line = b.TimeToExplode > 0f
+                        ? $"C4 已放置 · {b.SiteId} · 引信 {HudTokens.FormatShortClock(b.TimeToExplode)}"
+                        : $"C4 已放置 · {b.SiteId}";
+                    col = HudTokens.BombDanger;
+                }
+                else if (b.CarriedByLocal) { line = $"你持有 C4 · 目标包点 {b.SiteId}"; col = HudTokens.BombColor; }
+                else { line = $"C4 在 {b.CarrierLabel()}手中 · 包点 {b.SiteId}"; col = HudTokens.BombColor; }
+
+                Vector2 ts = HudTokens.Measure(this, line, (int)HudTokens.FontMedium);
+                var bg = new Rect2(cx - ts.X * 0.5f - 10f, y - 4f, ts.X + 20f, 24f);
+                DrawRect(bg, HudTokens.PanelBg);
+                DrawRect(new Rect2(bg.Position, new Vector2(2f, bg.Size.Y)), col);
+                HudTokens.TextOutlined(this, line,
+                    new Vector2(cx - ts.X * 0.5f, y), col, (int)HudTokens.FontMedium, 3);
+            }
+
+            // ---- 下包 / 拆包进度条 ----
+            if (showProgress)
+            {
+                float bw = 240f, bh = 10f;
+                var r = new Rect2(cx - bw * 0.5f, y + 28f, bw, bh);
+                Color pc = b.Defusing ? HudTokens.DefuseProgress : HudTokens.PlantProgress;
+                string label = b.Defusing ? "拆包中" : "下包中";
+
+                DrawBar(r, b.Progress01, hudBg(), pc);
+                // 进度条上方的标签 + 百分比
+                HudTokens.TextCentered(this, $"{label} {(int)(b.Progress01 * 100f)}%",
+                    new Vector2(cx, r.Position.Y - 18f), pc, (int)HudTokens.FontSmall);
+            }
+        }
+
+        // ==================================================================
+        //  绘制: 提示 / 死亡遮罩
+        // ==================================================================
+
+        private void DrawHints()
+        {
+            // "按 M 看大地图" —— 只在没展开时显示, 展开了就没必要提示了
+            if (!_mapExpanded)
+            {
+                HudTokens.Text(this, "M 战术地图   TAB 计分板",
+                    new Vector2(HudTokens.Margin, Size.Y - HudTokens.Margin - 12f),
+                    new Color(HudTokens.TextFaint, 0.55f), (int)HudTokens.FontSmall);
+            }
+            else
+            {
+                HudTokens.TextCentered(this, "按 M 收起战术地图",
+                    new Vector2(Size.X * 0.5f, Size.Y - HudTokens.Margin - 12f),
+                    HudTokens.TextFaint, (int)HudTokens.FontSmall);
+            }
+        }
+
+        private void DrawRespawnOverlay()
+        {
+            if (_respawnCountdown < 0f) return;
+
+            Vector2 c = Size * 0.5f;
+
+            // 半透明压暗, 让"你已阵亡"成为屏幕上唯一的事
+            DrawRect(new Rect2(Vector2.Zero, Size), new Color(0.02f, 0.02f, 0.04f, 0.45f));
+
+            HudTokens.TextOutlinedCentered(this, "已阵亡", c + new Vector2(0f, -46f),
+                HudTokens.HealthCritical, HudTokens.FontXLarge, 4);
+
+            if (_respawnCountdown > 0f)
+            {
+                string cd = $"{Math.Ceiling(_respawnCountdown)}";
+                HudTokens.TextOutlinedCentered(this, cd, c + new Vector2(0f, 8f),
+                    HudTokens.Text, HudTokens.FontXLarge, 4);
+                HudTokens.TextCentered(this, "秒后重新部署", c + new Vector2(0f, 44f),
+                    HudTokens.TextDim, (int)HudTokens.FontBody);
+            }
+            else
+            {
+                HudTokens.TextCentered(this, "等待重新部署…", c + new Vector2(0f, 16f),
+                    HudTokens.TextDim, (int)HudTokens.FontBody);
+            }
+        }
+
+        // ==================================================================
+        //  绘制: 低血 vignette (屏幕边缘泛红)
+        // ==================================================================
+
+        private void DrawVignette()
+        {
+            if (_maxHealth <= 0f) return;
+            float hp = Math.Clamp(_health / _maxHealth, 0f, 1f);
+            // 阈值 0.35: 再高就开始泛红会干扰正常交战
+            if (hp > 0.35f) return;
+
+            float intensity = (0.35f - hp) / 0.35f;          // 0..1
+            float pulse = 0.72f + 0.28f * (float)Math.Sin(_now * 5.0);
+            float alpha = intensity * 0.42f * pulse;
+            if (alpha <= 0.01f) return;
+
+            // 用四圈由内向外的半透明矩形近似 vignette —— 比 shader 便宜, 原型够用
+            int rings = 7;
+            for (int i = 0; i < rings; i++)
+            {
+                float t = (float)i / rings;
+                float inset = t * Math.Min(Size.X, Size.Y) * 0.16f;
+                float a = alpha * (1f - t) * 0.55f;
+                if (a <= 0.005f) continue;
+
+                var col = new Color(HudTokens.LowHealthVignette, a);
+                float w = 3f + t * 26f;
+                DrawRect(new Rect2(Vector2.Zero, new Vector2(Size.X, w)), col);                    // 上
+                DrawRect(new Rect2(new Vector2(0f, Size.Y - w), new Vector2(Size.X, w)), col);     // 下
+                DrawRect(new Rect2(Vector2.Zero, new Vector2(w, Size.Y)), col);                    // 左
+                DrawRect(new Rect2(new Vector2(Size.X - w, 0f), new Vector2(w, Size.Y)), col);     // 右
+                inset += w;
+            }
+        }
+
+        // ==================================================================
+        //  绘制小工具
+        // ==================================================================
+
+        private static Color hudBg() => new(0.02f, 0.03f, 0.05f, 0.62f);
+
+        private void DrawRectThick(Vector2 pos, Vector2 size, Color col) => DrawRect(new Rect2(pos, size), col);
+
+        private void DrawCircleCentered(Vector2 c, float r, Color col) => DrawCircle(c, r, col);
+
+        private void DrawLineRaw(Vector2 a, Vector2 b, Color col, float width)
+            => DrawLine(a, b, col, width);
+
+        /// <summary>画一条进度条 (底 + 填充 + 高光边)。</summary>
+        private void DrawBar(Rect2 r, float p01, Color bg, Color fill)
+        {
+            float p = float.IsNaN(p01) ? 0f : Math.Clamp(p01, 0f, 1f);
+            DrawRect(r, bg);
+            if (p > 0.001f)
+            {
+                var f = new Rect2(r.Position, new Vector2(r.Size.X * p, r.Size.Y));
+                DrawRect(f, fill);
+                // 顶部一条更亮的高光, 让条"有厚度"
+                DrawRect(new Rect2(f.Position, new Vector2(f.Size.X, 1.5f)),
+                    new Color(1f, 1f, 1f, 0.18f));
+            }
+        }
+
+        /// <summary>圆弧 (角度用弧度, 与 Godot 的 DrawArc 一致)。</summary>
+        private void DrawArcCentered(Vector2 c, float radius, float fromDeg, float toDeg,
+            int points, Color col, float width, bool antialiased)
+        {
+            float from = fromDeg * (float)Math.PI / 180f;
+            float to = toDeg * (float)Math.PI / 180f;
+            DrawArc(c, radius, from, to, points, col, width, antialiased);
+        }
+
+        /// <summary>按像素宽度截断文本, 超出部分加省略号。</summary>
+        private string Truncate(string s, float maxWidth)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            Vector2 full = HudTokens.Measure(this, s, (int)HudTokens.FontBody);
+            if (full.X <= maxWidth) return s;
+
+            // 从尾部逐字删, 直到放得下 (文本短, 线性扫描足够)
+            for (int n = s.Length - 1; n > 0; n--)
+            {
+                string candidate = s.Substring(0, n) + "…";
+                if (HudTokens.Measure(this, candidate, (int)HudTokens.FontBody).X <= maxWidth)
+                    return candidate;
+            }
+            return "…";
+        }
+    }
+
+    /// <summary>BombStatusView 的小扩展: 持包者显示名 (HUD 用)。</summary>
+    public static class BombStatusViewExtensions
+    {
+        /// <summary>持包者的显示名。拿不到时返回"队友"。</summary>
+        public static string CarrierLabel(this BombStatusView v)
+        {
+            var st = IronFlow.Game.GameSession.Instance?.State;
+            if (st == null) return "队友";
+            int id = -1;
+            // BombStatusView 不持有 id, 因此从 RuntimeState 反查
+            foreach (var kv in st.Units)
+            {
+                if (kv.Value != null && kv.Value.CarriesBomb) { id = kv.Key; break; }
+            }
+            if (id < 0) return "队友";
+            var intel = st.Units[id];
+            return string.IsNullOrEmpty(intel.Name) ? $"#{id}" : intel.Name;
+        }
+    }
+}
