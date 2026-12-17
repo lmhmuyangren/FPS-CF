@@ -54,11 +54,15 @@ namespace IronFlow.Audio
         /// <summary>自建音效总线的名字 (与 Master 平级)。</summary>
         public const string SfxBusName = "Sfx";
 
-        /// <summary>默认主音量 (0..1)。</summary>
-        public const float DefaultMasterVolume = 0.85f;
+        /// <summary>
+        /// 默认主音量 (0..1)。偏好文件不存在时用它。
+        /// 与 SettingsPanel 的 DefaultVolume 一致 (1.0), 否则首次进设置页会看到
+        /// 滑块在 100% 而实际响度只有 85% 的矛盾。
+        /// </summary>
+        public const float DefaultMasterVolume = 1.0f;
 
-        /// <summary>默认音效音量 (0..1)。</summary>
-        public const float DefaultSfxVolume = 0.90f;
+        /// <summary>默认音效音量 (0..1)。同样与 SettingsPanel 对齐。</summary>
+        public const float DefaultSfxVolume = 1.0f;
 
         /// <summary>
         /// 同一种声音每秒最多播几次。超过直接丢弃 —— 这是 "快枪不糊成噪音" 的关键。

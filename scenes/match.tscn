@@ -1,10 +1,16 @@
-[gd_scene load_steps=3 format=3 uid="uid://ironflow_match"]
+[gd_scene load_steps=3 format=3]
 
 [ext_resource type="Script" path="res://src/Game/MatchRunner.cs" id="1_runner"]
 [ext_resource type="PackedScene" path="res://scenes/units/unit.tscn" id="2_unit"]
 
 [node name="Match" type="Node3D"]
 script = ExtResource("1_runner")
+WorldRoot = NodePath("WorldRoot")
+UnitRoot = NodePath("UnitRoot")
+HudRoot = NodePath("HudLayer/HudRoot")
+UnitScene = ExtResource("2_unit")
+; 注意: UnitRoot / HudRoot 的导出赋值在部分 Godot 版本上不会生效 (运行时拿到 null),
+; 所以 MatchRunner 里对这两个节点做了"按名字兜底查找", 见 EnsureRoots()。
 
 [node name="WorldRoot" type="Node3D" parent="."]
 

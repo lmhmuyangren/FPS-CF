@@ -1,4 +1,4 @@
-[gd_scene load_steps=2 format=3 uid="uid://ironflow_mainmenu"]
+[gd_scene load_steps=2 format=3]
 
 [ext_resource type="Script" path="res://src/UI/MainMenu.cs" id="1_menu"]
 
@@ -112,7 +112,7 @@ text = "网络"
 
 [node name="NetChk" type="CheckBox" parent="Layout/Panel/Margin/VBox/NetRow"]
 layout_mode = 2
-text = "启用网络同步原型 (回环模式, 保留 UDP 接口)"
+text = "启用网络同步 (回环自检, 非真联机)"
 
 [node name="Desc" type="Label" parent="Layout/Panel/Margin/VBox"]
 layout_mode = 2

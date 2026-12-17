@@ -114,12 +114,31 @@ namespace IronFlow.Player
         /// <summary>当前弹匣/备弹 (HUD 用)。</summary>
         public int MagAmmo => Current != null ? Current.MagAmmo : 0;
         public int ReserveAmmo => Current != null ? Current.ReserveAmmo : 0;
+
+        /// <summary>
+        /// 当前武器的弹匣容量 (HUD 画低弹药比例条用)。
+        ///
+        /// <para>为什么需要: <see cref="MagAmmo"/> 只有"还剩多少", 没有"总共多少",
+        /// HUD 无法算出百分比。之前这个属性不存在, 测试脚本访问它直接报
+        /// "Invalid access to property or key 'MagSize'", 整个测试从第 4 项起崩掉。</para>
+        /// </summary>
+        public int MagSize => Current != null ? Current.MagSize : 0;
         public bool IsReloading => Current != null && Current.IsReloading;
         public float SpreadDeg => Current != null ? Current.CurrentSpreadDeg : 0f;
 
         /// <summary>是否正在下包/拆包 (HUD 进度环用)。</summary>
         public bool PerformingObjective { get; private set; }
         public ObjectiveKind ObjectiveKind { get; private set; } = ObjectiveKind.None;
+
+        /// <summary>
+        /// 输入总闸门。由 <c>InputCapture</c> 在暂停/失焦时置 false, 恢复时置 true。
+        /// <para>
+        /// 默认 true —— 没有 InputCapture 时行为与之前完全一致。
+        /// 置 false 时: 移动/跳跃/蹲下/开火/换弹/切枪/下包/鼠标视角全部被忽略,
+        /// 但**物理仍继续** (角色会按惯性滑行到停, 不会悬停在半空)。
+        /// </para>
+        /// </summary>
+        public bool InputEnabled { get; set; } = true;
 
         private WeaponInstance? _lastGun;
         private float _flinchUntil;
@@ -301,6 +320,9 @@ namespace IronFlow.Player
 
         public override void _UnhandledInput(InputEvent @event)
         {
+            // 暂停时连鼠标视角也要停 —— 否则暂停菜单还开着, 视角却在背后乱转。
+            if (!InputEnabled) return;
+
             // 鼠标视角: 用 UnhandledInput 保证 UI 吃掉输入时相机不转
             if (@event is InputEventMouseMotion mm && Body != null && Body.IsLocalController)
             {
@@ -322,6 +344,26 @@ namespace IronFlow.Player
 
             bool alive = body.State == UnitState.Alive;
 
+            // 暂停: 只停"玩家意图", 不停物理与相机。
+            // 顺序很重要 —— 必须先清掉所有"按住"状态, 再进 UpdateMovement,
+            // 否则玩家按住 W 时按 ESC, 恢复瞬间 _wishDir 还留着上次的值, 会自己往前冲一步。
+            if (!InputEnabled)
+            {
+                _wishDir = Vector2.Zero;
+                _crouchHeld = false;
+                _walkHeld = false;
+                _wheelAccum = 0f;
+
+                // 暂停期间取消进行中的下包/拆包 (松手语义), 否则恢复后会继续读条
+                CancelObjectiveIfHolding();
+
+                // 物理照跑 (重力/惯性/落地判定), 只是没有输入 → 角色自然滑行到停
+                UpdateMovement(dt, body, alive);
+                UpdateCamera(dt, body);
+                SyncIntel(body);
+                return;
+            }
+
             ReadMovementInput(alive);
             UpdateCrouch(dt, alive);
             UpdateMovement(dt, body, alive);
@@ -330,6 +372,15 @@ namespace IronFlow.Player
             HandleObjective(alive);
             UpdateCamera(dt, body);
             SyncIntel(body);
+        }
+
+        /// <summary>暂停时统一取消进行中的目标物操作。</summary>
+        private void CancelObjectiveIfHolding()
+        {
+            if (!PerformingObjective) return;
+            Objective?.CancelObjective();
+            PerformingObjective = false;
+            ObjectiveKind = ObjectiveKind.None;
         }
 
         private void ReadMovementInput(bool alive)
@@ -346,10 +397,29 @@ namespace IronFlow.Player
 
             _crouchHeld = Input.IsActionPressed("crouch");
             _walkHeld = Input.IsActionPressed("walk");
+
         }
 
         // ================================================================== 蹲下
 
+        /// <summary>
+        /// 蹲下/起身。
+        ///
+        /// <para><b>本方法是蹲下状态的唯一写入者</b>。
+        /// 之前它只改胶囊高度, **从不写 <c>Body.IsCrouching</c></b> ——
+        /// 而 <c>IsCrouching</c> 是在 <c>ReportMotion(..., body.IsCrouching, ...)</c> 里
+        /// 被"读出来再写回去"的, 于是形成一个断掉的闭环:
+        /// UpdateCrouch 决定了要蹲, 但没把决定写回去; ReportMotion 又读旧的 IsCrouching。
+        /// 结果蹲下**只有胶囊变形**, 所有依赖 IsCrouching 的逻辑全部不生效:</para>
+        /// <list type="bullet">
+        /// <item>速度惩罚 SpeedCrouch (蹲下走得更慢)</item>
+        /// <item>准星散布 ×0.7 (蹲下更准)</item>
+        /// <item>相机视野高度 EyeHeightCrouch</item>
+        /// <item>脚步情报里的姿态位</item>
+        /// </list>
+        /// <para>实测抓法: tests/SmokeTest/play.gd 注入 Ctrl 后
+        /// <c>IsActionPressed("crouch")=True</c> 但 <c>IsCrouching=False</c>。</para>
+        /// </summary>
         private void UpdateCrouch(float dt, bool alive)
         {
             if (_capsule == null || _capsuleShape == null || Body == null) return;
@@ -362,6 +432,12 @@ namespace IronFlow.Player
                 if (!HasHeadroom()) wantCrouch = true;
             }
 
+            // ---- 把决定写回去 ----
+            // 必须在这里写, 不能指望 ReportMotion 自己算出来。
+            // 注意 ReportMotion 每帧都会用传入值覆盖 IsCrouching, 所以传进去的
+            // 必须是**本方法刚算出来的结果**, 而不是 body.IsCrouching。
+            _crouchWanted = wantCrouch;
+
             float targetHeight = wantCrouch ? CrouchHeight : StandHeight;
             float current = _capsuleShape.Height;
 
@@ -373,6 +449,15 @@ namespace IronFlow.Player
                 _capsule.Position = new Vector3(0f, newHeight * 0.5f, 0f);
             }
         }
+
+        /// <summary>
+        /// 本帧"想要蹲下"的状态。由 <see cref="UpdateCrouch"/> 写,
+        /// <see cref="_PhysicsProcess"/> 里的 ReportMotion 读。
+        ///
+        /// <para>为什么单独存一个字段而不是直接用 <c>Body.IsCrouching</c>:
+        /// 后者是 ReportMotion 的**输出**, 拿输出当输入就是那个断掉的闭环。</para>
+        /// </summary>
+        private bool _crouchWanted;
 
         /// <summary>用向上射线检查头顶是否会被挡住 (蹲起判定)。</summary>
         private bool HasHeadroom()
@@ -487,7 +572,10 @@ namespace IronFlow.Player
             _wasOnFloor = nowOnFloor;
 
             // 同步速度归一化值给 UnitBody (雷达/散布/脚步声都读它)
-            body.ReportMotion(Speed01(_currentSpeed), body.GlobalRotation.Y, body.IsCrouching, _walkHeld);
+            // 第三个参数必须传 _crouchWanted (UpdateCrouch 刚算出的结果),
+            // 不能传 body.IsCrouching —— 那是本方法自己写的输出, 传它就等于
+            // "把上一次的结论当成这次的前提", 蹲下永远不生效。
+            body.ReportMotion(Speed01(_currentSpeed), body.GlobalRotation.Y, _crouchWanted, _walkHeld);
         }
 
         private float GetGravity()
@@ -525,6 +613,21 @@ namespace IronFlow.Player
         /// 感知钩子 (任务 E 的 BotPerception) 尚未落地, 所以先写 UnitIntel + GD.Print,
         /// 等钩子存在时自动切换 (反射探测, 避免编译期依赖)。
         /// </summary>
+        /// <summary>
+        /// 发出脚步声情报。
+        ///
+        /// <para><b>之前这里有两个问题</b>：</para>
+        /// <para>1. 只写了 <c>UnitIntel</c>，**没有上报给感知层**。
+        /// 结果玩家的脚步在所有机器人耳朵里都不存在 —— 静步机制只约束了机器人，
+        /// 对玩家单方面失效。正确入口是静态的
+        /// <see cref="AI.BotPerception.ReportFootstep"/>（BotBrain 就是这么调的）。</para>
+        /// <para>2. 下面原本有一段"反射调用 perception 组的 OnFootstep"的代码，
+        /// 但**全仓库没有任何节点加入过 "perception" 组**，那段循环永远空转，
+        /// 是死代码。已删除 —— 契约上感知层就是 ReportFootstep 这个静态入口。</para>
+        ///
+        /// <para>静步 (Shift) 在 <see cref="UpdateFootsteps"/> 里就已经 return 了，
+        /// 所以这里不需要再判一次；ReportFootstep 内部也有 silent 分支做双保险。</para>
+        /// </summary>
         private void EmitFootstep(UnitBody body)
         {
             var intel = body.Intel;
@@ -535,16 +638,24 @@ namespace IronFlow.Player
                 intel.PositionUncertainty = 2.5f;   // 声音情报误差比视野大
             }
 
-            // 尝试调用感知钩子 (如果存在)
-            var tree = GetTree();
-            if (tree == null) return;
-            foreach (Node n in tree.GetNodesInGroup("perception"))
+            // 响度由当前速度推: 快跑比慢走更响
+            float loudness = Mathf.Clamp(_currentSpeed / Mathf.Max(0.1f, SpeedRun), 0.2f, 1f);
+
+            // 上报给感知层 —— 这是"机器人能听见玩家脚步"的唯一实现点
+            AI.BotPerception.ReportFootstep(body.GlobalPosition, body.Team, body.UnitId,
+                silent: false);
+
+            // 脚步事件也进 EventBus, 供雷达声音波纹 / 方位音频订阅
+            var session = Game.GameSession.Instance;
+            if (session != null)
             {
-                var m = n.GetType().GetMethod("OnFootstep",
-                    new System.Type[] { typeof(UnitBody), typeof(Vector3), typeof(float) });
-                if (m == null) continue;
-                try { m.Invoke(n, new object[] { body, body.GlobalPosition, _currentSpeed }); }
-                catch (System.Exception e) { GD.Print($"[Player] 感知钩子调用失败: {e.Message}"); }
+                session.Bus.Publish(new Game.FootstepEvent
+                {
+                    UnitId = body.UnitId,
+                    Team = body.Team,
+                    Position = body.GlobalPosition,
+                    Loudness01 = loudness,
+                });
             }
         }
 

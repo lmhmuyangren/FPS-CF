@@ -27,7 +27,9 @@ public static class Program
                 State = 0,
                 Health01 = NetProtocol.QuantizeHealth01(0.75f),
                 Armor01 = NetProtocol.QuantizeHealth01(0.5f),
-                Flags = UnitFlags.Crouching | UnitFlags.CarryingBomb,
+                // UnitSnapshot.Flags 是 byte (量化后的线上格式), 不是 UnitFlags 枚举 ——
+                // 直接赋枚举会 CS0266。枚举值要显式转成 byte。
+                Flags = (byte)(UnitFlags.Crouching | UnitFlags.CarryingBomb),
                 TeamByte = 2,
             });
         }
@@ -171,11 +173,71 @@ public static class Program
             Check(false, k + ": unpack fails");
             return;
         }
-        bool ok = b.Kind == k && b.Tick == 55 && b.ActorId == 7 && b.VictimId == 9
-                  && b.WeaponId == "rifle_ak" && b.ScoreRed == 3 && b.ScoreBlue == 5
-                  && b.Headshot == e.Headshot && b.SiteId == "A" && b.SlotNumber == 4
-                  && Math.Abs(b.RawDamage - 42.5f) < 1e-4f
-                  && Math.Abs(b.Distance - 12.25f) < 1e-4f;
+        // EventMessage.Pack 是 switch (Kind) 分支写的 —— **每种事件只打包它自己需要的字段**。
+        // 所以不能用同一个"全字段"实例去断言所有字段相等: 对不适用的字段
+        // (例如 Shot 根本没有 VictimId / ScoreRed / SiteId / SlotNumber) 解包后必然是默认值,
+        // 断言相等一定失败。这不是协议缺陷, 是测试写错了。
+        // 正确做法: 按类型只断言该类型实际打包的字段。
+        bool ok = b.Kind == k && b.Tick == 55 && b.ActorId == 7;
+
+        switch (k)
+        {
+            case GameEventKind.Shot:
+                ok &= b.WeaponId == "rifle_ak" && b.Headshot && b.Penetrated
+                      && b.PenetrationCount == 2
+                      && Math.Abs(b.Origin.X - 1f) < 1e-4f
+                      && Math.Abs(b.Direction.Z - 1f) < 1e-4f;
+                break;
+
+            case GameEventKind.HitConfirm:
+            case GameEventKind.HitDeny:
+                ok &= b.VictimId == 9 && b.Bone == IronFlow.Combat.HitBone.Head
+                      && Math.Abs(b.RawDamage - 42.5f) < 1e-4f
+                      && Math.Abs(b.Distance - 12.25f) < 1e-4f
+                      && b.DenyReason == HitDenyReason.Missed;
+                break;
+
+            case GameEventKind.Kill:
+                ok &= b.VictimId == 9 && b.WeaponId == "rifle_ak"
+                      && b.ActorTeam == IronFlow.Core.Team.Red
+                      && b.VictimTeam == IronFlow.Core.Team.Blue
+                      && b.Headshot
+                      && Math.Abs(b.RawDamage - 42.5f) < 1e-4f
+                      && Math.Abs(b.Distance - 12.25f) < 1e-4f;
+                break;
+
+            case GameEventKind.Plant:
+                ok &= b.ActorTeam == IronFlow.Core.Team.Red && b.SiteId == "A"
+                      && Math.Abs(b.ObjectiveProgress01 - 0.4f) < 1e-4f;
+                break;
+
+            case GameEventKind.Defuse:
+                ok &= b.ActorTeam == IronFlow.Core.Team.Red && b.SiteId == "A"
+                      && Math.Abs(b.ObjectiveProgress01 - 0.4f) < 1e-4f
+                      && b.DefuseKit == 1;
+                break;
+
+            case GameEventKind.RoundStart:
+                ok &= b.RoundNumber == 2 && b.MatchPhaseText == "Live"
+                      && Math.Abs(b.MatchTimeRemaining - 90f) < 1e-3f;
+                break;
+
+            case GameEventKind.RoundEnd:
+            case GameEventKind.MatchEnd:
+                ok &= b.ScoreRed == 3 && b.ScoreBlue == 5
+                      && b.EndReason == RoundEndReason.Elimination;
+                break;
+
+            case GameEventKind.Spawn:
+            case GameEventKind.Respawn:
+                ok &= b.SlotNumber == 4
+                      && Math.Abs(b.SpawnYaw - 1.25f) < 1e-3f;
+                break;
+
+            default:
+                break;
+        }
+
         Check(ok, k + ": round-trips");
     }
 }

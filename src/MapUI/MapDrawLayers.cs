@@ -286,10 +286,10 @@ namespace IronFlow.MapUI
                 : MapTheme.BombColor;
 
             float prog = Mathf.Clamp(u.ObjectiveProgress01, 0f, 1f);
-            ci.DrawArc(canvas, radius, 0f, MathHelper.Tau, 24,
-                MapTheme.WithAlpha(Colors.Black, 0.45f), true, 2.4f);
-            ci.DrawArc(canvas, radius, -MathHelper.PiOver2, -MathHelper.PiOver2 + MathHelper.Tau * prog,
-                24, MapTheme.WithAlpha(c, 0.95f), true, 2.4f);
+            ci.DrawArc(canvas, radius, 0f, Mathf.Tau, 24,
+                MapTheme.WithAlpha(Colors.Black, 0.45f), 2.4f, true);
+            ci.DrawArc(canvas, radius, -(Mathf.Pi * 0.5f), -(Mathf.Pi * 0.5f) + Mathf.Tau * prog,
+                24, MapTheme.WithAlpha(c, 0.95f), 2.4f, true);
         }
 
         /// <summary>简单的单圈脉冲 (MapTheme 里没有对应原语, 这里就地实现)。</summary>
@@ -297,8 +297,8 @@ namespace IronFlow.MapUI
             float alpha, float width)
         {
             if (radius <= 0f || alpha <= 0f) return;
-            ci.DrawArc(canvas, radius, 0f, MathHelper.Tau, 22, MapTheme.WithAlpha(color, alpha),
-                true, width);
+            ci.DrawArc(canvas, radius, 0f, Mathf.Tau, 22, MapTheme.WithAlpha(color, alpha),
+                width, true);
         }
 
         // ------------------------------------------------------------------
@@ -322,7 +322,7 @@ namespace IronFlow.MapUI
 
             Vector2 pos = MapTheme.TopDownOf(local);
             Color teamColor = MapTheme.TeamColor(local.Team == Team.None ? observerTeam : local.Team);
-            float half = MathHelper.DegreesToRadians(Mathf.Max(10f, fovDeg)) * 0.5f;
+            float half = Mathf.DegToRad(Mathf.Max(10f, fovDeg)) * 0.5f;
 
             // 视锥画在箭头**下面**, 否则箭头会被糊住
             MapTheme.DrawViewCone(ci, p, pos, local.Yaw, half, coneRangeMeters,
@@ -357,10 +357,10 @@ namespace IronFlow.MapUI
             {
                 Vector2 canvas = p.Project(pos);
                 float prog = Mathf.Clamp(bomb.DefuseProgress01, 0f, 1f);
-                ci.DrawArc(canvas, 16f, 0f, MathHelper.Tau, 24,
-                    MapTheme.WithAlpha(Colors.Black, 0.45f), true, 2.4f);
-                ci.DrawArc(canvas, 16f, -MathHelper.PiOver2, -MathHelper.PiOver2 + MathHelper.Tau * prog,
-                    24, MapTheme.WithAlpha(MapTheme.RadioColor, 0.95f), true, 2.4f);
+                ci.DrawArc(canvas, 16f, 0f, Mathf.Tau, 24,
+                    MapTheme.WithAlpha(Colors.Black, 0.45f), 2.4f, true);
+                ci.DrawArc(canvas, 16f, -(Mathf.Pi * 0.5f), -(Mathf.Pi * 0.5f) + Mathf.Tau * prog,
+                    24, MapTheme.WithAlpha(MapTheme.RadioColor, 0.95f), 2.4f, true);
             }
         }
 

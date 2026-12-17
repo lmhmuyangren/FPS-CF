@@ -1,7 +1,6 @@
 using Godot;
 using System;
 using System.Collections.Generic;
-using System.Text;
 
 namespace IronFlow.Audio
 {
@@ -252,7 +251,6 @@ namespace IronFlow.Audio
 
                 float lp = 0f;
                 float phase = 0f;
-                float bodyPhase = 0f;
                 float bodyOmega = 2f * MathF.PI * tone.BodyHz / sr;
 
                 for (int i = 0; i < samples; i++)
@@ -281,11 +279,16 @@ namespace IronFlow.Audio
                     // --- 起音淡入 ---
                     if (i < attack) v *= i / (float)attack;
 
-                    // --- 尾部淡出 (最后 8% 采样), 避免截断爆音 ---
-                    float fadeStart = samples * 0.92f;
+                    // --- 尾部淡出 ---
+                    // 窗口长度取自**低频包络的衰减常数**而不是固定百分比:
+                    // 长尾音 (狙击 bodyDecay 260ms / 左轮 130ms) 若只淡出最后 8%,
+                    // 波形在缓冲结束时仍停在显著幅度上, 播出来就是一声"咔"的截断爆音。
+                    // 用 bodyTau 决定窗口, 能保证任何衰减时长的声音都真正收敛到 0。
+                    float fadeSamples = bodyTau * 1.6f;
+                    float fadeStart = samples - fadeSamples;
                     if (i > fadeStart)
                     {
-                        float f = 1f - (i - fadeStart) / (samples - fadeStart);
+                        float f = 1f - (i - fadeStart) / fadeSamples;
                         v *= System.Math.Clamp(f, 0f, 1f);
                     }
 
@@ -505,10 +508,12 @@ namespace IronFlow.Audio
 
                     float v = crack + boom * 0.55f + sub;
 
-                    // 尾部淡出
-                    float fadeStart = samples * 0.85f;
+                    // 尾部淡出: 窗口取 boomTau 的 1.6 倍, 保证轰鸣真正衰减到 0 再停,
+                    // 否则远处的长爆炸会在缓冲末尾被硬切出一声"咔"。
+                    float fadeSamples = boomTau * 1.6f;
+                    float fadeStart = samples - fadeSamples;
                     if (i > fadeStart)
-                        v *= System.Math.Clamp(1f - (i - fadeStart) / (samples - fadeStart), 0f, 1f);
+                        v *= System.Math.Clamp(1f - (i - fadeStart) / fadeSamples, 0f, 1f);
 
                     buf[i] = v;
                 }

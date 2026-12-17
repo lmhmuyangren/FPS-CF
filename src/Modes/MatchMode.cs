@@ -271,14 +271,89 @@ namespace IronFlow.Modes
         protected virtual void OnUnitDied(UnitBody u, int byUnitId, bool headshot)
         {
             var intel = State.GetOrCreate(u.UnitId);
-            if (intel.DiedAt < 0f) intel.DiedAt = SimTime;
+
+            // DiedAt 统一用**系统时间** (Time.GetTicksMsec()/1000), 和
+            // UnitBody.Kill / SnapshotMerger / MapMarkerStore.SystemSeconds 同一基准。
+            //
+            // 之前这里写的是 SimTime (对局开始至今), 而另外三处写的是系统时间 ——
+            // 同一个字段混了三种基准, 后果是下游拿它做减法会得到荒谬结果:
+            //   MapDrawLayers 拿 DiedAt 和 LastUpdateReal 比 → 死亡标记时长乱跳
+            //   复活倒计时拿 diedAt + delay - SystemSeconds() → 直接变成巨大的负数
+            // SimTime 仍然用于对局内的计时 (回合时长等), 但不要写进 DiedAt。
+            if (intel.DiedAt < 0f)
+                intel.DiedAt = (float)Time.GetTicksMsec() / 1000f;
+
             ClearObjectiveFlags(intel);
 
             // 先接击杀计分, 再走派生类钩子 —— 计分要在回合判定之前完成,
             // 否则"最后一杀同时达成胜利条件"时会漏判。
             OnKilled(u, byUnitId, headshot);
 
+            // 发布结构化击杀事件。三个订阅方都在等它, 而它之前**零发布**:
+            //   KillFeed    → 击杀播报 (带图标与队伍配色)
+            //   Scoreboard  → 击杀/死亡统计 (它自己累计, 全靠这个事件)
+            //   AudioBus    → 击杀确认音
+            // 放在 OnKilled 之后: 计分先完成, 事件里带的就是"已经加过分"的事实。
+            PublishKillEvent(u, byUnitId, headshot);
+
             OnDeath(u);
+        }
+
+        /// <summary>
+        /// 发布 <see cref="KillEvent"/>。
+        ///
+        /// <para>为什么在模式层发而不是在 WeaponInstance 里发: 一次死亡**不等于**一次击杀 ——
+        /// 摔死、毒死、自杀、爆炸物间接致死都要区分。模式层拿到的是
+        /// <c>UnitBody.Died(victim, byUnitId, headshot)</c> 这个已经归因过的信号,
+        /// 是唯一能准确判断"谁杀的"的地方。</para>
+        ///
+        /// <para><c>byUnitId &lt; 0</c> 表示环境死亡/自杀, 仍然发事件 (播报要显示"摔死了"),
+        /// 但 <see cref="KillEvent.TeamKill"/> 由派生类的计分结果决定。</para>
+        /// </summary>
+        private void PublishKillEvent(UnitBody victim, int byUnitId, bool headshot)
+        {
+            if (Bus == null) return;
+
+            var attacker = byUnitId >= 0 ? UnitById(byUnitId) : null;
+
+            Bus.Publish(new KillEvent
+            {
+                AttackerUnitId = byUnitId,
+                VictimUnitId = victim.UnitId,
+                AttackerTeam = attacker != null ? attacker.Team : Team.None,
+                VictimTeam = victim.Team,
+                Headshot = headshot,
+                // 枪名: 优先用击杀者当前武器; 拿不到就留空, UI 会退化成通用图标
+                WeaponId = attacker != null ? WeaponLabelOf(attacker) : "",
+                Distance = -1f,     // 模式层不知道距离, 由命中链路负责 (见 WeaponInstance)
+                TeamKill = IsTeamKill(victim, byUnitId),
+            });
+        }
+
+        /// <summary>取单位当前武器的显示名。拿不到就返回空串。</summary>
+        private static string WeaponLabelOf(UnitBody u)
+        {
+            // 武器实例挂在单位下面 (本地是 PlayerController 的子节点, 机器人是 BotWeapon)
+            foreach (Node n in u.GetChildren())
+            {
+                if (n is IronFlow.Combat.WeaponInstance w && w.Def != null)
+                    return w.Def.DisplayName;
+                foreach (Node c in n.GetChildren())
+                    if (c is IronFlow.Combat.WeaponInstance w2 && w2.Def != null)
+                        return w2.Def.DisplayName;
+            }
+            return "";
+        }
+
+        /// <summary>
+        /// 是否友军误杀。击杀者存在、且与受害者同队、且不是自杀时成立。
+        /// </summary>
+        private bool IsTeamKill(UnitBody victim, int byUnitId)
+        {
+            if (byUnitId < 0 || byUnitId == victim.UnitId) return false;
+            var attacker = UnitById(byUnitId);
+            return attacker != null && victim.Team != Team.None
+                   && attacker.Team == victim.Team;
         }
 
         /// <summary>派生类钩子: 单位死亡。</summary>

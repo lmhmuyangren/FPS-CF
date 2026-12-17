@@ -111,10 +111,13 @@ namespace IronFlow.Game
                 // Godot 4: 显式强转到 Godot.Collections.Dictionary (不要用 .AsString())。
                 var dict = (Godot.Collections.Dictionary)json;
 
-                // 枚举 Keys 得到的是 string (Dictionary<string, Variant> 的键类型)。
-                foreach (var k in dict.Keys)
+                // Godot 4: Godot.Collections.Dictionary.Keys 迭代出的是 **Variant**, 不是 string
+                // (它不是泛型 Dictionary<string, Variant>, 键在 C# 侧是 Variant 装箱)。
+                // 所以必须先 AsString() 再当字典键用 —— 直接 _data[k] 会 CS1503。
+                foreach (Variant kv in dict.Keys)
                 {
-                    _data[k] = (Variant)dict[k];
+                    string key = kv.AsString();
+                    _data[key] = (Variant)dict[key];
                 }
 
                 GD.Print($"[Prefs] 已加载 {_data.Count} 项偏好设置");

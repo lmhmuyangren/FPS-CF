@@ -173,52 +173,276 @@
 
 `tools/dotnet10/dotnet.exe build IronFlow.csproj -c Debug`
 
-- **除 AI 模块外全部编译通过**（0 error）
-- AI 模块 88 个错误：主要是 `using IronFlow.Combat;` 缺失 + `readonly struct` 字段
-  未加 `readonly`。等子智能体写完再单点修。
+- **全量编译通过：0 error**（2026-12-18 第三轮）。
+- 决定性检查是 **DLL 是否产出**，不是错误数：
+  `ls -l .godot/mono/temp/bin/Debug/IronFlow.dll`。
 - TypeScript 层 `tsc --noEmit` **通过**。
+
+### 运行状态（2026-12-18 第四轮，**HUD 与事件链路已实测打通**）
+
+第一轮 loop 让项目"能跑起来"，第四轮解决"跑起来了但功能是空的"。
+现在 `MatchRunner.VerifyAssembly()` 会在装配后自动逐项清点并打印：
+
+```
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 30)
+[Match][自检] 事件链路通: 枪声探针 → 雷达波纹 +1
+```
+弹匣 30 = `KVR-9 锐隼` 的弹匣容量 —— 证明"武器表 → WeaponInstance → HUD"整条链路通了。
+
+**本轮补上的断链**：
+- `HudRoot` 节点是裸 Control（没挂脚本）→ 整个 HUD 不存在 → 装配层改建
+- HUD 的 16 个喂数据接口只被用到 1 个 → 现在血量/护甲/弹药/换弹/散布/武器槽/
+  比分/回合时间/复活倒计时全部每帧喂
+- `ShowHitmarker` / `ApplyHitFlinch` / `SetRespawnCountdown` 接线
+- 本地玩家死亡后不会复活（只有机器人会）→ 补上，含"挑离已知敌人最远的出生点"
+- `DiedAt` 混了三种时间基准 → 统一为系统时间
+- 玩家脚步对机器人不存在（静步只约束机器人）→ 改调 `BotPerception.ReportFootstep`
+- 6 个"零发布"事件补了 4 个：`WeaponFired` / `Hit` / `Gunshot` / `Footstep`
+
+**方法论收获**：这些问题**全部编译通过、全部不报错**。
+靠"看代码"和"编译"发现不了，只有**装配自检 + 事件探针**能抓到。
+详见 `docs/ISSUES_LOG.md` §N。
 
 ### 主智能体已踩的坑（勿重复）
 见 `docs/BUILD_CONTRACT.md` §7：**子智能体还在写文件时不要对同一批文件跑批量正则替换**。
 曾因"快速清错"批量改 10+ 文件，把正在写的文件改破，错误数从 29 涨到 564。
 
+**运行时的坑见 `docs/ISSUES_LOG.md` §M（14 条）、§N（12 条）与 §U（第九轮，3 条）**，
+全部是"编译全绿但运行必失效"。§U 更狠一层：**连 ERROR 日志都不产生**。
+
 ### 待办（主智能体）
-- [ ] G 装配层: `src/Game/{GameSession,GameConfig,GameBootstrap,GameEvents}.cs` + `scenes/*.tscn`
-- [ ] `dotnet build` 全量编译 + 修错
-- [ ] Godot headless 冒烟测试
+- [x] G 装配层 + `scenes/*.tscn`
+- [x] `dotnet build` 全量编译 + 修错
+- [x] Godot headless 冒烟测试（`tests/SmokeTest/smoke.gd`）
+- [x] **真实操作模拟测试**（`tests/SmokeTest/play.gd`，13 项断言全部通过）
+- [x] 装配自检 `VerifyAssembly` + 事件链路探针 `ProbeEventChain`（**7 项探针全通过**）
+- [x] **坡道网格为空**（3 个坡道全部不可见）—— GodotSharp 无 `Packed*Array`，
+      改走 `SurfaceTool`，见 §8.2 / ISSUES_LOG §U1
+- [x] **`data/materials.yaml` 解析失败** —— `dict[key]` 缺键抛异常，见 §8.2 / §U2
+- [x] **冒烟测试查的是等待释放的占位符** + 退出码恒为 0，见 §8.2 / §U3
+- [x] **模型资产加载路径已就位**（`src/World/ModelLibrary.cs` + `assets/models/README.md`
+      导出规范）—— 把 `.glb` 丢进目录即自动生效，C# 一行不改
+- [x] 接线: PlayerController / BotBrain / 雷达 / 大地图 / 标点仓库 / HUD 全套
+- [x] 事件发布: WeaponFired / Hit / Gunshot / Footstep / Kill
+- [x] 蹲下 bug（只有胶囊变形，IsCrouching 闭环断裂）
+- [x] V/G 键位错配（slot_melee 绑数字键 3、slot_throw 绑 4）
+- [ ] 接线剩余: `BotBrain.AssignRole` / `BotNavigator.FindPathWorld`
+- [x] 帧率实测（`src/Perf/FrameRateSampler.cs` + `tests/SmokeTest/perf.gd`）
+      headless 实测 143.9 FPS 稳定零掉帧；逻辑侧仅 ~0.024 ms/帧
+- [x] 雷达绘制耗时打点（动态层 0.324 / 静态层 0.152 ms/帧）
+- [x] **§K2"静态层缓存"方案已证伪** —— 投影中心跟玩家走，每帧都变，无可缓存（见 §P6）
+- [ ] **非 headless 真机帧率** —— **需要用户参与**（必须弹窗，会占用屏幕，
+      我不擅自发起）。逻辑侧已排除瓶颈（~0.024 ms/帧），瓶颈必在渲染。
+      用户自行运行:
+      ```
+      cd C:\Users\lmh12\Desktop\studio\747
+      set DOTNET_ROOT=C:\Users\lmh12\Desktop\studio\747\tools\dotnet10
+      tools\dotnet10\dotnet.exe build IronFlow.csproj -c Debug
+      tools\godot\Godot_v4.8-stable_mono_win64.exe --path .
+      ```
+      `[Perf]` 每 3 秒打一行帧率。若真机不足，优先降**绘制调用数量**，不是加缓存。
+- [ ] 若真机帧率不足：降**绘制调用数量**（合并同色矩形、减少 DrawString），不是加缓存
+- [ ] 命中/击杀的**音效与曳光**（事件已发布，订阅方 AudioBus 尚未验证是否真响）
 - [ ] TypeScript 层 `ts/` + `npm run ts:check`
 - [ ] 交付文档 8 段式（需求理解/架构/数据结构/大小地图方案/状态机/伪代码/里程碑/验收清单）
 - [ ] `README.md` + 操作说明
+- [ ] Blender 模型：仍是灰盒，需按 §12/§14/§24 做（保持 Blender 常开、多模型、
+      角色差异化、UV/PBR/绑定/LOD、截图对比网上参考找不足）
+
+### 8.1 真实操作模拟测试（**每轮改动操作相关代码后必跑**）
+
+`tests/SmokeTest/play.gd` 用 `Input.parse_input_event` 注入真实输入，逐项断言：
+
+| # | 操作 | 断言 |
+|---|---|---|
+| 1 | W | 位移 > 0.3m |
+| 2 | 左键 | 弹匣减少 |
+| 3 | 2 | 槽位改变 |
+| 4 | R | IsReloading（**先确保弹匣不满**）|
+| 5-6 | Ctrl 按住/松开 | IsCrouching true/false |
+| 7 | 空格 | 离地 |
+| 8 | Shift | IsWalking |
+| 9 | V | 切到近战槽 3 |
+| 10 | G | 切到投掷槽 4 |
+| 11 | Q | 回到枪械槽 |
+| 12-13 | ESC 按/再按 | IsPaused true/false |
+
+**用法**：把 `project.godot` 的 `run/main_scene` 临时指向
+`res://tests/SmokeTest/play.tscn`，跑完**必须改回** `res://scenes/main_menu.tscn`。
+
+#### 写这个测试踩到的坑（务必遵守）
+
+1. **必须统计"跑了多少条断言"**，不能只看"有没有失败"。
+   `_failures` 只在失败时递增 —— 脚本崩在中途时它保持 0，于是**误报"全部通过"**。
+   实测吃过这个亏：输出在第 4 项就断了，却报告全部通过。
+   现在有 `EXPECTED_CHECKS` 常量，跑完不足就报"**测试未跑完**"。
+
+2. **边沿类断言必须用轮询**（键盘 `_hold_until` / 鼠标 `_hold_until_mouse`）。
+   `IsActionJustPressed` 靠 Godot 内部的"上一帧状态"判边沿，
+   无头环境帧率不稳 → 同样的键一次 True 一次 False。
+   改成轮询 + 放宽超时后，**连续 3 次全部通过**。
+
+3. **换弹前必须先打掉几发** —— `TryReload` 满弹返回 false 是**正确行为**。
+
+4. **GDScript 注释里不要用全角引号 `"`** —— 会被当成字符串开头，
+   报 `Parse Error: Expected statement, found "/"`，而指向的那行看起来完全正常。
+
+5. **找节点直接从整棵树找**，不要"先定位父节点再往下找" ——
+   装配层新建的节点层级可能和 `.tscn` 里的不一样。
+
+6. **keycode 一定核对**：Tab = 4194306，ESC = 4194305。
+   曾用 ESC 的码去测 Tab，那两项"通过"是假通过。
+
+**当前 14 项断言**（全部轮询式，连续 3 次通过）：
+W 位移 / 左键开火 / 按2切枪 / R 换弹 / Ctrl 蹲下 / Ctrl 起身 / 空格跳跃 /
+Shift 静步 / V 近战 / G 投掷 / Q 回枪 / ESC 暂停 / Tab 计分板显示 / Tab 隐藏
+
+它抓到过多个**编译全绿、装配也"成功"但玩家直接感知不到**的真缺陷
+（蹲下无效、V/G 无反应、出生点重叠导致"玩家动不了"、游戏完全无声、
+受击方向指示/击杀播报/计分板不存在），见 §O §Q §R §S。
+
+### 8.2 三个"编译通过但运行时是坏的"bug（第九轮 loop，见 ISSUES_LOG §U）
+
+这一轮全部靠 **Godot 真跑 + 运行时探针** 才抓到，静态阅读一条都得不出来。
+共同点：**三个 bug 全都不产生 ERROR 日志**。
+
+| # | bug | 为什么一直没发现 |
+|---|---|---|
+| U1 | **坡道网格从来是空的** —— 3 个坡道全部不可见 | `AddSurfaceFromArrays` 失败后返回 0 surface 的空 ArrayMesh，节点在树里、碰撞也在、计数也加 |
+| U2 | **`data/materials.yaml` 解析失败** —— 小地图/大地图配色全降级成灰 | `dict[key]` 缺键**抛 `KeyNotFoundException`**，被 catch 吞成"整张表失败" |
+| U3 | **冒烟测试在查一个等待释放的占位符** | `EnsureRoots` 会 `QueueFree` 掉裸 Control，按名字找拿到的是它 |
+
+#### U1 的根因（重要，会影响以后所有手工建网格的代码）
+
+**Godot 4.8 的 GodotSharp 绑定没有导出任何 `Packed*Array` 类型。**
+反射遍历程序集，`Packed*` 开头的公开类型只有 `PackedDataContainer` /
+`PackedDataContainerRef` / `PackedScene`。而 `ArrayMesh.AddSurfaceFromArrays`
+要求顶点数组是 `PackedVector3Array` —— **C# 侧根本无法构造，那条路是死的。**
+
+已用运行时探针逐一排除的错误假设：槽位数、`NilVariant` 的构造方式
+（`Variant.From<GodotObject>((GodotObject?)null)` / `default(Variant)` /
+`new Variant()` **三者等价，都是 Nil**）、数组元素类型（四种写法全败）。
+
+**唯一可用的路径是 `SurfaceTool`**：
+```csharp
+var tool = new SurfaceTool();
+tool.Begin(Mesh.PrimitiveType.Triangles);
+tool.SetNormal(n); tool.SetUV(uv); tool.AddVertex(v);   // 逐顶点
+tool.Commit(mesh);                                       // Commit(ArrayMesh, uint) 存在且可用
+```
+**不要调 `GenerateNormals`** —— 它会把平坦法线平滑成圆角，棱就没了。
+
+> 旧注释说"不用 Commit，因为会因绑定版本不同而编译失败"是**错的**，
+> 而且它让坡道坏了一整轮。**注释里的"因为编译不过所以不用"必须能复现。**
+
+**防复发**：`MapBuilder.Build` 现在单独统计坡道数并校验 `GetSurfaceCount() > 0`：
+`[World] 地图几何构建完成: railyard_cut — 地面 3, 墙体 30 (含坡道 3), 可破坏掩体 6`
+
+#### U2 的根因（第三次踩同一个坑）
+
+> **凡是 `dict[key]` 直接下标，都要先问"键不存在会怎样"。**
+> `Godot.Collections.Dictionary` **不是** C# 的 `Dictionary`（后者返回 null），
+> 它是**抛异常**。一律走 `MapLoader` 的 `StrOf` / `NumOf` / `ValueOf`。
+
+`MapLoader` 新增 `ValueOf(dict, key)`：缺键返回 `Variant` 的 Nil，**不抛**。
+另外 YAML 的 `safe_zone: true` 是**标量布尔不是数组**，
+`ArrayOf` 拿不到 —— 安全区/包点标记会静默失效。
+
+#### 运行时探针的用法（本轮最有效的手段）
+
+临时写一个 `src/XxxProbe.cs`（**必须 `partial`、必须继承 `Node`、文件名必须匹配类名**），
+`_Ready` 里跑实验并 `GD.Print`，把 `run/main_scene` 指过去，跑完**删掉**。
+本轮四个关键结论全是这么来的。用完即删，不要留在仓库里。
+
+> ⚠️ `Cannot instantiate C# script ... class could not be found` 的第一嫌疑
+> **永远是"你刚才那次 build 到底成功了没有"**。本轮为此浪费了三轮：
+> 三次都是构建失败（`GD0001` 缺 partial、`CS0103`、`CS0246`），
+> DLL 里根本没有那个类。看到这句先 `grep '错误' <build 输出>`。
+
+---
+
+---
+
+### 8.3 手性/朝向类代码的铁律（第九轮踩的，见 ISSUES_LOG §U5）
+
+> **涉及手性、朝向、正负号的代码，必须拿一个"已知正确的面"做参照实测。**
+> 不能靠"因为是左手系所以……"这类推理下结论 ——
+> 那种推理**永远能自洽**，无论代码本来是对是错。
+
+实例：`MapBuilder.SlopeNormal` 用 `(b-a)×(c-a)`，我以为"左手系所以符号反了"，
+改成 `(a-c)×(d-a)`。实测原代码四个坡向**全部 Y>0（正确）**，
+我的改法让四个**全部 Y<0（错误）**。
+
+真相：点序与叉积的手性是**成对设计**的 ——
+底面 `AddQuad(baseSW, baseSE, baseNE, baseNW)` 配显式法线 `(0,-1,0)`，
+而 `(b-a)×(c-a)` 在它身上给 `(0,+1,0)`，正好差一个负号。
+调用方排点序时已经按"外法线 = -(右手叉积)"排过了。
+
+**这是本项目第二次因为"注释里的推断没验证"出问题**
+（第一次是 U1：注释说 `SurfaceTool.Commit` 编译不过，实际它可用，害坡道坏了一整轮）。
+
+> **凡是注释里写着"因为编译不过/因为某某原理所以不用 X"，都要能复现。**
+> 这类断言看起来最像深思熟虑，实际上最没人验。
 
 ---
 
 ## 9. 常用命令
 
-```bash
-# 编译
-tools/dotnet/dotnet.exe build IronFlow.csproj -c Debug
+> **铁律（2026-12-18 实测，见 ISSUES_LOG §M1）**：
+> **Godot 从不自己构建 C# 程序集**（缺 `GodotSharpTools`，NuGet 被墙）。
+> 每次改完 C# **必须先手动 `dotnet build`**，Godot 才会去加载
+> `.godot/mono/temp/bin/Debug/IronFlow.dll`。
+> 不构建就直接跑，看到的是"类找不到 / autoload 不继承 Node"这类**误导性报错**。
 
-# 打开编辑器
+```bash
+# 1. 编译 (每次改完 C# 都要做, 这一步不可跳过)
+tools/dotnet10/dotnet.exe build IronFlow.csproj -c Debug
+
+#    验证 DLL 真的产出了 (决定性检查, 别只看"0 错误")
+ls -l .godot/mono/temp/bin/Debug/IronFlow.dll
+ls -l .godot/mono/temp/bin/Debug/GodotSharp.dll   # 缺了它所有 C# 类型都解析不了
+
+# 2. headless 冒烟测试 (无头跑, 验证端到端装配)
+DOTNET_ROOT="$PWD/tools/dotnet10" \
+  tools/godot/Godot_v4.8-stable_mono_win64.exe --headless
+#    要验证"进对局"链路: 把 project.godot 的 run/main_scene 临时指向
+#    res://tests/SmokeTest/smoke.tscn, 跑完**必须改回** res://scenes/main_menu.tscn
+
+# 3. 打开编辑器 (注意: 无头环境下 --editor 会段错误, 只在有显示器时用)
 tools/godot/Godot_v4.8-stable_mono_win64.exe --editor --path .
 
-# 运行
-tools/godot/Godot_v4.8-stable_mono_win64.exe --path .
-
-# headless 冒烟测试
-tools/godot/Godot_v4.8-stable_win64.exe --headless --path . --quit
-
-# TypeScript 检查
+# 4. TypeScript 检查
 tools/node/node_modules/.bin/tsc --noEmit -p tools/tscheck/tsconfig.json
 
-# 重新拉贴图
+# 5. 重新拉贴图
 python -I scripts/fetch_textures.py
 ```
+
+### 9.1 运行 Godot 必须带的环境变量
+
+系统只装了 .NET 8，本项目的 .NET 10 SDK 在 `tools/dotnet10/`。
+mono 版 Godot 找不到运行时会直接报
+`You must install or update .NET ... Framework: 'Microsoft.NETCore.App', version '10.0.0'`。
+
+**解决**：`DOTNET_ROOT="$PWD/tools/dotnet10"`（**只在这个命令里设，不改系统环境变量**）。
 
 ## 10. 操作键位（`project.godot` 已定义）
 
 WASD 移动 / 空格跳 / Ctrl 或 C 蹲 / Shift 静步 / 左键开火 / 右键瞄准 / R 换弹 /
 V 近战 / G 投掷 / E 下包拆包 / 1-4 切枪 / Q 上一把 / **M 大地图** / Tab 计分板 /
-鼠标中键 标点 / 右Alt 雷达旋转
+鼠标中键 标点 / 右Alt 雷达旋转 / **`[` 雷达缩小 / `]` 雷达放大** / ESC 暂停
+
+> **2026-12-18 补**：`radar_zoom_in` / `radar_zoom_out` 这两个 action
+> 之前**只被代码引用、project.godot 里没定义**，运行时每次按缩放键都报
+> `The InputMap action "radar_zoom_in" doesn't exist` —— 玩家根本没法缩放雷达。
+> **教训**：加完 action 引用必须回头核对 project.godot 是否真的定义了。
+> 核对方法：
+> ```bash
+> grep -rhoE 'IsAction(JustPressed|JustReleased|Pressed)?\("[a-z_]+"\)' src/ \
+>   | grep -oE '"[a-z_]+"' | tr -d '"' | sort -u
+> grep -oE '^[a-z_]+=\{' project.godot | tr -d '={' | sort -u
+> # 两者做差集; 注意常量形式的 action 名 (如 RadarView 的 ZoomInAction) 抓不到, 要单独看
+> ```
 ---
 
 ## 11. 电脑影响与安全边界
@@ -301,41 +525,7 @@ Windows 错误报告指认责任模块 **`ClawNet.sys`**（第三方内核驱动
 - Godot 不做无人看管的长时间运行；冒烟测试用 `--headless --quit`，跑完就退。
 - 不启动任何开机自启、计划任务、常驻后台进程。
 - 发现系统异常（风扇狂转、卡死、蓝屏前兆）→ **立即停手**，先保系统。
-
----## 12. 模型 / Blender 工作流要求（用户明确要求）
-
-### 12.1 Blender 必须保持开启
-**模型要一直在 Blender 里显示出来，不关闭**，方便用户随时查看。
-不要"跑完脚本就退出 Blender"。Blender 用系统已装的 5.3（`D:\Program Files\Blender Foundation\Blender 5.3`）。
-
-### 12.2 模型不止一个
-场景里要有**多个**模型，不只有一个。参考 **Defilade**（Steam appId 5592220）的完整细致程度。
-**之前建模的产物也要导入 Blender**，累积在同一个场景/文件里，不要覆盖丢弃。
-
-### 12.3 每个模型的交付标准（逐项都要做到）
-
-| 项 | 要求 |
-|---|---|
-| **模型** | 低模 / 合理面数、干净拓扑（四边面为主、无 N-gon 泛滥、无重叠面）、正确尺度（1 单位 = 1 米）与轴向（Godot: -Z 前, +Y 上） |
-| **UV** | 必须展开；无重叠；合理排布（利用率足够，不要碎成几十个岛） |
-| **材质贴图** | **PBR**：BaseColor、Normal、Roughness、Metallic（Godot 4 用 Metallic+Roughness 或 Specular+Roughness，本项目用 Metallic/Roughness） |
-| **烘焙** | 法线 / AO / 曲率等，按需烘焙并连进贴图 |
-| **角色额外** | 骨骼绑定（Armature）、蒙皮权重（自动权重 + 手工修）、动画（至少 Idle / 走 / 跑 / 持枪） |
-| **优化项** | LOD（至少 LOD0/LOD1）、碰撞体（简化凸包或 Box）、面数控制 |
-| **导出规范** | 命名规范（`SM_<类别>_<名称>_LOD0`）、单位（米）、格式 FBX / GLB |
-| **引擎测试** | **导入 Godot 实际验证效果**，不能只在 Blender 里看着对 |
-
-**核心 = 模型 + UV + 贴图材质 + 必要绑定动画 + 优化 + 正确导出。**
-
-### 12.4 落地位置
-- Blender 源文件: `assets/blender/*.blend`（每个模型一个 .blend，或分组的场景文件）
-- 导出产物: `assets/models/<类别>/`（.glb 给 Godot 用）
-- 贴图: `assets/textures/`（已有 CC0 PBR 贴图，可复用/烘焙）
-- Blender 脚本: `scripts/blender_*.py`，可重跑
-
 ---
-
-
 ## 12. 模型 / Blender 工作流要求
 
 ### 12.1 Blender 必须保持开启
@@ -374,7 +564,9 @@ Windows 错误报告指认责任模块 **`ClawNet.sys`**（第三方内核驱动
 - Blender 脚本: `scripts/blender_*.py`，可重跑
 - 外链登记: `assets/EXTERNAL_ASSETS.md`（见 §14.4）
 
----## 13. 平台边界
+---
+
+## 13. 平台边界
 
 **只做 Windows 桌面端。** 不需要在其它平台运行。
 

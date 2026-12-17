@@ -204,6 +204,37 @@ namespace IronFlow.UI
         //  对外 setter (HUD 的唯一输入口)
         // ==================================================================
 
+        // ------------------------------------------------------------------
+        //  只读快照 (供调试与冒烟测试读回)
+        //
+        //  HudRoot 是**纯被动视图**: 它不订阅任何事件, 血量/弹药/比分全靠宿主每帧喂。
+        //  "喂没喂进去"光看画面上看不出来 (headless 也没画面), 所以暴露一组只读属性,
+        //  让 tests/SmokeTest 能直接断言数值到位 —— 否则只能验证"没崩", 验证不了"生效"。
+        // ------------------------------------------------------------------
+
+        /// <summary>当前准星散布 (度)。</summary>
+        public float SpreadDegNow => _spreadDeg;
+
+        /// <summary>当前血量。</summary>
+        public float HealthNow => _health;
+
+        /// <summary>当前护甲。</summary>
+        public float ArmorNow => _armor;
+
+        /// <summary>当前弹匣 / 备弹。</summary>
+        public int MagAmmoNow => _magAmmo;
+        public int ReserveAmmoNow => _reserveAmmo;
+
+        /// <summary>当前红蓝比分。</summary>
+        public int ScoreRedNow => _redScore;
+        public int ScoreBlueNow => _blueScore;
+
+        /// <summary>命中标记剩余显示时间 (秒)。&gt; 0 表示刚打中人。</summary>
+        public float HitmarkerRemaining => _hitmarkerTimer;
+
+        /// <summary>复活倒计时剩余 (秒)。负数 = 活着, 不显示。</summary>
+        public float RespawnCountdownNow => _respawnCountdown;
+
         /// <summary>
         /// 设置当前散布 (度)。准星四臂按它张开 —— 这是"枪准不准"最直接的反馈。
         /// </summary>

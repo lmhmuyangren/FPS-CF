@@ -25,6 +25,23 @@ namespace IronFlow.Game
         /// <summary>武器数据表 (data/weapons.yaml)。</summary>
         public WeaponTable? Weapons;
 
+        // ---------------------------------------------------------------------
+        //  原始配置段 (Variant 字典)
+        //
+        //  为什么除了强类型字段还要留一份原始字典:
+        //  PlayerConfig / BotConfig 只覆盖了"每个字段一个标量"的情况, 但 config_global.yaml
+        //  里还有一些**结构化**的值 (例如 bot.strafe_change_interval 是 [min, max] 数组),
+        //  以及 BotBrain 这类下游模块想自己按 key 读取的参数。
+        //  BotBrain.Configure(map, state, configBot, configPlayer) 要的就是这两个字典 ——
+        //  之前没人传, 机器人一直用的是代码兜底值, 配置表形同虚设。
+        // ---------------------------------------------------------------------
+
+        /// <summary>config_global.yaml 的 <c>player:</c> 段原始字典。</summary>
+        public Godot.Collections.Dictionary? PlayerRaw { get; private set; }
+
+        /// <summary>config_global.yaml 的 <c>bot:</c> 段原始字典。</summary>
+        public Godot.Collections.Dictionary? BotRaw { get; private set; }
+
         public static GameConfig Load(string path)
         {
             var cfg = new GameConfig();
@@ -43,6 +60,10 @@ namespace IronFlow.Game
             cfg.Match.Read(MapLoader.ChildDict(root, "match"));
             cfg.Bot.Read(MapLoader.ChildDict(root, "bot"));
             cfg.Scoring.Read(MapLoader.ChildDict(root, "scoring"));
+
+            // 原始段留给下游模块按 key 自取 (见上面 PlayerRaw / BotRaw 的说明)
+            cfg.PlayerRaw = MapLoader.ChildDict(root, "player");
+            cfg.BotRaw = MapLoader.ChildDict(root, "bot");
 
             var teams = MapLoader.ChildDict(root, "teams");
             if (teams != null)

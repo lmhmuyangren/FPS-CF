@@ -1,0 +1,117 @@
+extends Node
+# =============================================================================
+#  临时冒烟测试脚本 (仅用于无头验证, 验证完由主智能体删除)
+#
+#  作用: headless 下没人点"开始对局", 而对局装配 (MatchRunner / PlayerController /
+#  BotBrain) 只有在切到 match.tscn 之后才会跑。这个脚本自己把主菜单实例化出来,
+#  等它就绪后直接切到 match.tscn, 从而在无头环境里验证整条装配链路。
+#
+#  为什么直接切场景而不是点按钮: 按钮路径要经过 MainMenu.StartMatch, 那里若有
+#  提前 return 就会被吞掉, 排查时看不出是"没点到"还是"点到了但没切"。
+#  直接切场景能把"场景能否加载 + 装配能否跑完"单独验证出来。
+# =============================================================================
+
+const MENU_SCENE := "res://scenes/main_menu.tscn"
+const MATCH_SCENE := "res://scenes/match.tscn"
+
+var _failures := 0
+
+func _ready() -> void:
+	# 必须延迟一帧: _ready 处于"父节点正在建子节点"的阶段, 此时 add_child 会被
+	# Godot 拒绝 ("Parent node is busy setting up children")。
+	await get_tree().process_frame
+
+	print("[Smoke] 实例化主菜单")
+	var menuRes: Resource = load(MENU_SCENE)
+	if menuRes == null:
+		push_error("[Smoke] 加载主菜单场景失败")
+		get_tree().quit()
+		return
+
+	var menu: Node = menuRes.instantiate()
+	get_tree().root.add_child(menu)
+	get_tree().current_scene = menu
+	print("[Smoke] 主菜单已挂载: ", menu.name)
+
+	# 让主菜单的 _Ready 跑完 (读配置、填 OptionButton、预载地图)
+	for i in 3:
+		await get_tree().process_frame
+
+	print("[Smoke] 直接切到 match.tscn")
+	var err := get_tree().change_scene_to_file(MATCH_SCENE)
+	print("[Smoke] change_scene_to_file 返回 err=", err)
+
+	# 等场景切换 + 对局装配
+	await get_tree().create_timer(3.0).timeout
+
+	var cur := get_tree().current_scene
+	print("[Smoke] 当前场景: ", cur.name if cur != null else "<null>")
+
+	var units := get_tree().get_nodes_in_group("units")
+	print("[Smoke] units 组单位数: ", units.size())
+
+	var controllers := 0
+	var bots := 0
+	var weapons := 0
+	for u in units:
+		for c in u.get_children():
+			# 用类名 + 脚本路径判定, 不用 has_method:
+			# BotBrain.Configure / PlayerController.ApplyHitFlinch 都不是 Godot 导出方法,
+			# has_method 探不到 (会误报 0)。
+			var cn := c.get_class()
+			var sp := ""
+			if c.get_script() != null:
+				sp = c.get_script().resource_path
+			if sp.find("PlayerController") >= 0:
+				controllers += 1
+			elif sp.find("BotBrain") >= 0:
+				bots += 1
+			elif sp.find("WeaponInstance") >= 0:
+				weapons += 1
+			else:
+				print("[Smoke]   未识别的子节点: ", cn, " ", sp)
+	print("[Smoke] 本地控制器: ", controllers, "  机器人: ", bots, "  武器: ", weapons)
+
+	# ---- HUD 接线检查: 确认每帧喂数据真的生效了 ----
+	#
+	# 不要按节点名找。装配层 (MatchRunner.EnsureRoots) 发现 match.tscn 里的
+	# HudRoot 是个**裸 Control** (没挂 HudRoot.cs), 于是新建一个 UI.HudRoot、
+	# 把子节点迁过去、再 QueueFree 掉旧的裸 Control。
+	# 也就是说"当前树里叫 HudRoot 的那个节点"是个正在等待释放的占位符,
+	# 按名字 find_child 会拿到它而不是真正在工作的 HUD —— 检查就失去意义了
+	# (而且它随时可能消失, 下一次就变成"找不到 HudRoot"的假报警)。
+	#
+	# 正确做法: 从 Match 节点拿 MatchRunner.HudRoot 属性, 那是装配层自己的权威引用。
+	var hud: Node = null
+	var matchNode: Node = get_tree().root.find_child("Match", true, false)
+	if matchNode != null:
+		hud = matchNode.get("HudRoot")
+		print("[Smoke] MatchRunner.HudRoot 属性 => ", hud)
+
+	if hud == null:
+		_failures += 1
+		push_error("[Smoke] 拿不到 MatchRunner.HudRoot")
+	else:
+		print("[Smoke] HudRoot 子节点数=", hud.get_child_count(),
+			"  脚本=", hud.get_script())
+		# 雷达/大地图应当已经挂进来
+		var radar: Node = hud.get_node_or_null("RadarHost/RadarView")
+		var tmap: Node = hud.get_node_or_null("TacticalMapHost/TacticalMapView")
+		print("[Smoke] 雷达已挂载=", radar != null, "  大地图已挂载=", tmap != null)
+		if radar == null:
+			_failures += 1
+			push_error("[Smoke] 雷达没挂进 HudRoot")
+		if tmap == null:
+			_failures += 1
+			push_error("[Smoke] 大地图没挂进 HudRoot")
+
+	# HUD 数值断言改由 C# 侧 MatchRunner 自己做 (见 VerifyHudFeed) ——
+	# GDScript 在 change_scene_to_file 之后 await 会挂住, 走不到这里。
+
+	# 汇总: 有断言失败就 nonzero 退出, 别把失败吞成"跑完了"
+	if _failures > 0:
+		push_error("[Smoke] 冒烟失败 %d 项" % _failures)
+	else:
+		print("[Smoke] 冒烟全部通过")
+
+	get_tree().quit(1 if _failures > 0 else 0)

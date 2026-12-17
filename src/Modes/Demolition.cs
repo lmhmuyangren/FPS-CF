@@ -155,7 +155,7 @@ namespace IronFlow.Modes
         private readonly HashSet<int> _botObjectiving = new();
 
         /// <summary>各单位挂上的"受伤回调", 注销时必须用**同一个委托实例**摘掉。</summary>
-        private readonly Dictionary<int, Action<float, bool>> _damageHooks = new();
+        private readonly Dictionary<int, Action<float, bool, Vector3, int>> _damageHooks = new();
 
         /// <summary>各单位的下包进度 (秒)。</summary>
         private readonly Dictionary<int, float> _plantProgress = new();
@@ -1196,7 +1196,11 @@ namespace IronFlow.Modes
         {
             base.OnUnitRegistered(u);
 
-            Action<float, bool> hook = (amount, headshot) => OnObjectiveInterrupt(u, amount, headshot);
+            // UnitBody.Damaged 现在带 (伤害来源世界坐标, 攻击者 id) 两个额外参数,
+            // 那是为了"受击方向指示器"和"击杀归因"加的; 下包打断只关心伤害量和是否爆头,
+            // 所以这里用 lambda 把多出来的两个参数吃掉。
+            Action<float, bool, Vector3, int> hook =
+                (amount, headshot, _fromPos, _attackerId) => OnObjectiveInterrupt(u, amount, headshot);
             _damageHooks[u.UnitId] = hook;
             u.Damaged += hook;
         }

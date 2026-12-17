@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Godot.NET.Sdk/4.8.0">
 
   <!--
     铁流行动 / IRONFLOW PROTOCOL
@@ -42,6 +42,17 @@
 
     <!-- Godot 源生成器产生的可空告警在编辑器工程里很常见, 这里放宽 -->
     <NoWarn>CS8632;CS0436;CS0649</NoWarn>
+
+    <!--
+      GD0102: [Export] 用在了 Godot 变体系统不支持的类型上 (接口 / 自定义 Resource)。
+      本项目里这些属性**只从 C# 侧注入**, 从不在编辑器里摆 (见 MatchRunner.AttachBot /
+      AttachController), 所以不需要导出到变体系统。
+      为什么先抑制而不是删掉 [Export]:
+        - 删掉会改变别人的文件语义, 而这些属性确实需要在 C# 侧可读可写;
+        - 正确做法是去掉 [Export] 只留普通属性, 那属于各模块所有者的改动, 单独排期。
+      抑制之后源生成器才能跑完并产出程序集 —— 否则整个 C# 层无法被 Godot 加载。
+    -->
+    <NoWarn>$(NoWarn);GD0102</NoWarn>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
 
     <!-- 避免 SDK 尝试从网络还原 -->
@@ -58,18 +69,28 @@
   <ItemGroup>
     <Reference Include="GodotSharp">
       <HintPath>$(GodotSharpDir)GodotSharp.dll</HintPath>
-      <Private>false</Private>
+      <!--
+        Private=true: 必须让 GodotSharp.dll 跟着输出走。
+        之前设成 false 的后果是灾难性的且极难排查: 编译完全正常, 但 Godot 运行时
+        在 .godot/mono/temp/bin/Debug/ 里找不到 GodotSharp.dll, 于是 IronFlow.dll
+        的每一个 C# 类型都解析不出来 —— 表现为:
+          * autoload 报 "GameSession does not inherit from 'Node'" (明明继承自 Node)
+          * .tscn 里挂了脚本的节点, 实例化出来 script 是 null
+          * CSharpScript 没有 new() / can_instantiate=false
+        这些报错全都在指向"类不存在", 真因却是依赖程序集没被复制。
+      -->
+      <Private>true</Private>
     </Reference>
     <Reference Include="GodotPlugins">
       <HintPath>$(GodotSharpDir)GodotPlugins.dll</HintPath>
-      <Private>false</Private>
+      <Private>true</Private>
     </Reference>
   </ItemGroup>
 
   <ItemGroup Condition="Exists('$(GodotSharpDir)GodotSharpEditor.dll')">
     <Reference Include="GodotSharpEditor">
       <HintPath>$(GodotSharpDir)GodotSharpEditor.dll</HintPath>
-      <Private>false</Private>
+      <Private>true</Private>
     </Reference>
   </ItemGroup>
 
@@ -82,5 +103,35 @@
           src/Combat/UnitBody.cs 的正式定义冲突, 报 CS0101) -->
     <Compile Remove="tests/**/*.cs" />
   </ItemGroup>
+
+  <!-- =====================================================================
+       构建后: 把 GodotSharp.dll 复制到程序集输出目录
+       =====================================================================
+       为什么必须这么做:
+         Godot 运行时只在 .godot/mono/temp/bin/Debug/ (也就是本项目程序集所在处)
+         查找依赖程序集。而 GodotSharp.dll 在本项目里有两个来源:
+           1. NuGet 包 GodotSharp 4.8.0 —— 被 Godot SDK 标记为 PrivateAssets=all,
+              不会被复制到输出目录;
+           2. 项目内 tools/godot/GodotSharp/Api/... —— 编译用 HintPath 引用,
+              但不在 NuGet 解析图里, 同样不会被复制。
+         两者都不复制的结果: 编译全绿, 但 Godot 一加载 IronFlow.dll 就找不到
+         GodotSharp, 于是**所有 C# 类型都解析不出来**, 报的全是误导性错误
+         ("GameSession does not inherit from Node" / 脚本实例化后 script=null /
+          CSharpScript 没有 new())。
+       所以这里在构建完成后无条件把绑定程序集摆到输出目录。
+  ====================================================================== -->
+  <Target Name="IronFlowCopyGodotSharp" AfterTargets="Build">
+    <ItemGroup>
+      <_IronFlowBindAssemblies Include="$(GodotSharpDir)GodotSharp.dll" />
+      <_IronFlowBindAssemblies Include="$(GodotSharpDir)GodotPlugins.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_IronFlowBindAssemblies)"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true"
+          Retries="2"
+          RetryDelayMilliseconds="200" />
+    <Message Text="[IronFlow] 已复制绑定程序集到 $(OutDir): @(_IronFlowBindAssemblies->'%(Filename)')"
+             Importance="high" />
+  </Target>
 
 </Project>

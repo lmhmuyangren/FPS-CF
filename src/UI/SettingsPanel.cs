@@ -108,7 +108,7 @@ namespace IronFlow.UI
             {
                 Name = "Title",
                 Text = "设置 SETTINGS",
-                HorizontalAlignment = HAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
             };
             title.AddThemeFontSizeOverride("font_size", 26);
             vbox.AddChild(title);
@@ -266,13 +266,12 @@ namespace IronFlow.UI
             if (_suppressEvents) return;
 
             // ==================================================================
-            // 音频接线点 (TODO): 项目目前没有音频总线/音频系统。
-            // 等接线 AudioStreamPlayer / AudioServer 之后, 在这里把主音量应用到
-            // 总线, 例如:
-            //   AudioServer.SetBusVolumeDb(
-            //       AudioServer.GetBusIndex("Master"),
-            //       Mathf.LinearToDb(System.Math.Max(v, 0.0001f)));
-            // 现在这一步只负责把值持久化。
+            // 音频接线说明: 本任务只负责把音量**持久化**到偏好文件。
+            // 项目里已有 src/Audio/AudioBus.cs, 它在自己的 _EnterTree 里通过
+            // PlayerPrefsStore 读取同一组键 (PrefKeys.MasterVolume / SfxVolume)
+            // 并作用到 AudioServer 总线。也就是说: 这里写进偏好的值, 会在下一次
+            // 音频系统装配时被自动应用。若将来要做"拖滑块实时变声", 接线点是
+            // AudioBus 的 MasterVolume / SfxVolume 公共属性 (它们自带持久化)。
             // ==================================================================
             PlayerPrefsStore.Instance.SetFloat(PrefKeys.MasterVolume, v);
         }
@@ -283,7 +282,7 @@ namespace IronFlow.UI
             _sfxVal.Text = FormatVolume(v);
             if (_suppressEvents) return;
 
-            // 音频接线点 (TODO): 同 OnMasterChanged —— 音效总线接好后在这里应用。
+            // 音频接线: 同 OnMasterChanged —— 只持久化, 由 AudioBus 装配时读取生效。
             PlayerPrefsStore.Instance.SetFloat(PrefKeys.SfxVolume, v);
         }
 
@@ -332,7 +331,7 @@ namespace IronFlow.UI
             var readout = new Label
             {
                 CustomMinimumSize = new Vector2(86, 0),
-                HorizontalAlignment = HAlignment.Right,
+                HorizontalAlignment = HorizontalAlignment.Right,
             };
             row.AddChild(readout);
 

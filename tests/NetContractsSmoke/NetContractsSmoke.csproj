@@ -18,12 +18,24 @@
     <BaseOutputPath>$(MSBuildProjectDirectory)\..\..\.build\tests\</BaseOutputPath>
     <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)\..\..\.build\testsobj\</BaseIntermediateOutputPath>
     <NoWarn>CS8632</NoWarn>
+
+    <!--
+      关闭 SourceLink: 它硬编码假设 SHA-1 提交哈希, 本仓库是 SHA-256,
+      会报 "SourceRoot.RevisionId 的值不是有效的提交哈希"。
+      主工程 IronFlow.csproj 已经关过 —— **每建一个测试工程都要记得一起关**,
+      否则 dotnet run 直接失败, 而且报错信息完全看不出和 SourceLink 有关。
+    -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSymbols>false</IncludeSymbols>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
+    <Deterministic>true</Deterministic>
   </PropertyGroup>
 
   <ItemGroup>
     <Reference Include="GodotSharp">
       <HintPath>$(MSBuildProjectDirectory)\..\..\tools\godot\GodotSharp\Api\Release\GodotSharp.dll</HintPath>
-      <Private>false</Private>
+      <Private>true</Private>
     </Reference>
   </ItemGroup>
 

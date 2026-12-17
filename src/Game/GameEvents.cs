@@ -12,78 +12,87 @@ namespace IronFlow.Game
     // =====================================================================
 
     /// <summary>一次开火 (用于枪声情报、曳光、后坐力同步)。</summary>
-    public readonly struct WeaponFiredEvent
+    /// <remarks>
+    /// 刻意**不是** readonly struct: 调用方用对象初始化器语法构造
+    /// (`new WeaponFiredEvent { A = 1, B = 2 }`), 而 readonly struct 的字段
+    /// 只能在构造函数或 init 里赋值, 会报 CS0191。
+    /// 之前它一直是"零发布"状态所以没暴露, 第一次真的去构造就炸了。
+    /// </remarks>
+    public struct WeaponFiredEvent
     {
-        public readonly int AttackerUnitId;
-        public readonly Team AttackerTeam;
-        public readonly string WeaponId;
-        public readonly Vector3 Origin;
-        public readonly Vector3 Direction;
-        public readonly float Distance;
+        // 字段**不能**加 readonly —— 对象初始化器要求可写 (否则 CS0191)。
+        public int AttackerUnitId;
+        public Team AttackerTeam;
+        public string WeaponId;
+        public Vector3 Origin;
+        public Vector3 Direction;
+        public float Distance;
     }
 
     /// <summary>一次命中确认 (给命中标记 / 命中反馈)。</summary>
-    public readonly struct HitEvent
+    /// <remarks>同 <see cref="WeaponFiredEvent"/>: 用对象初始化器构造, 不能是 readonly struct。</remarks>
+    public struct HitEvent
     {
-        public readonly int AttackerUnitId;
-        public readonly int VictimUnitId;
-        public readonly HitBone Bone;
-        public readonly float Damage;
-        public readonly bool Headshot;
-        public readonly bool Killed;
-        public readonly float Distance;
+        // 同上: 字段不能加 readonly
+        public int AttackerUnitId;
+        public int VictimUnitId;
+        public HitBone Bone;
+        public float Damage;
+        public bool Headshot;
+        public bool Killed;
+        public float Distance;
     }
 
     /// <summary>一次受伤 (给受击方向指示器 / 屏幕特效)。</summary>
-    public readonly struct DamageEvent
+    public struct DamageEvent
     {
-        public readonly int VictimUnitId;
-        public readonly int AttackerUnitId;
-        public readonly float Amount;
-        public readonly bool Headshot;
-        public readonly Vector3 SourcePosition;
+        public int VictimUnitId;
+        public int AttackerUnitId;
+        public float Amount;
+        public bool Headshot;
+        public Vector3 SourcePosition;
     }
 
     /// <summary>击杀信息 (击杀播报 / 计分)。</summary>
-    public readonly struct KillEvent
+    public struct KillEvent
     {
-        public readonly int AttackerUnitId;
-        public readonly int VictimUnitId;
-        public readonly Team AttackerTeam;
-        public readonly Team VictimTeam;
-        public readonly bool Headshot;
-        public readonly string WeaponId;
-        public readonly float Distance;
-        public readonly bool TeamKill;
+        public int AttackerUnitId;
+        public int VictimUnitId;
+        public Team AttackerTeam;
+        public Team VictimTeam;
+        public bool Headshot;
+        public string WeaponId;
+        public float Distance;
+        public bool TeamKill;
     }
 
     /// <summary>脚步声 —— 小地图/大地图的 <see cref="IntelSource.Footstep"/> 来源。</summary>
-    public readonly struct FootstepEvent
+    public struct FootstepEvent
     {
-        public readonly int UnitId;
-        public readonly Team Team;
-        public readonly Vector3 Position;
-        public readonly float Loudness01;
+        public int UnitId;
+        public Team Team;
+        public Vector3 Position;
+        public float Loudness01;
     }
 
     /// <summary>枪声 —— <see cref="IntelSource.Gunshot"/> 来源。</summary>
-    public readonly struct GunshotEvent
+    public struct GunshotEvent
     {
-        public readonly int UnitId;
-        public readonly Team Team;
-        public readonly Vector3 Position;
-        public readonly float Loudness01;
-        public readonly string WeaponId;
+        public int UnitId;
+        public Team Team;
+        public Vector3 Position;
+        public float Loudness01;
+        public string WeaponId;
     }
 
     /// <summary>情报更新 —— 任何模块让某队伍"知道"了某个敌人时发。</summary>
-    public readonly struct IntelEvent
+    public struct IntelEvent
     {
-        public readonly Team ObserverTeam;
-        public readonly int TargetUnitId;
-        public readonly IntelSource Source;
-        public readonly Vector3 Position;
-        public readonly float Uncertainty;
+        public Team ObserverTeam;
+        public int TargetUnitId;
+        public IntelSource Source;
+        public Vector3 Position;
+        public float Uncertainty;
     }
 
     public struct PlantEvent

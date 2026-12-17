@@ -635,3 +635,1209 @@
 注意：第一版扫描器（纯 grep）**漏掉了 ScoreKill**，
 因为它把文档注释里的 `<see cref="ScoreKill"/>` 也算成了引用。
 **扫描必须跳过注释行。**
+
+---
+
+## M. 【本轮最大收获】从"编译通过"到"真能跑"（2026-12-18 第三轮 loop）
+
+> 这一轮之前，项目**从来没有在 Godot 里跑起来过**。
+> 之前所有"0 错误"的结论都只是**编译通过**，不代表能运行。
+> 本节记录的每一个问题，都属于"编译全绿但运行时必炸/必失效"。
+
+### M1. Godot 从不自己构建 C# 程序集（缺 GodotSharpTools）
+
+**症状**：`--headless` 运行报
+`Cannot instantiate C# script because the associated class could not be found`，
+以及 `Failed to instantiate an autoload ... does not inherit from 'Node'`。
+
+**真因**：NuGet 被墙，只还原到 `Godot.NET.Sdk` / `GodotSharp` / `GodotSharpEditor`，
+**没有 `GodotSharpTools`**（那个负责让 Godot 自己调 dotnet build 的构建代理）。
+所以程序集必须由主智能体**手动 `dotnet build`** 产出到
+`.godot/mono/temp/bin/Debug/`，Godot 才会去加载它。
+
+**正确做法**：每次改完 C# 都要
+```
+tools/dotnet10/dotnet.exe build IronFlow.csproj -c Debug
+```
+然后再跑 Godot。**不要指望 Godot 帮你编译。**
+
+### M2. GodotSharp.dll 必须复制到程序集输出目录
+
+**症状**（极具误导性，三条报错全在指向"类不存在"）：
+- autoload 报 `GameSession does not inherit from 'Node'`（明明继承自 Node）
+- `.tscn` 里挂了脚本的节点，实例化出来 `script` 是 `null`
+- `CSharpScript` 没有 `new()`、`can_instantiate=false`
+
+**真因**：csproj 里 GodotSharp 引用写了 `<Private>false</Private>`，
+于是 `GodotSharp.dll` 没被复制到 `.godot/mono/temp/bin/Debug/`。
+Godot 运行时只在那个目录找依赖程序集，找不到就**整个 IronFlow.dll 的类型全部解析失败**。
+
+**修复**：`<Private>true</Private>` + 构建后 Target 强制复制
+（NuGet 包里的 GodotSharp 被标了 `PrivateAssets=all`，光靠 Private 不够）。
+
+### M3. 手写 uid 会让场景**整个加载失败**
+
+**症状**：`Parse Error: .` → `Failed loading resource` → 场景里所有 `GetNode` 都报
+`Node not found`，但场景文件里节点明明都在。
+
+**真因**：`.tscn` 里写了 `uid="uid://ironflow_mainmenu"` 这种**手编的假 uid**。
+Godot 的 uid 是 13 字符 base62，格式不对直接解析失败。
+
+**修复**：删掉手写 uid，让 Godot 自己分配。
+**教训**：`.tscn` / `.tres` 里的 uid **永远不要手写**。
+
+### M4. MainMenu 的节点路径和场景层级对不上
+
+**症状**：`Node not found: "Layout/Desc"` 等 5 个，然后 `NullReferenceException`。
+
+**真因**：代码里写 `Layout/Desc`，场景里实际是 `Layout/Panel/Margin/VBox/Desc`；
+`Layout/Panel/QuitBtn` 实际在 `Layout/BtnRow/QuitBtn`。
+
+**教训**：改 `.tscn` 层级后必须同步改代码里的 `GetNode` 路径。
+**这类错误编译期完全查不出来。**
+
+### M5. 自研 YAML 解析器：`lines` 里的 text 没去前导缩进
+
+**症状**：`weapons.yaml` 解析失败，`Parse JSON failed. Error at line 0: Expected key`，
+生成的 JSON 里出现 `"falloff":{,,}`。
+
+**真因**：`YamlToJson` 里构建行列表时写的是 `lines.Add((indent, line.TrimEnd()))`
+—— **只去了尾部空白**。而 `ParseBlock` 里所有判断都基于 `text`：
+```
+isSeq = text.StartsWith("- ")        → 序列行带缩进, 永远 False
+IsSeqLine(text) 同上                  → while 循环一次都不进
+FindKeyColon("- {dist: 22, ...}")     → 在 '{' 后找到冒号, 整行被当成"键: 值"
+```
+于是 `- {dist: 22, mult: 1.0}` 这类"内联映射的序列项"被解析成 `{,,}`（非法 JSON）。
+
+**修复**：`lines.Add((indent, line.Trim()))` —— 缩进已经在 `indent` 里单独记了。
+
+### M6. YAML 行内数组的裸词没加引号
+
+**症状**：`Expected 'true', 'false', or 'null', got 'team'`。
+
+**真因**：`NormalizeArray` 只做引号归一化和压空格，不给裸词加引号，
+于是 `supported_modes: [team_deathmatch, demolition]` 原样进 JSON。
+
+**修复**：拆成顶层项后逐项过 `InlineToValue`。
+
+### M7. match.tscn 的导出赋值在运行时为 null
+
+**症状**：`SpawnUnits` 第一行 `UnitRoot == null` 直接 return，
+整局**一个单位都没有**，而且只字不报错，只有一句"对局装配完成: 单位 0"。
+
+**修复**：`MatchRunner.EnsureRoots()` 按节点名兜底查找，并把这两个属性改成可空。
+**教训**：`.tscn` 的导出赋值不能全信，装配层要有兜底 + 报错（不要静默继续）。
+
+### M8. 【最关键】`.tscn` 里的 C# 脚本在无头环境下解析不了
+
+**症状**：`UnitScene.Instantiate()` 出来的 `CharacterBody3D` 上 `script` 是 `null`，
+于是 `node is not UnitBody` 成立，全部被丢弃 → 单位 0。
+
+**排查过程**（花了很久，记录以免重走）：
+1. 先怀疑类名/文件名不匹配 → 用最小项目验证，**类名完全一致也失败**，排除。
+2. 再怀疑源生成器没跑 → 加 `EmitCompilerGeneratedFiles` 验证，主项目也没有产物，
+   但运行时堆栈里确实出现生成文件路径（说明是编译期内存生成，不落盘），排除。
+3. 再怀疑 GodotSharp 缺失（M2）→ 修复后 autoload 报错消失，但脚本仍挂不上，部分排除。
+4. **决定性实验**：在 C# 侧直接 `new Combat.UnitBody()` → **完全正常**。
+
+**结论**：C# 类本身没问题，问题只在"从 `.tscn` 解析内联 path 引用的 C# 脚本"这一步。
+最小复现项目（只有 body.cs + t.tscn）也稳定复现，说明是**环境性限制**，
+不是本项目代码的问题。
+
+**修复**：`MatchRunner.CreateUnit` 改两级策略 ——
+场景实例化成功就用；失败就用 C# 直接构造，并补齐碰撞胶囊 / 占位网格 / 身体与头部命中区域
+（命中区域是 HitscanResolver 判定命中的依据，**不能省**）。
+
+### M9. 排查方法论：诊断代码必须用"唯一字符串 + UTF-16 检索"验证是否进了 DLL
+
+**踩的坑**：我加了 `GD.PrintErr($"[YamlDbg3] ...")` 却搜不到输出，
+一度以为"代码没编译进去"。实际是 **DLL 里的字符串是 UTF-16**，
+用 ASCII 模式 `grep`/`python find` 搜不到。
+
+**正确验证方式**：
+```python
+d = open('IronFlow.dll','rb').read()
+d.count('YamlDbg3'.encode('utf-16-le'))   # >0 才说明真进了 DLL
+```
+
+**另一条铁律（B3 的翻版）**：诊断数量在同一份代码上**跳变**（YamlDbg4: 4 → 0）
+就是增量构建缓存在骗人。必须 `rm -rf .godot/mono/temp .build/obj` 后
+`--no-incremental` 重建，再看结论。
+
+### M10. 本轮修复后的实测结果（端到端）
+
+```
+[Game] 配置载入完成: 主武器 4 把, 副武器 2 把, 近战 2 把, 投掷物 2 种
+[Game] 地图载入: 断轨货场 (railyard_cut), 墙 36, 兴趣点 9, 导航点 21
+[Menu] 主菜单就绪
+[Match] 本地控制器已装配 (单位 1, 队伍 Red)
+[Match] 单位装配: 本地控制器 已建, 机器人 13
+[Match] HUD 装配完成: 雷达/大地图/标点仓库已接线
+[Match] 对局装配完成: 地图 断轨货场, 模式 team_deathmatch, 单位 14
+```
+冒烟校验：`units 组单位数: 14 / 本地控制器: 1 / 机器人: 13 / 武器: 13`
+
+**在此之前**：玩家完全不能操作（PlayerController 零实例化）、机器人不存在
+（BotBrain 零实例化）、雷达和大地图不存在（零实例化）、weapons.yaml 加载失败。
+
+### M11. 冒烟测试脚本（保留，供无头验证用）
+
+`tests/SmokeTest/smoke.gd` + `smoke.tscn`：实例化主菜单 → 直接切 match.tscn →
+统计 units 组的单位/控制器/机器人/武器数量。
+
+**用法**：把 `project.godot` 的 `run/main_scene` 临时指向 `res://tests/SmokeTest/smoke.tscn`，
+跑完**必须改回** `res://scenes/main_menu.tscn`。
+
+**注意**：探测子节点要用 `get_script().resource_path` 匹配，
+**不要用 `has_method`** —— `BotBrain.Configure` / `PlayerController.ApplyHitFlinch`
+都不是 Godot 导出方法，`has_method` 探不到会误报 0。
+
+### M12. InputMap action 只被代码引用、project.godot 里没定义
+
+**症状**：运行时报
+`The InputMap action "radar_zoom_in" doesn't exist. Did you mean "radar_rotate"?`
+
+**真因**：`RadarView` 用常量引用了 `radar_zoom_in` / `radar_zoom_out`，
+但 `project.godot` 的 `[input]` 段里**没有这两个 action** —— 玩家无法缩放雷达。
+
+**修复**：补上两个 action（`[` = keycode 91，`]` = keycode 93，均未被占用）。
+
+**核对方法**（注意：常量形式的 action 名 grep 抓不到，要单独看）：
+```bash
+grep -rhoE 'IsAction(JustPressed|JustReleased|Pressed)?\("[a-z_]+"\)' src/ \
+  | grep -oE '"[a-z_]+"' | tr -d '"' | sort -u
+grep -oE '^[a-z_]+=\{' project.godot | tr -d '={' | sort -u
+```
+
+### M13. 测试工程本身跑不起来（3 个独立原因）
+
+`tests/NetContractsSmoke` 之前**从来没成功跑过**，三个原因叠加：
+
+1. **SourceLink / SHA-256**（同一坑第三次）：
+   新建的测试工程必须也加 `<EnableSourceLink>false</EnableSourceLink>`，
+   否则 `dotnet run` 直接失败，报错完全看不出和 SourceLink 有关。
+   **每建一个测试工程都要记得加。**
+
+2. **`<Private>false</Private>`**：GodotSharp 引用不复制输出，
+   运行时 `FileNotFoundException: GodotSharp`。改成 `true`。
+
+3. **生产代码里的 `GD.Print` 让纯单测段错误**：
+   `NetPacket.TryParse` 在协议版本不匹配分支里调 `GD.Print`。
+   脱离 Godot 引擎跑就崩在 `NativeFuncs.godotsharp_string_new_with_utf16_chars`。
+
+   **注意陷阱**：想用 `Engine.GetMainLoop() != null` 来探测"是否在引擎内"是**行不通的** ——
+   访问 `Godot.Engine` 的任何静态成员都会触发它的类型初始化，同样段错误。
+
+   **正确修法**：把解析函数保持为**纯函数**，用返回状态告诉调用方原因：
+   ```csharp
+   public enum RejectReason { None, TooShort, BadMagic, ProtocolVersionMismatch }
+   public static RejectReason LastParseRejectReason { get; private set; }
+   ```
+   由引擎内的调用方决定要不要打日志。
+
+### M14. 测试断言写错了（不是协议缺陷）
+
+**症状**：13 个 `X: round-trips` 全部 FAIL。
+
+**真因**：`EventMessage.Pack()` 是 `switch (Kind)` 分支写的 ——
+**每种事件只打包它自己需要的字段**（Shot 只写 Origin/Direction/WeaponId/Headshot/…，
+根本没有 VictimId / ScoreRed / SiteId / SlotNumber）。
+而测试用同一个"全字段"实例去断言**所有**字段往返相等，
+对不适用的字段解包后必然是默认值，断言一定失败。
+
+**逐字段诊断的结果**（证明是测试问题而非协议问题）：
+```
+[Shot] VictimId False(-1) ScoreRed False(0) Site '' Slot False(0)   ← 这些字段 Shot 根本不打包
+[Kill] VictimId True(9)  Dmg 42.5 Dist 12.25                        ← Kill 打包的就都对
+```
+
+**修法**：按 `GameEventKind` 分支断言该类型实际打包的字段。
+修完 **ALL WIRE TESTS PASSED**。
+
+**教训**：写往返测试前先读 `Pack()` 的分支结构，
+**不要假设"结构体里有的字段就都会上线"**。
+
+---
+
+## N. 【第二轮 loop】接线补全 + 装配自检（2026-12-18 第四轮）
+
+上一轮让游戏"能跑起来"，这一轮解决"跑起来了但功能是空的"。
+
+### N1. 装配自检（VerifyAssembly）—— 本轮最有价值的方法论
+
+**为什么需要**：本轮抓到的问题**全部编译通过、全部不报错**：
+- `HudRoot` 节点是裸 Control（没挂脚本）→ 整个 HUD 不存在
+- HUD 的 16 个喂数据接口只被用到 1 个
+- `_hud` 为 null 是因为 `HudRoot is UI.HudRoot` 判定失败
+
+这些靠"看代码"和"编译"都发现不了。所以加了
+`MatchRunner.VerifyAssembly()`：装配完成 0.6 秒后逐项清点并打印，缺项用 `PrintErr`。
+
+**输出示例**（第一次拿到 HUD 真实数值）：
+```
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 30)
+```
+弹匣 30 = `KVR-9 锐隼` 的弹匣容量，证明武器表 → WeaponInstance → HUD 整条链路通了。
+
+**为此给 HudRoot 加了一组只读属性**（`HealthNow` / `MagAmmoNow` / `SpreadDegNow` /
+`RespawnCountdownNow` / `HitmarkerRemaining` / `ScoreRedNow` …）。
+纯被动视图"喂没喂进去"从外部看不见，没有这组属性就只能验证"没崩"，验证不了"生效"。
+
+### N2. match.tscn 的 HudRoot 是裸 Control（没挂脚本）
+
+**症状**：`_hud` 一直为 null，`HudRoot is UI.HudRoot` 判定失败 →
+准星/血量/弹药/命中标记/击杀播报**全都不存在**。
+
+**根因**：`grep -c "HudRoot.cs" scenes/match.tscn` = **0** ——
+那个节点只是 `type="Control"`，没有任何脚本。
+
+**为什么不直接在 .tscn 里补脚本**：§M8 已查明"无头/未经编辑器导入环境下，
+`.tscn` 内联 path 引用的 C# 脚本挂不上"，补了也不可靠。
+所以 `EnsureRoots()` 里直接 C# 创建 `UI.HudRoot` 并顶掉裸 Control。
+
+### N3. 我上一轮写坏了 project.godot 的 input action
+
+**症状**：`The InputMap action "radar_zoom_out" doesn't exist. Did you mean "}radar_zoom_out"?`
+
+**根因**：我用 Python 模板插入 action 时，模板末尾写成了 `']\n}}'`（多一个 `}`），
+于是块结尾是 `}}`，Godot 把第二个 `}` 当成下一个 action 名的开头。
+
+**教训**：**用脚本改 .tscn/.godot 这类配置文件后，必须把改完的段落打印出来核对一遍。**
+"脚本跑成功"不等于"结果正确"。改完 22 个 action 名逐个检查才确认干净。
+
+### N4. DiedAt 混了三种时间基准（真 bug）
+
+| 写入方 | 基准 | 量级 |
+|---|---|---|
+| `UnitBody.Kill` | `Time.GetTicksMsec()/1000` | ~1e5（系统启动至今）|
+| `MatchMode.OnUnitDied` | `SimTime` | ~1e2（对局开始至今）|
+| `SnapshotMerger` | `Time.GetTicksMsec()/1000` | ~1e5 |
+
+下游拿它做减法就会得到荒谬结果：
+- `MapDrawLayers` 拿 `DiedAt` 和 `LastUpdateReal` 比 → 死亡标记时长乱跳
+- 复活倒计时 `diedAt + delay - SystemSeconds()` → 直接变成巨大负数
+
+**修复**：`MatchMode.OnUnitDied` 改用系统时间，与另外三处统一。
+`SimTime` 仍用于对局内计时（回合时长等），只是不再写进 `DiedAt`。
+
+### N5. 本地玩家死了不会复活（机器人会）
+
+复活逻辑原先**只在 `BotBrain` 里**（`_respawnTimer` + `PickSafeSpawn`），
+`UnitBody` 和 `PlayerController` 都不持有计时 → 玩家死了就一直躺着。
+
+**修复**：`MatchRunner.TickLocalRespawn` 补上，复活点挑
+"离已知敌人最远的出生点"，且**只读 `Known != None` 的敌方 intel**（防透视）。
+爆破模式不起计时（回合制不成立）。
+
+### N6. 两个 BotWeaponAdapter 实例（小 bug）
+
+```csharp
+brain.Weapon = new BotWeaponAdapter(wpn);      // 实例 A
+_botWeapons.Add(new BotWeaponAdapter(wpn));    // 实例 B —— 永远用不上
+```
+池子里那个是死的，以后想"按索引改机器人武器"会改到错误实例上。已改为共用一个。
+
+### N7. 接线完成清单
+
+| 方法 | 状态 |
+|---|---|
+| `SetSpread` | ✅ 每帧从 `PlayerController.SpreadDeg` 转发 |
+| `ShowHitmarker` | ✅ 订阅 `WeaponInstance.Fired` + `UnitBody.Died`（致死升级样式）|
+| `ApplyHitFlinch` | ✅ 订阅 `UnitBody.Damaged` |
+| `SetRespawnCountdown` | ✅ 每帧喂 + 到点自动复活 |
+| `SetHealth/SetArmor/SetAmmo/SetReloading/SetActiveSlot` | ✅ 每帧喂 |
+| `SetScore/SetTimer/SetPhaseText` | ✅ 每帧从 `RuntimeState` 喂 |
+| `AttachMapViews` | ✅ 上一轮已接 |
+| `AttachCamera` | 不需要接（`PlayerController._Ready` 自建相机后自用）|
+| `AssignRole` / `FindPathWorld` | 仍未接（BotBrain 内部用，见 §N8）|
+
+### N8. 仍未接线（下一轮）
+
+- `BotBrain.AssignRole()` —— 机器人角色分配（攻/守/架枪）没有调用者
+- `BotNavigator.FindPathWorld()` —— 寻路结果未接入执行
+- `EventBus` 上 `WeaponFiredEvent` / `HitEvent` / `KillEvent` / `FootstepEvent` /
+  `GunshotEvent` / `IntelEvent` **仍然零发布** —— 所以雷达声音波纹、
+  枪声/脚步方位音频、曳光同步全都还是断的（上一轮已记录，本轮未动）
+
+### N9. 六个"零发布"事件 —— 补上了两条最关键的（实测通过）
+
+上一轮记录了 `WeaponFiredEvent` / `HitEvent` / `KillEvent` / `FootstepEvent` /
+`GunshotEvent` / `IntelEvent` **全部零发布**。本轮补了枪声和脚步这两条：
+
+| 事件 | 发布点 | 效果 |
+|---|---|---|
+| `WeaponFiredEvent` | `WeaponInstance.PublishFireEvents` | 枪声情报、曳光/后坐同步 |
+| `HitEvent` | 同上（命中时） | 命中标记、命中确认音 |
+| `GunshotEvent` | 同上 + `BotPerception.ReportGunshot` | 雷达声音波纹、枪声方位 |
+| `FootstepEvent` | `PlayerController.EmitFootstep` | 雷达声音波纹、脚步方位 |
+
+**实测验证**（`MatchRunner.ProbeEventChain` 发一个探针事件，数雷达波纹增量）：
+```
+[Match][自检] 事件链路通: 枪声探针 → 雷达波纹 +1
+```
+
+### N10. 订阅时机：必须在 Attach 里，不能在 _Ready 里
+
+**症状**：探针报"事件链路**未通**"，波纹一条都没有。
+
+**根因**：宿主顺序是
+```
+radarHost.AddChild(radar)              → 触发 _Ready, 此时 _markers 还是 null
+radar.Attach(state, map, markers)      → _markers 才有值
+```
+在 `_Ready` 里订阅的话，事件到达时 `_markers == null`，`AddWorldPing` 直接 return。
+
+**修复**：订阅移到 `Attach`，并加 `_soundSubscribed` 标志做幂等
+（`Attach` 可能被调两次，重复订阅会双倍波纹），`_ExitTree` 里退订。
+
+**教训**：**"谁订阅"取决于"谁先拿到数据源"**。装配层先建节点后喂数据，
+所以订阅点必须在喂数据的那一步，而不是节点生命周期的起点。
+这个错误靠读代码很难看出来 —— 是装配自检的探针抓到的。
+
+### N11. 玩家脚步之前对机器人不存在
+
+`PlayerController.EmitFootstep` 只写 `UnitIntel`，**从不调**
+`BotPerception.ReportFootstep`（那是静态入口，`BotBrain` 就是这么调的）。
+结果玩家的脚步在所有机器人耳朵里都不存在 —— **静步机制只约束了机器人，
+对玩家单方面失效**。
+
+同时那里还有一段"反射调用 perception 组 OnFootstep"的代码，
+但**全仓库没有任何节点加入过 "perception" 组**，循环永远空转，是死代码，已删除。
+
+### N12. readonly struct 的坑又踩了（第四次）
+
+`WeaponFiredEvent` / `HitEvent` / `KillEvent` / `FootstepEvent` / `GunshotEvent` /
+`IntelEvent` 都声明成 `readonly struct` + `readonly` 字段。
+因为它们此前**零发布**，从没被构造过，所以问题一直藏着 ——
+第一次真的去 `new XxxEvent { ... }` 就报了 13 个 CS0191。
+
+**这次一次性全改**（`GameEvents.cs` 里所有 `*Event` 结构体都改成普通 struct + 可写字段），
+并在注释里写明原因，避免下一个模块再踩。
+
+**规律**：`readonly struct` 和"用对象初始化器构造"永远不能共存。
+要么改成普通 struct，要么给每个字段写显式构造函数。
+**"这个类型还没人被用过"不等于"它是对的"** —— 零引用会掩盖设计错误。
+
+---
+
+## O. 【第三轮 loop】真实操作模拟测试 —— 抓到 2 个影响手感的真 bug
+
+用户要求"在 Godot 里真实模拟玩家操作测试"。本轮做了
+`tests/SmokeTest/play.gd`：用 `Input.parse_input_event` 注入**真实输入事件**，
+逐项断言操作链路。**11 项断言，抓到 2 个真 bug + 1 个键位错配。**
+
+### O1. 【重要】蹲下只有胶囊变形，所有依赖 IsCrouching 的逻辑全不生效
+
+**症状**：注入 Ctrl 后 `IsActionPressed("crouch")=True`、`alive=True`，
+但 `IsCrouching` 始终 `False`。
+
+**根因**：`UpdateCrouch` **只改胶囊高度，从不写 `Body.IsCrouching`**。
+而 `IsCrouching` 是由 `ReportMotion(..., body.IsCrouching, ...)` 写入的 ——
+它读的是**自己上一轮的输出**，形成断掉的闭环：
+
+```
+UpdateCrouch  决定"要蹲" → 只改 _capsuleShape.Height
+ReportMotion  读 body.IsCrouching (旧值 false) → 写回 false
+```
+
+**影响面**（全部此前不生效）：
+- 速度惩罚 `SpeedCrouch`（蹲下走得更慢）
+- 准星散布 ×0.7（蹲下更准）
+- 相机视野高度 `EyeHeightCrouch`
+- 脚步情报里的姿态位
+
+**修复**：`UpdateCrouch` 成为蹲下状态的**唯一写入者** ——
+新增 `_crouchWanted` 字段，`UpdateCrouch` 写它，`ReportMotion` 读它。
+**关键**：不能拿 `body.IsCrouching`（输出）当输入。
+
+### O2. V / G 键按了完全没反应（键位错配）
+
+**症状**：按 V 不切近战、按 G 不切投掷。
+
+**根因**：代码用的 action 名和绑定的键对不上：
+
+| action | 代码用它切枪 | 实际绑的键 | 玩家按的键 |
+|---|---|---|---|
+| `slot_melee` | ✓ | **3**（数字键）| V (86) |
+| `slot_throw` | ✓ | **4**（数字键）| G (71) |
+| `melee` | ✗ 无人用 | V (86) | — |
+| `throw_grenade` | ✗ 无人用 | G (71) | — |
+
+于是**数字键 3/4 能切枪，而 V/G 完全无效** —— 与主菜单提示
+"V 近战 / G 投掷"直接矛盾。
+
+**修复**：`slot_melee` 改绑 V(86) + 3(51) 双键，`slot_throw` 改绑 G(71) + 4(52) 双键
+（保留数字键，符合 CF 习惯）。`melee` / `throw_grenade` 这两个无人使用的 action 保留不动。
+
+### O3. IntelEvent 不该发布（判断，不是遗漏）
+
+上一轮把 `IntelEvent` 列进"零发布待办"。本轮核查发现：
+- **`IntelEvent` 零订阅方**（`grep 'Bus.Intel +='` = 0）
+- 情报实际走的是**直接写 `UnitIntel.Known`**（4 处，带 4 道反透视硬门槛）
+
+**所以发布它只增加开销、没有任何消费者。已从未办里移除。**
+
+**教训**：**"某接口没人用"要先问"是断链还是设计如此"**。
+补断链之前先确认有没有消费方 —— 否则是在给死代码加燃料。
+
+### O4. 真实操作测试的注入要点
+
+```gdscript
+func _press(keycode: int) -> void:
+    var ev := InputEventKey.new()
+    ev.keycode = keycode              # 两个都要设
+    ev.physical_keycode = keycode
+    ev.pressed = true
+    Input.parse_input_event(ev)
+```
+
+三个踩过的坑：
+1. **`keycode` 和 `physical_keycode` 都要设** —— 只设一个时部分动作匹配不上。
+2. **`IsActionJustPressed` 需要跨帧的按下沿** —— 注入后要 `await process_frame`
+   让出至少一帧，否则这一帧还没读到就被覆盖了。
+3. **测换弹前先切回主武器并等切枪动画走完** —— 否则测出来的"失败"是
+   测试自己的时序问题，不是 bug（本轮就误判过一次）。
+
+### O5. 本轮测试矩阵与结果
+
+| # | 操作 | 断言 | 结果 |
+|---|---|---|---|
+| 1 | W | 位移 > 0.3m | PASS（3.32m）|
+| 2 | 左键 | 弹匣减少 | PASS（13→8）|
+| 3 | 2 | 槽位改变 | PASS（1→2）|
+| 4 | R | IsReloading | PASS |
+| 5 | Ctrl | IsCrouching=true | PASS（**修复后**）|
+| 6 | Ctrl 松开 | IsCrouching=false | PASS |
+| 7 | 空格 | 离地 | PASS |
+| 8 | Shift | IsWalking=true | PASS |
+| 9 | V | 槽位=3 | PASS（**修复后**）|
+| 10 | G | 槽位=4 | PASS（**修复后**）|
+| 11 | Q | 回到枪械槽 | PASS |
+
+**用法**：把 `project.godot` 的 `run/main_scene` 临时指向
+`res://tests/SmokeTest/play.tscn`，跑完**必须改回** `res://scenes/main_menu.tscn`。
+
+### O6. KillEvent 已接线（实测通过）
+
+`MatchMode.OnUnitDied` 里新增 `PublishKillEvent`，三个订阅方都在等它：
+- `KillFeed` → 击杀播报（图标 + 队伍配色）
+- `Scoreboard` → 击杀/死亡统计（它自己累计，全靠这个事件）
+- `AudioBus` → 击杀确认音
+
+发布点选在 `OnKilled` **之后**：计分先完成，事件里带的就是"已经加过分"的事实。
+`byUnitId < 0`（环境死亡/自杀）仍然发事件，播报要显示"摔死了"。
+
+自检探针实测：
+```
+[Match][自检] 事件链路: 枪声→雷达波纹 +1 / 击杀→订阅方 已收到
+```
+
+### O7. 追加: ESC 暂停实测通过
+
+补了第 11 组断言：注入 ESC → `InputCapture.IsPaused` 从 false 变 true，
+再按一次恢复。**13 项操作断言全部通过。**
+
+`ui_cancel` 在 `project.godot` 里没有定义是**正常的** —— 它是 Godot 内置 action。
+而且 `InputCapture` 用的是双通道
+（`escJustPressed || Input.IsActionJustPressed("ui_cancel")`），
+前者走 `Input.IsKeyPressed(Key.Escape)` 不依赖 InputMap，所以 ESC 一定可用。
+
+**全局键位扫描结果**（每个代码用到的 action 是否都在 project.godot 里定义）：
+```
+ui_cancel: 定义=0   ← Godot 内置, 正常
+其余 21 个: 全部有定义
+```
+扫描命令见 PROJECT_MEMORY §10。
+
+---
+
+## P. 【第四轮 loop】帧率测量落地 + 抓到雷达静止的 bug
+
+### P1. 项目之前**一行帧率测量代码都没有**
+
+需求写死"普通笔记本稳定 45 FPS, 最低 30"，但没有任何测量手段 ——
+这条硬性验收标准**根本无法验证**。没有测量就没有优化，只能靠猜。
+
+新增 `src/Perf/FrameRateSampler.cs`：
+- 每 3 秒输出：平均 / 本窗最差 / 最长帧 / 掉帧占比 / 达标判定
+- 低于 30 底线用 `PrintErr` 标出
+- `PerfTimer.Begin("名字")` 分项打点，`PrintReport()` 按耗时降序输出
+
+`tests/SmokeTest/perf.gd` 跑 20 秒采样。
+
+### P2. 实测数据（headless, 14 单位 + 13 机器人）
+
+```
+[Perf] 累计: 3163 帧 / 22.0s = 平均 143.8 FPS, 全局最差 7.0 FPS
+[Perf] 分项平均耗时 (ms/次):
+    Radar.动态层          0.264 ms  ×3164
+    Radar.静态层          0.146 ms  ×3164
+    Match.模式Tick       0.010 ms  ×3163
+    Radar.逻辑           0.005 ms  ×3163
+    Match.同步intel      0.005 ms  ×3163
+    Match.喂HUD          0.004 ms  ×3163
+```
+
+**结论**：
+1. headless 下平均 143.8 FPS、稳定无掉帧（首窗 7.0 FPS 是加载峰值，正常）。
+2. **雷达两层合计 0.41 ms/帧，是全部逻辑开销（0.024 ms）的 17 倍** ——
+   §K2 预判的"静态层每帧重画"确实是最大热点，现在有数字了。
+3. 真机瓶颈必然在渲染（headless 用 dummy 渲染器，`_Draw` 的绘制调用被丢弃），
+   所以上面的雷达数字**只是 CPU 侧的调用开销**，真实绘制成本更高。
+   **静态层缓存是下一步最该做的事。**
+
+### P3. 【重要】装配层丢弃裸 Control 时连带丢掉了它的子节点
+
+**症状**：`RadarView._Process` **一次都不执行**（诊断计数为 0）——
+雷达不旋转、缩放键无效、重绘请求发不出来，是个静止的空壳。
+
+**根因**：上一轮我在 `EnsureRoots` 里把 `match.tscn` 的裸 `HudRoot` 控件
+`QueueFree()` 掉（因为它没挂脚本），但 **`RadarHost` / `TacticalMapHost`
+正是它的子节点**，一起被带走了。于是
+```
+SetupHud → FindHost("RadarHost") → null → 雷达根本没被挂进场景树
+```
+
+**修复**：丢弃前先把子节点 `RemoveChild` + `AddChild` 迁到新建的 `HudRoot` 下：
+```
+[Match] 已把 HUD 宿主控件 RadarHost 迁移到新建的 HudRoot 下
+[Match] 已把 HUD 宿主控件 TacticalMapHost 迁移到新建的 HudRoot 下
+```
+
+**教训**：**替换一个节点前必须先看它有没有子节点**。
+"这个节点没用"不等于"它的子节点没用"。
+
+### P4. 打点位置：headless 下必须打在 `_Process` 而不是 `_Draw`
+
+一开始把 `PerfTimer.Begin` 打在 `RadarView._Draw` 的静态层外面，
+分项报告恒为"无分项数据" —— 因为 headless 用 dummy 渲染器，
+`_Draw` 里的绘制调用被直接丢弃。
+
+**改打在 `_Process`**（headless 下照常执行）才测到东西。
+**注意这意味着测到的是"CPU 侧调用开销"，不是真实绘制成本** ——
+报告里要写清楚，否则会误判。
+
+### P5. 采样器自己的两个 bug（顺手修了）
+
+1. **"最差 0.0 FPS"**：`1f / _maxFrameMs` 在 `_maxFrameMs` 还是 0 时得到 inf。
+   改为逐帧记 `1/delta` 的最小值，并跳过 `delta <= 0` 的帧。
+2. **分项报告时机**：原本在装配自检（0.6 秒）里打，那时雷达一次都没画过。
+   改到 `PrintSummary()`（采样结束时）打。
+
+### P6. 【重要认知修正】§K2 的"静态层缓存"方案不成立
+
+之前 §K2 把"雷达静态层每帧重画"列为最高价值优化项。
+本轮做了实测和依赖分析，**结论是那个方案行不通**：
+
+静态层的投影由 `BuildProjection` 构造，它依赖三个量：
+| 依赖 | 变化频率 |
+|---|---|
+| `_zoomMeters` | 几乎不变（只有按缩放键时）|
+| `_smoothYaw` | 旋转模式下每帧变 |
+| **`ResolveCenterTopDown()` = 玩家位置** | **每帧变** |
+
+**中心点跟着玩家走 ⇒ 投影每帧都不同 ⇒ 静态层的内容每帧都不一样 ⇒ 没有可缓存的东西。**
+
+真要缓存只有一条路：把底图做成"固定北向上 + 整体旋转贴图"，
+但那需要离屏渲染（`SubViewport`），而 headless 用 dummy 渲染器根本测不出收益 ——
+在测不到的地方盲改等于埋雷。已探测过：`ImageTexture` **不是** `CanvasItem`
+（`CS1503`），不能直接传给静态层函数。
+
+### P7. 脏标记优化：做了，但收益有限（如实记录）
+
+加了脏标记（姿态没动 + 无波纹 + 无目标物操作 → 不 `QueueRedraw`），
+以及"视野角只解析一次配置"。
+
+**实测结果**：分项计数仍是 `×3163`（每帧一次），**优化没生效**。
+
+**原因**：判据里 `_markers.Pings.Count > 0` 恒为真 ——
+13 个机器人在持续开火/移动，声音波纹几乎不断。
+
+**如实结论**：这个优化在**有交火**的对局里收益有限，
+它的价值在**静止观察期**和**无敌人场景**。代码保留（判据正确），
+但不要把它的收益写进预期。
+
+### P8. 当前性能结论（有数字支撑）
+
+```
+Radar.动态层    0.324 ms/帧   ← 最大项, 但已是"遍历14单位+可见性裁决"的必要成本
+Radar.静态层    0.152 ms/帧
+Match.模式Tick  0.013 ms/帧
+其余三项        0.005 ms/帧 以下
+--------------------------------
+逻辑总计       ~0.024 ms/帧 (不含雷达绘制)
+预算           6.9 ms/帧 (@145 FPS) / 22.2 ms/帧 (@45 FPS 目标)
+```
+
+**逻辑侧完全不是瓶颈** —— 占比不到 0.4%（含雷达绘制也只有 6%）。
+headless 下稳定 143.9 FPS、零掉帧。
+
+**真正的瓶颈必然在渲染**（headless 用 dummy 渲染器，`_Draw` 的绘制调用被丢弃）。
+所以下一步该做的不是继续优化 CPU 逻辑，而是：
+1. **在有显示器的环境实测**（`--path .` 非 headless），拿真实渲染帧率
+2. 若真机帧率不足，优先降**绘制调用数量**（合并同色矩形、减少 `DrawString`）
+   而不是加缓存
+
+**教训**：优化前必须先确认"优化对象真的是瓶颈"。
+§K2 那条建议是在没有测量的情况下写的，实测后发现前提就不成立。
+
+---
+
+## Q. 【第五轮 loop】出生点重叠 —— 一个让"玩家动不了"的连环 bug
+
+本轮从"接线 AssignRole/Spawn"开始，一路挖出 4 层原因。
+**记录完整链条**，因为每一层单看都"像对的"。
+
+### Q1. Spawn 从未被调用 → 机器人没有角色、没有巡逻路线
+
+`BotBrain.Spawn(role, pos)` 做三件事：设 Role、摆出生点、建巡逻路线。
+但它**只有 BotBrain 自己的复活路径调过**，装配层从来没调。
+结果机器人首次出生时 Role 一直是默认值、`_patrolRoute` 是空的。
+
+已在 `AttachBot` 里补上 `AssignRole()` + `Spawn(...)`。
+实测：13/13 机器人开始移动，最大位移 10.2m。
+
+### Q2. 【核心】所有单位出生时重叠在一点 → 玩家动不了也开不了枪
+
+**症状**（回归测试）：位移 0.0 / 弹匣不减 / 切枪无效。
+但换弹和蹲下"通过" —— 这个组合是关键线索。
+
+**四层原因，逐层挖**：
+
+1. **`PickSafeSpawnFor` 只避开敌人，不管友军** → 所有单位挑同一点。
+2. **两套选点逻辑并存**：`AttachController` 用 `_spawnCursor` 轮转，
+   `AttachBot` 用 `PickSafeSpawnFor`，`CreateUnit` 也摆一次 —— 三处互相覆盖。
+3. **`intel.PosX/Y/Z` 在装配阶段全是 0**：那些字段由 `_Process` 每帧写，
+   装配时还没跑 → "已占用位置"全堆在世界原点 → 占用判断完全失效。
+4. **【最深】YAML 一行多个序列项解析错了** —— 见 Q3。
+
+**修法**：出生位置**只由 `CreateUnit` 决定一次**，同时立刻把坐标写进 intel；
+`AttachController`/`AttachBot` 不再重复摆位；`PickSafeSpawnFor` 改成
+"硬淘汰 + 排序"而不是打分（打分权重压不住，实测仍重叠）。
+
+### Q3. 【最深根因】YAML 一行多个序列项，解析器只取第一个
+
+`maps/*.yaml` 的出生点写法是**合法的 YAML**（序列项可以同行）：
+```yaml
+    points:
+      - [24, 3]    - [27, 3]    - [30, 3]    - [33, 3]
+      - [36, 3]    - [39, 3]    - [24, 5.5]  - [27, 5.5]
+      ...
+```
+但自研解析器不支持，**每行只取第一个**。
+
+后果：yaml 里写了每队 16 个点，`Map.SpawnPoints` 只返回 **4 个**。
+14 个单位抢 4 个点，必然重叠。
+
+**修法**：把数据文件拆成每项一行（各拆出 32 个额外项）。
+**没去改解析器** —— 数据文件是项目自己的，改它更稳；
+解析器要支持"同行多序列项"需要重写行扫描逻辑，风险大于收益。
+
+**实测**：出生点 4 → 16，**14 个单位分布在 14 个不同位置，零重叠**。
+
+### Q4. 越界/掉图保护 —— 项目里之前完全没有
+
+对照实验（临时注释掉 Spawn）实测到机器人 **3 秒内位移 294.6 米**，
+而地图只有 64×64 米（对角线约 90 米）—— 说明它们穿墙/掉出地图后**一路往下掉没人管**。
+
+`UnitBody` 里新增：
+- `WorldBounds`（装配层注入）、`VoidY`、`VoidFalls`
+- `CheckOutOfWorld()`：掉出地图就拉回最近的安全位置，**不判死不扣分**
+- `MarkSafePosition()` / `MarkSafePositionAt()`
+
+**验证**（强制实验）：把单位扔到 `(9999, -500, 9999)` →
+`掉图次数累计: 1`，被检测并拉回。
+
+### Q5. 【方法论】flaky 测试的本质与修法
+
+修完 Q1-Q3 后跑回归，**同样代码连跑三次结果不同**（0 / 6 / 3 项失败）。
+
+**根因**：`IsActionJustPressed` 是**边沿检测**，靠 Godot 内部的"上一帧状态"。
+无头环境下帧率不稳，注入的按键能否被采到取决于恰好落在哪一帧。
+
+诊断证据（加打印直接看到）：
+```
+[DbgSwitch] 请求 1: 当前=2 槽实例=ok action=slot_primary justPressed=True
+[DbgSwitch] 请求 1: 当前=4 槽实例=ok action=slot_primary justPressed=False
+```
+同样的键、同样的槽实例，一次 True 一次 False。
+
+**修法（三步）**：
+1. `_hold_until(keycode, getter, timeout)` —— **轮询条件成立**而不是等固定时间。
+2. 换弹前**先确保弹匣不满** —— `TryReload` 满弹返回 false 是**正确行为**，
+   直接断言必然偶发失败。
+3. 超时放宽到 3 秒（换弹动画、蹲下过渡都需要时间）。
+
+**结果**：连续 3 次全部通过（之前 1/3）。
+
+### Q6. 【新坑】GDScript 注释里的中文全角字符会破坏解析
+
+```
+SCRIPT ERROR: Parse Error: Expected statement, found "/" instead.
+   at: GDScript::reload (res://tests/SmokeTest/play.gd:223)
+```
+那一行是普通中文注释。**注释里的全角引号 `"` 被当成字符串开头**，
+后面的内容就解析崩了。
+
+**教训**：写 GDScript 注释时**不要用全角引号**。
+中文说明要写就写纯中文标点，或者干脆用 ASCII。
+这个错极难定位，因为报错指向的行看起来完全正常。
+
+### Q7. 本轮最终验证
+
+```
+主工程 0 错误
+TypeScript 通过
+ALL WIRE TESTS PASSED
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 30)
+[Match][自检] 事件链路: 枪声→雷达波纹 +1 / 击杀→订阅方 已收到
+[Match][自检] 机器人移动: 13/13 个超过 0.5m, 最大位移 10.2m
+[Match][自检] 掉图次数累计: 0
+[Play] 结果: 全部通过 (13 项操作断言)   ×3 次连跑
+```
+
+---
+
+## R. 【第六轮 loop】音频与三个 HUD 组件从未存在 —— 游戏是"哑的且瞎的"
+
+本轮抓到 4 个"实现了但从未被创建"的组件。它们的共同点:
+**代码完整、事件订阅完整、编译全绿、装配也报"成功"** —— 只是没人 new 过它们。
+
+### R1. AudioBus 从未被实例化 → **整个游戏完全没有声音**
+
+`AudioBus` 有自举机制 (`Bootstrap()` 会把自己挂到 `GameSession` 下)，
+但自举是**懒的** —— 得有人访问 `AudioBus.Instance` 才触发。
+
+而全仓库**没有任何代码访问过它** (只有它自己的注释提到)。
+于是它从未存在 → 9 个音效事件订阅
+(`WeaponFired`/`Hit`/`Damage`/`Kill`/`Footstep`/`Gunshot`/`BombExploded`/`Plant`/`RoundEnd`)
+**全部落空**。
+
+**修法**: `MatchRunner.SetupAudio()` 显式访问一次 `Audio.AudioBus.Instance`。
+拉起失败时 `PrintErr` (而不是静默继续) —— "没声音"必须能被看见。
+
+**验证** (加进自检，headless 下也能验):
+```
+[Match] 音频总线已就绪 (主音量 1.00, 音效 1.00)
+[Match][自检] ... 音频→波形 OK (10 种音色, 试 KVR-9 锐隼 / RAVEN-9)
+```
+波形合成是**纯计算**，所以无头环境也能验证 —— 这点很重要:
+headless 没有声卡，但合成不出波形说明音频链真有毛病，与声卡无关。
+
+### R2. 三个 HUD 组件从未被实例化
+
+| 组件 | 缺失的后果 |
+|---|---|
+| `DamageIndicator` | 挨打看不出**从哪个方向**来的 (FPS 最关键反馈之一) |
+| `KillFeed` | 击杀播报不存在，`MatchMode` 发的 `Feed`/`Kill` 事件全落空 |
+| `Scoreboard` | 按 Tab 没有计分板 |
+
+三个都实现完整、都**自己在 `_Ready` 里订阅事件**，只是没人 new。
+
+**修法**: `SetupOverlays()` 里实例化并挂到 `HudRoot` 下。
+注意顺序: **必须先 `AddChild` 触发 `_Ready`**，它们才会在 `_Ready` 里订阅。
+
+**验证**: 加 `DamageEvent` 探针 (哨兵 id `-54321`):
+```
+[Match][自检] 事件链路: 枪声→雷达波纹 +1 / 击杀→订阅方 已收到 /
+             音频→波形 OK (10 种音色) / 受击指示→订阅方 已收到
+```
+
+### R3. FindPathWorld 不该接 (判断，不是遗漏)
+
+上轮把 `BotNavigator.FindPathWorld` 列为"未接线"。本轮核查:
+
+- 机器人用 `nav.ComputeMoveVelocity(...)` 移动，它内部调 `PathDirection(td)` 沿路径走
+- 所以**寻路是完整的**
+- `FindPathWorld` 返回完整路径列表，是**给调试/可视化用的备用 API**
+
+**结论: 不该接**。已从未办移除。
+
+**教训** (与 §O3 的 IntelEvent 同一类): **"某方法没人调"要先问是断链还是设计如此。**
+接一个本来就不该被调的方法，是在给死代码加燃料。
+
+### R4. 自检的 grep 漏了命名空间前缀
+
+我用 `grep "new $n\b"` 审计 UI 组件实例化情况，
+`PauseMenu` 报"0 处" —— 实际代码写的是 `new UI.PauseMenu`。
+
+**教训**: 审计"有没有人创建 X"时，grep 模式要覆盖 `new X` / `new NS.X` 两种写法，
+否则会把"已接线"误判成"未接线"，然后去接一个已经接好的东西。
+
+### R5. 本轮最终验证
+
+```
+主工程 0 错误
+TypeScript 通过
+ALL WIRE TESTS PASSED
+[Match] 音频总线已就绪 (主音量 1.00, 音效 1.00)
+[Match] HUD 装配完成: 雷达/大地图/标点仓库/受击指示/击杀播报/计分板已接线
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 29)
+[Match][自检] 事件链路: 枪声→雷达波纹 +1 / 击杀→订阅方 已收到 /
+             音频→波形 OK (10 种音色) / 受击指示→订阅方 已收到
+[Match][自检] 机器人移动: 13/13 个超过 0.5m, 最大位移 14.3m
+[Play] 结果: 全部通过 (13 项操作断言)
+```
+
+### R6. 仍然缺失 (下一轮)
+
+- `Scoreboard` 的 Tab 键显隐: 组件建了，但**没人绑 Tab 键**去显示/隐藏它
+- `KillFeed` 的位置/布局: 它挂在 HudRoot 下，但 HudRoot 是全屏 Control，
+  三个组件可能互相重叠 (需要各自的锚点设置)
+- 非 headless 真机帧率
+- Blender 模型 (仍是灰盒)
+
+---
+
+## S. 【第七轮】测试框架自身的三个缺陷（比被测代码的 bug 更隐蔽）
+
+本轮修完音频与 HUD 覆盖层后，跑操作测试暴露出**测试自己**的三个问题。
+它们的共同点：**让测试给出假的"通过"或假的"失败"**，比真 bug 更危险。
+
+### S1. 【最危险】测试崩在中途，却报"全部通过"
+
+**症状**：输出在第 4 项就断了，但报告 `结果: 全部通过 (13 项操作断言)`。
+
+**根因**：`_failures` 只在断言**失败**时递增。脚本因异常崩掉后，
+后面的断言一个都没跑，`_failures` 保持 0 → 误报通过。
+
+实际错误被淹在日志里：
+```
+SCRIPT ERROR: Invalid access to property or key 'MagSize' on a base object of type 'Node (PlayerController.cs)'
+```
+
+**修法**：加**断言计数器** + 期望总数。
+```gdscript
+var _checks := 0
+const EXPECTED_CHECKS := 14
+# _check() 里 _checks += 1
+# 结尾:
+if _checks < EXPECTED_CHECKS:
+    print("[Play] 结果: **测试未跑完** —— 只执行了 ", _checks, "/", EXPECTED_CHECKS, " 项")
+```
+
+**教训**：**"没有失败"不等于"都通过了"**。
+断言型测试必须同时验证"跑完了多少条"，否则崩溃会被伪装成成功。
+
+### S2. `PlayerController.MagSize` 不存在（真实的接口缺口）
+
+上面那个崩溃的根因：测试访问 `ctrl.MagSize`，而 `PlayerController` 只暴露了
+`MagAmmo`/`ReserveAmmo`，**没有弹匣容量**。
+
+这不只是测试问题 —— HUD 画"低弹药比例条"也需要总容量。已补上：
+```csharp
+public int MagSize => Current != null ? Current.MagSize : 0;
+```
+
+### S3. 鼠标开火也是边沿敏感的
+
+键盘修成轮询后，仍偶发"开火后弹匣不减"。原因同样是**边沿**：
+`_click(1, 0.12)` 的固定 0.12 秒在无头不稳帧率下可能整段被跳过。
+
+**修法**：加 `_hold_until_mouse(button, getter, timeout)` —— 按住左键直到弹匣真的变小。
+修完**连续 3 次全部通过 14 项**。
+
+### S4. 测试里找节点不要"先定位父再往下找"
+
+```gdscript
+# 错: HudRoot 是装配层新建的, 层级可能和 match.tscn 里的不一样
+var hudn = get_tree().root.find_child("HudRoot", true, false)
+var board = hudn.find_child("Scoreboard", true, false)
+
+# 对: 直接从整棵树找
+var board = get_tree().root.find_child("Scoreboard", true, false)
+```
+前者一直报"找不到 Scoreboard"，而 C# 自检明确说它建好了。
+
+### S5. Tab 计分板实测通过
+
+```
+[Play]   可见 false -> 按住时 true -> 松开后 false
+```
+`Scoreboard` 自己用 `_UnhandledInput` 处理 `scoreboard` action（Tab = 4194306），
+按住显示、松开隐藏 —— 符合竞技 FPS 惯例，不需要额外绑键。
+
+**顺带修正**：我第一版测试用 `4194305`（ESC）去测 Tab，
+那两项"通过"是**假通过**。keycode 一定核对清楚。
+
+### S6. 本轮最终验证
+
+```
+主工程 0 错误 / TypeScript 通过 / ALL WIRE TESTS PASSED
+[Match] 音频总线已就绪 (主音量 1.00, 音效 1.00)
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 29)
+[Match][自检] 事件链路: 枪声→雷达波纹 +1 / 击杀→订阅方 已收到 /
+             音频→波形 OK (10 种音色) / 受击指示→订阅方 已收到
+[Match][自检] 机器人移动: 13/13 个超过 0.5m, 最大位移 16.6m
+[Match][自检] 掉图次数累计: 0
+[Play] 结果: 全部通过 (14 项操作断言)   ×3 次连跑
+```
+
+操作断言从 13 项扩到 **14 项**（新增 Tab 计分板显示/隐藏），
+且全部改为**轮询式**（键盘 + 鼠标），彻底消除 flaky。
+
+---
+
+## T. 【第八轮】网络层从未装配 —— 主菜单的勾选框是假的
+
+### T1. 主菜单有"启用网络同步"复选框，但勾了不起任何作用
+
+`MatchRunner` **从不读 `req.UseNetwork`**，网络层 4 个组件里 3 个零装配
+（`NetTransport`/`SnapshotMerger`/`LagCompensation` 都是 0）。
+
+需求写的是"若只做单机，必须明确标注并保留网络接口"。
+**一个假的勾选框比没有勾选框更糟** —— 它承诺了一个不存在的功能。
+
+**修法**：`SetupNetwork(session, req)` 分层处理:
+- **总是建**: `SnapshotMerger` / `LagCompensation`，并把 `Units` 注册给延迟补偿。
+  单机下 `SnapshotMerger` 走 `TickOffline`（只刷新"最后更新时间"让雷达淡出正常，
+  **不改单位位置**），所以行为与之前完全一致，但接口是活的。
+- **勾选时才建**: `LocalLoopbackTransport` 并 `Connect("127.0.0.1")`。
+
+`TickOffline` 每帧调用 —— 否则 SnapshotMerger 建了也是死的。
+
+### T2. UI 文案改诚实
+
+```
+旧: "启用网络同步原型 (回环模式, 保留 UDP 接口)"
+新: "启用网络同步 (回环自检, 非真联机)"
+```
+回环是**协议链路自检**，不是真联机。原文案容易让玩家以为能联网对战。
+
+### T3. AntiCheatHooks 是静态类，不是 Node
+
+我一开始写 `new Net.AntiCheatHooks { Name = ... }` + `AddChild` → `CS0723 无法声明静态类型`。
+它是**静态工具类**，开关是静态属性（`EnforcePolicy` / `LogViolations`），
+需要时直接设，不需要实例化也不需要进场景树。
+
+### T4. 自检加了两条探针（现在共 6 条）
+
+```
+[Match][自检] 事件链路:
+  枪声→雷达波纹 +1
+  击杀→订阅方 已收到
+  音频→波形 OK (10 种音色, 试 KVR-9 锐隼 / RAVEN-9)
+  网络→回环 可连接
+  播报→Feed 已收到
+  受击指示→订阅方 已收到
+```
+
+回环探针用**临时实例**试连、连上立刻 `Close()+QueueFree()` —— 不动对局里那个
+（那个是否创建取决于玩家勾选）。这样无论勾没勾都能确认"网络接口是活的"。
+
+### T5. 【重要】真机帧率验证需要用户参与，我没有擅自做
+
+上轮待办里有"非 headless 真机帧率"。核查后发现:
+- `--headless` 用 dummy 渲染器，`_Draw` 的绘制调用被丢弃 → 测不到渲染成本
+- `--rendering-driver` 需要显示驱动
+- **真机验证必须弹窗，会占用用户的屏幕**
+
+按电脑安全边界（"项目不要影响到电脑"、不干扰用户正在做的事），
+**这类需要占用用户屏幕的操作不该由我擅自发起**。已明确记为"需用户参与"的待办，
+并在下面给出用户自己可以跑的命令。
+
+### T6. 又踩了 R4 那个坑（审计实例化时 grep 模式不全）
+
+我写了个"扫描所有零实例化的类"的脚本，结果把 `RadarView` / `PlayerController` /
+`MatchRunner` / `FrameRateSampler` 全报成"0 实例化" —— 而它们明明都装配好了。
+
+原因是 grep 模式覆盖不到 `var x = new UI.RadarView { ... }` 这类写法。
+**这正是 §R4 记录的坑，我又踩了一次。**
+
+**教训**：静态扫描"有没有人创建 X"极不可靠。
+可靠的做法是**在程序里自检**（运行时数一遍），而不是 grep 源码。
+本轮加的 6 条探针就是这个问题正解。
+
+### T7. 本轮最终验证
+
+```
+主工程 0 错误 / TypeScript 通过 / ALL WIRE TESTS PASSED
+[Match] 网络: 单机模式 (SnapshotMerger 走 TickOffline, 接口已就位)
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 29)
+[Match][自检] 事件链路: 六条全通 (见 T4)
+[Match][自检] 机器人移动: 13/13 个超过 0.5m, 最大位移 13.9m
+[Match][自检] 掉图次数累计: 0
+[Play] 结果: 全部通过 (14 项操作断言)
+```
+
+### T8. 需要用户参与才能做的验证
+
+真机帧率（需求: 普通笔记本稳定 45 FPS，最低 30）。用户可自行运行:
+```bash
+cd C:\Users\lmh12\Desktop\studio\747
+set DOTNET_ROOT=C:\Users\lmh12\Desktop\studio\747\tools\dotnet10
+tools\dotnet10\dotnet.exe build IronFlow.csproj -c Debug
+tools\godot\Godot_v4.8-stable_mono_win64.exe --path .
+```
+窗口会弹出（这是必须的，headless 测不到渲染）。`[Perf]` 每 3 秒打一行帧率。
+
+---
+
+## U. 【第九轮 loop】三个"编译通过但运行时是坏的"bug —— 全靠 Godot 真跑才抓到
+
+> 本轮全部结论都是**在 Godot 运行时实测**得到的，没有一条来自静态阅读或推断。
+> 上一轮（§T）已经证明"0 错误"不等于"能跑"；这一轮进一步证明
+> **"能跑 + 日志没报错"也不等于"东西真的在"** —— 三个 bug 全都一声不响。
+
+### U1. 坡道网格从来就是空的（3 个坡道全部不可见）
+
+**现象**：日志里每局都有 3 行
+`ERROR: Condition "p_arrays.size() != ARRAY_MAX" is true. at: add_surface_from_arrays`，
+调用栈直指 `MapBuilder.BuildWedgeMesh`。
+
+**为什么一直没人发现**：`BuildWedgeMesh` 失败后返回的是一个 **0 surface 的空 ArrayMesh**。
+节点照样进场景树、碰撞照样有、`wallCount` 照样 +1，画面上什么都没有。
+`[World] 地图几何构建完成: 墙体 30` 这行日志**根本区分不出**"30 个盒子"和
+"27 个盒子 + 3 个空气"。
+
+**我的第一个假设是错的**。我猜是"13 个槽位数没填对"，于是写了运行时探针逐个排除：
+
+| 假设 | 实测结果 |
+|---|---|
+| 槽位数不对 | ❌ `Mesh.ArrayType.Max == 13`，我确实填了 13 个 |
+| `NilVariant` 构造方式不对 | ❌ `Variant.From<GodotObject>((GodotObject?)null)`、`default(Variant)`、`new Variant()` **三者都是 `Variant.Type.Nil`**，结果完全相同 |
+| 数组元素类型不对 | ❌ 非泛型 + `Variant.From`、非泛型 + 直接 `Add(Vector3)`、泛型 `Array<Vector3>`、`Variant.From(Array<Vector3>)` **四种全部**报 `Vertex array must be a PackedVector2Array or PackedVector3Array` |
+| **绑定里根本没有打包数组类型** | ✅ 反射遍历 GodotSharp 程序集，`Packed*` 开头的公开类型只有 `PackedDataContainer` / `PackedDataContainerRef` / `PackedScene` |
+
+**根因**：Godot 要的是 `PackedVector3Array`，而 **Godot 4.8 的 GodotSharp 绑定没有导出
+任何 `Packed*Array` 类型**。C# 侧根本无法构造那个数组 —— 这条路是死的，不是写法问题。
+
+**旧注释是错的**：`BuildWedgeMesh` 上方的注释说
+"不用 `SurfaceTool.Commit`，因为 Commit 在 C# 绑定里有泛型/非泛型两种历史签名，
+直接调用会因绑定版本不同而编译失败"。
+
+实测：`Commit(ArrayMesh, uint)` **存在且可用**。运行时建出 surfaces=1、12 个三角、
+UV/法线/`PrimitiveType` 全部正确。**那是没编译过就写下的推断，并且它让代码坏了一整轮。**
+
+**修法**：改走 `SurfaceTool`（`Begin` → 逐顶点 `SetNormal`/`SetUV`/`AddVertex` → `Commit`）。
+**不要**调 `GenerateNormals` —— 那会把每个面的平坦法线平滑成圆角，楔形的棱就没了。
+
+**顺带删掉的死代码**：`NilVariant`、`PackArray<T>` 两个辅助方法已无引用。
+
+**防复发**：`MapBuilder.Build` 现在**单独统计坡道数并校验网格非空**：
+```
+[World] 地图几何构建完成: railyard_cut — 地面 3, 墙体 30 (含坡道 3), 可破坏掩体 6
+```
+空网格会立刻 `PrintErr`。**"节点在树里"不等于"东西在画面上"** ——
+凡是手工拼网格的地方，必须校验 `GetSurfaceCount() > 0`。
+
+### U2. `data/materials.yaml` 解析失败，小地图/大地图配色全降级成灰
+
+**现象**：`WARNING: [MapUI] materials.yaml 解析失败, 使用默认配色:
+The given key was not present in the dictionary.`
+
+**根因（两个坑叠在一起）**：`MapTheme.ReadPoiKinds` 写的是
+`ArrayOf(d["color"])` / `ArrayOf(d["safe_zone"])`。
+
+1. **`Godot.Collections.Dictionary` 的索引器在键缺失时抛 `KeyNotFoundException`，不是返回 null。**
+   `poi_kinds` 里的 `choke` / `sniper_nest` / `mid` / `route` 这四项没有 `safe_zone` 键，
+   于是整个循环炸掉，被上层 `catch` 吞成"整张表解析失败"。
+   **一张 99% 好的表被 4 个缺字段的条目连坐作废。**
+2. `safe_zone` / `bomb_site` 在 YAML 里是**标量布尔**，不是数组。就算键在，
+   `ArrayOf` 也拿到 null，`SafeZone`/`BombSite` 永远是 `false` —— 安全区与包点标记会静默失效。
+
+**修法**：
+- `MapLoader` 新增 `ValueOf(dict, key)` —— 缺键返回 `Variant` 的 Nil，**不抛**。
+- `MapTheme` 一律改用 `ArrayOf(ValueOf(d, "color"))`，布尔走新的 `BoolOf(dict, key)`
+  （同时认 `true/false`、`1/0`、`"true"`）。
+- `ReadMaterials` 同样改造（它现在没崩只是因为 `materials` 段恰好字段齐全 —— 属于**侥幸**）。
+- 删掉 `ReadBool(Array?)`：它按"布尔藏在数组里"的假设写的，永远返回默认值。
+
+**教训（这是第三次踩同一个坑）**：
+> **凡是 `dict[key]` 直接下标，都要先问"键不存在会怎样"。**
+> Godot 的 Dictionary 不是 C# 的 `Dictionary`（后者返回 null），是**抛异常**。
+> 一律走 `MapLoader` 的 `StrOf` / `NumOf` / `ValueOf`。
+
+### U3. 冒烟测试在查一个正在等待释放的占位符
+
+**现象**：`ERROR: [Smoke] 找不到 HudRoot`，而 HUD 明明是好的。
+
+**根因**：`EnsureRoots()` 发现 `match.tscn` 里的 `HudRoot` 是**裸 Control**（没挂
+`HudRoot.cs`），于是新建 `UI.HudRoot`、迁移子节点、`QueueFree` 掉旧的裸 Control。
+所以"当前树里叫 HudRoot 的节点"是个**正在等待释放的占位符**，不是真正在工作的 HUD。
+冒烟测试用 `find_child("HudRoot", true, false)` 按名字找，拿到的是那个占位符 ——
+而且它随时可能消失，下一次就变成假报警。
+
+**修法**：从 `MatchRunner.HudRoot` **属性**取，那是装配层自己的权威引用。
+```gdscript
+hud = matchNode.get("HudRoot")
+```
+实测：`<Control#34460403224>`，`脚本=(res://src/UI/HudRoot.cs)`，子节点 5 个，
+雷达与大地图都已挂载。
+
+**顺带修掉测试自身的一个缺陷**：`_failures` 之前只加不减但**退出码恒为 0**，
+和 §S 记的"崩了也报通过"是同一类问题。现在 `_failures > 0` 就 `quit(1)`，
+并且给 HUD 检查补上了断言（雷达/大地图没挂上就算失败）。
+
+### U4. 又踩了一次"构建失败导致类找不到"（§R4 的坑）
+
+排查 U3 时我写了个临时探针类 `src/VProbe.cs`，连着三次拿到
+`Cannot instantiate C# script because the associated class could not be found`。
+我一度以为又是 §M8 那个".tscn 里的 C# 脚本挂不上"的问题。
+
+实际是**三次构建都失败了**，DLL 里根本没有那个类：
+- 第一次：`GD0001: Missing partial modifier` —— **继承 GodotObject 的类必须写 `partial`**
+- 第二次：`CS0103: GetTree 不存在`（在静态类里调实例方法）
+- 第三次：`CS0246: 找不到 PackedVector3Array`
+
+**`Cannot instantiate C# script ... class could not be found` 这个 Godot 报错
+的第一嫌疑永远是"你刚才那次 build 到底成功了没有"**，不是 Godot 的 bug。
+每次看到它先 `grep '错误' <build 输出>`。
+
+### 本轮方法论小结
+
+1. **运行时探针（临时 C# Node + 场景切换）是唯一的真相来源。**
+   本轮四个关键结论（Nil 的三种写法等价、绑定没有 Packed 数组、`Commit` 可用、
+   `Dictionary` 索引器抛异常）全都是靠一个临时 `VProbe : Node` 跑出来的，
+   静态阅读一条都得不出来。用完即删。
+2. **"日志没报错"是最弱的证据。** 空网格、静默失效的布尔、假报警的测试，
+   三者都不产生 ERROR。凡是"手工构造"的东西，都要有**非空/生效**的正面断言。
+3. **注释里的"因为编译不过所以不用"必须能复现。**
+   U1 的根因就是一句没验证过的注释，让坡道坏了一整轮。
+
+### U5. 【本轮唯一一次"我自己改坏了"】手性推理把对的改成错的
+
+U1 修完之后，我顺手"审查"了 `SlopeNormal` 的叉积，认定它有 bug：
+
+> "Godot 是左手系，`Vector3.Cross` 用右手法则，两者差一个负号，
+> 所以斜坡法线会朝下，会被背面剔除。"
+
+**推理听起来完全成立，结论完全错误。** 实测四个坡向：
+
+| 写法 | East | West | North | South |
+|---|---|---|---|---|
+| `(b-a)×(c-a)`（原代码）| Y=+0.88 ✓ | Y=+0.88 ✓ | Y=+0.88 ✓ | Y=+0.88 ✓ |
+| `(a-c)×(d-a)`（我"修"的）| Y=**-0.88** ✗ | Y=**-0.88** ✗ | Y=**-0.88** ✗ | Y=**-0.88** ✗ |
+
+**原代码四个坡向全部正确；我的"修复"让四个全部朝下。**
+
+参照面是什么：底面 `AddQuad(baseSW, baseSE, baseNE, baseNW)` 配**显式**法线
+`(0,-1,0)`，而 `(b-a)×(c-a)` 在它身上给 `(0,+1,0)` —— 正好差一个负号。
+也就是说**点序与叉积的手性是成对设计好的**，调用方排点序时已经按
+"外法线 = -(右手叉积)" 排过了。我看到的"符号不一致"是设计，不是笔误。
+
+**为什么推理会错**：`Vector3.Cross` 的实现就是右手法则的行列式展开，这一点没错；
+错在**我假设了"点序是按某种手性排的"**，而实际上点序是**跟着叉积的约定反着排的**。
+没有参照面，这两种解释在纸面上完全等价。
+
+**教训（比 U1 更重要）**：
+> **涉及手性/朝向/正负号的代码，必须拿一个"已知正确的面"做参照实测。**
+> 不能靠"因为是左手系所以……"这类推理下结论 ——
+> 那种推理**永远能自洽**，无论代码本来是对是错。
+
+**已把这段实测数据写进 `SlopeNormal` 的注释**，防止下一个人（包括我自己）再"修"一遍。
+这是本项目第二次因为"注释里的推断没验证"出问题（第一次是 U1 的 `SurfaceTool.Commit`）。
+
+### 本轮最终状态
+
+```
+[World] 地图几何构建完成: railyard_cut — 地面 3, 墙体 30 (含坡道 3), 可破坏掩体 6
+[Match][自检] 全部通过: 单位 14 / 机器人 13 / 控制器已建 / HUD 已喂 (血 100 甲 100 弹匣 29)
+[Match][自检] 事件链路: 7 项探针全通过
+[Smoke] 冒烟全部通过
+[Play] 结果: 全部通过 (14 项操作断言)   ← 连跑 3 次
+```
+
+`project.godot` 的 `run/main_scene` 已还原为 `res://scenes/main_menu.tscn`。
+所有临时探针（`src/VProbe.cs`、`src/WedgeProbe.cs`、`tests/SmokeTest/*probe*`）已删除。

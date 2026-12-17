@@ -115,7 +115,7 @@ namespace IronFlow.World
             root.AddChild(walls);
             root.AddChild(props);
 
-            int floorCount = 0, wallCount = 0, propCount = 0;
+            int floorCount = 0, wallCount = 0, propCount = 0, wedgeCount = 0, wedgeFailCount = 0;
 
             foreach (MapFloor f in map.Floors)
             {
@@ -138,11 +138,36 @@ namespace IronFlow.World
 
                 Node3D? n = BuildBox(b, mats);
                 if (n == null) continue;
+
+                // 坡道单独计数并单独校验网格非空。
+                //
+                // 为什么要专门盯它: 坡道的网格是手工拼的 (其余全是 BoxMesh 这类
+                // 图元), 一旦构建失败就会得到一个**空网格的 MeshInstance3D** ——
+                // 节点在树里、碰撞也在、计数也加, 但画面上什么都没有。
+                // 实测踩过: AddSurfaceFromArrays 那条路静默失败, 3 个坡道全部
+                // invisible, 而当时的日志只报"墙体 30", 根本看不出少了东西。
+                if (b.IsSlope)
+                {
+                    wedgeCount++;
+                    var mi = n.GetChildren().Count > 0
+                        ? n.GetChildren()[0] as MeshInstance3D
+                        : null;
+                    if (mi == null || mi.Mesh == null ||
+                        ((ArrayMesh)mi.Mesh).GetSurfaceCount() == 0)
+                    {
+                        wedgeFailCount++;
+                        GD.PrintErr($"[World] 坡道网格构建失败: {b.Id} (mat={b.Material})");
+                    }
+                }
+
                 walls.AddChild(n);
                 wallCount++;
             }
 
-            GD.Print($"[World] 地图几何构建完成: {map.Id} — 地面 {floorCount}, 墙体 {wallCount}, 可破坏掩体 {propCount}");
+            GD.Print($"[World] 地图几何构建完成: {map.Id} — 地面 {floorCount}, 墙体 {wallCount}" +
+                     $" (含坡道 {wedgeCount}), 可破坏掩体 {propCount}");
+            if (wedgeFailCount > 0)
+                GD.PrintErr($"[World] 警告: {wedgeFailCount}/{wedgeCount} 个坡道网格为空");
             return root;
         }
 
@@ -338,12 +363,31 @@ namespace IronFlow.World
         }
 
         /// <summary>
-        /// 用显式顶点数组建楔形网格: 底面 1 个 quad + 顶面斜坡 1 个 quad + 4 个侧面。
+        /// 用 <see cref="SurfaceTool"/> 建楔形网格: 底面 1 个 quad + 顶面斜坡 1 个 quad + 4 个侧面。
         ///
-        /// 为什么手工拼数组而不用 <c>SurfaceTool.Commit</c>: <c>Commit</c> 在 C# 绑定里有
-        /// 泛型/非泛型两种历史签名, 直接调用会因绑定版本不同而编译失败;
-        /// <see cref="ArrayMesh.AddSurfaceFromArrays"/> 的签名是明确且稳定的, 因此走这条路。
-        /// UV 按米生成, 保证坡面贴图不被拉伸。
+        /// <para><b>为什么不用 <c>ArrayMesh.AddSurfaceFromArrays</c></b>: 那条路在本项目的
+        /// Godot 4.8 mono 绑定下**必然失败**, 而且失败得很安静 —— 只打一行 ERROR 然后
+        /// 返回 0 个 surface, 网格是空的。已用运行时探针逐一排除:</para>
+        /// <list type="number">
+        /// <item><b>槽位数不是问题</b> —— 13 个槽填 <c>default(Variant)</c> 与
+        /// 填 <c>Variant.From&lt;GodotObject&gt;((GodotObject?)null)</c> 结果完全相同
+        /// (两者都是 <c>Variant.Type.Nil</c>, <c>Mesh.ArrayType.Max == 13</c>)。</item>
+        /// <item><b>数组元素类型不是问题</b> —— 非泛型 <c>Array</c> + <c>Variant.From</c>、
+        /// 非泛型 + 直接 <c>Add(Vector3)</c>、泛型 <c>Array&lt;Vector3&gt;</c>、
+        /// <c>Variant.From(Array&lt;Vector3&gt;)</c> 四种写法**全部**报
+        /// "Vertex array must be a PackedVector2Array or PackedVector3Array"。</item>
+        /// <item><b>根因是绑定里根本没有打包数组类型</b> —— 反射遍历 GodotSharp 程序集,
+        /// <c>Packed*</c> 开头的公开类型只有 <c>PackedDataContainer</c> /
+        /// <c>PackedDataContainerRef</c> / <c>PackedScene</c> 三个, 没有
+        /// <c>PackedVector3Array</c>。也就是说 C# 侧**无法构造** Godot 要的那种数组。</item>
+        /// </list>
+        ///
+        /// <para>结论: 这条路在 C# 里是死的, 必须走 <see cref="SurfaceTool"/>。
+        /// 旧注释说"Commit 会因绑定版本不同而编译失败"是**错的** ——
+        /// <c>Commit(ArrayMesh, uint)</c> 在绑定里存在且可用 (运行时实测 surfaces=1,
+        /// 12 个三角, UV/法线/PrimitiveType 全部正确)。那是没编译过就写下的推断。</para>
+        ///
+        /// <para>UV 按米生成, 保证坡面贴图不被拉伸。</para>
         /// </summary>
         /// <param name="corners">[北西, 北东, 南西, 南东] 四个局部顶点 (Y 已是各自高度)。</param>
         private static ArrayMesh BuildWedgeMesh(Vector3[] corners, float hx, float hz, MapMaterialDef def)
@@ -369,41 +413,22 @@ namespace IronFlow.World
             AddQuad(verts, norms, uvs, baseSE, baseNE, nE, sE, new Vector3(1f, 0f, 0f), tile);    // 东 (局部 +X)
 
             var mesh = new ArrayMesh();
-            // Godot 要求 arrays 是"长度 = Mesh.ArrayType.Max 的数组的数组", 缺项填 nil。
-            // 逐个 Add 而不是用泛型 AddRange: Vector2/Vector3 → Variant 有隐式转换,
-            // 这样不依赖 AddRange 的泛型约束, 任何绑定版本都能编译。
-            // 注意 Variant 是不可为 null 的值类型, 缺项必须显式构造成 Nil, 不能写 null。
-            var arrays = new Godot.Collections.Array();
-            arrays.Add(PackArray(verts));
-            arrays.Add(PackArray(norms));
-            arrays.Add(NilVariant);                                 // Tangent
-            arrays.Add(NilVariant);                                 // Color
-            arrays.Add(PackArray(uvs));                             // TexUV
-            arrays.Add(NilVariant);                                 // TexUV2
-            arrays.Add(NilVariant); arrays.Add(NilVariant); arrays.Add(NilVariant);   // Custom0..3
-            arrays.Add(NilVariant); arrays.Add(NilVariant);                     // Bones, Weights
-            arrays.Add(NilVariant);                                 // Index (非索引模式)
+            var tool = new SurfaceTool();
+            tool.Begin(Mesh.PrimitiveType.Triangles);
+            for (int i = 0; i < verts.Count; i++)
+            {
+                tool.SetNormal(norms[i]);
+                tool.SetUV(uvs[i]);
+                tool.AddVertex(verts[i]);
+            }
+            // 不重算法线: 上面每个面都显式给了平坦法线 (侧面/底面必须平坦, 斜坡用叉积算),
+            // GenerateNormals 会把它们平滑成圆角, 楔形的棱就没了。
+            tool.Commit(mesh);
 
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays,
-                new Godot.Collections.Array<Godot.Collections.Array>(),
-                new Godot.Collections.Dictionary(), 0);
+            if (mesh.GetSurfaceCount() == 0)
+                GD.PrintErr($"[World] 楔形网格构建失败: {def.Id} —— 检查 SurfaceTool 路径是否还能用");
+
             return mesh;
-        }
-
-        /// <summary>
-        /// Godot 的"空值"Variant。Variant 在 C# 绑定里是不可为 null 的值类型,
-        /// 而 <c>ArrayMesh.AddSurfaceFromArrays</c> 要求缺项槽位存在且为 nil, 因此用它填充。
-        /// </summary>
-        private static readonly Variant NilVariant = Variant.From<GodotObject>((GodotObject?)null);
-
-        /// <summary>把顶点/法线/UV 列表逐项装箱成 Godot 的 <see cref="Godot.Collections.Array"/>。</summary>
-        private static Godot.Collections.Array PackArray<T>(System.Collections.Generic.IList<T> list)
-        {
-            var a = new Godot.Collections.Array();
-            // 逐项装箱: T (Vector2/Vector3) 经 Variant.From 泛型重载转成 Variant,
-            // 不依赖某个具体类型的隐式转换, 任何绑定版本都能编译。
-            for (int i = 0; i < list.Count; i++) a.Add(Variant.From(list[i]));
-            return a;
         }
 
         /// <summary>
@@ -426,14 +451,39 @@ namespace IronFlow.World
             verts.Add(d); norms.Add(normal); uvs.Add(new Vector2(0f, vSpan));
         }
 
-        /// <summary>由三个点求斜坡法线 (叉积), 退化时退回 +Y。</summary>
+        /// <summary>
+        /// 由四个角点求斜坡法线。
+        ///
+        /// <para><b>手性看着是"反的"，但那是配套设计，不是笔误 —— 不要"修"它。</b></para>
+        ///
+        /// <para>Godot 是左手系，而 <c>(b-a)×(c-a)</c> 用的是右手法则，两者差一个负号。
+        /// 调用方排点序时已经按"外法线 = -(右手叉积)"排好了。四个坡向实测:</para>
+        /// <list type="bullet">
+        /// <item>East  → <c>(-0.47, +0.88, 0)</c>，Y &gt; 0 ✓</item>
+        /// <item>West  → <c>(+0.47, +0.88, 0)</c>，Y &gt; 0 ✓</item>
+        /// <item>North → <c>(0, +0.88, +0.47)</c>，Y &gt; 0 ✓</item>
+        /// <item>South → <c>(0, +0.88, -0.47)</c>，Y &gt; 0 ✓</item>
+        /// </list>
+        /// <para>X/Z 分量各自指向下坡方向，符合预期（坡面朝上并朝低侧倾斜）。</para>
+        ///
+        /// <para><b>参照面</b>: 底面 <c>AddQuad(baseSW, baseSE, baseNE, baseNW)</c>
+        /// 配显式法线 <c>(0,-1,0)</c>，而 <c>(b-a)×(c-a)</c> 在它身上给 <c>(0,+1,0)</c>
+        /// —— 正好差一个负号。这说明点序与叉积的手性是**成对设计**的。</para>
+        ///
+        /// <para>我曾把它改成 <c>(a-c)×(d-a)</c>，理由是"左手系所以叉积反号"，
+        /// 实测那个写法让**四个坡向全部 Y &lt; 0**，把本来对的改成了错的。
+        /// 教训: 涉及手性的代码，**必须拿一个已知正确的面做参照实测**，
+        /// 不能靠"左手系所以……"这类推理下结论。</para>
+        /// </summary>
         private static Vector3 SlopeNormal(Vector3 a, Vector3 b, Vector3 c, Vector3 d)
         {
             Vector3 n = (b - a).Cross(c - a);
             if (n.LengthSquared() < 1e-8f)
             {
+                // 退化四边形 (两点重合) 时换一组点再试
                 n = (c - a).Cross(d - a);
             }
+
             return n.LengthSquared() < 1e-8f ? Vector3.Up : n.Normalized();
         }
 

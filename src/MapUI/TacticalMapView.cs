@@ -60,7 +60,7 @@ namespace IronFlow.MapUI
         private bool _naming;
         private List<LegendEntry>? _legend;
 
-        private float _fovDeg = 130f;
+        private float _fovDeg = 78f;
 
         // ------------------------------------------------------------------
         //  公开状态
@@ -183,10 +183,15 @@ namespace IronFlow.MapUI
             QueueRedraw();
         }
 
+        /// <summary>
+        /// 玩家视野角 (取 <c>PlayerConfig.Fov</c>, 默认 78°), 用于画大地图上的视野扇形。
+        /// 不是 <c>BotConfig.FovDeg</c> —— 那个 130° 是机器人的感知角, 与玩家相机视野无关。
+        /// 与 RadarView.ResolveFovDeg 保持同源, 保证小地图和大地图的扇形一致。
+        /// </summary>
         private static float ResolveFovDeg()
         {
             GameConfig? cfg = GameConfig.Current;
-            return cfg != null ? cfg.Player.FovDeg : 130f;
+            return cfg != null ? cfg.Player.Fov : 78f;
         }
 
         // ------------------------------------------------------------------
@@ -577,7 +582,9 @@ namespace IronFlow.MapUI
         }
 
         /// <summary>鼠标在画布上的位置。</summary>
-        private Vector2 MouseCanvas => GetViewport().GetMousePosition();
+        // internal 而不是 private: TacticalInput 是独立文件里的普通类 (不是嵌套类),
+        // 它需要读这个坐标换算入口。private 会让它 CS0122。
+        internal Vector2 MouseCanvas => GetViewport().GetMousePosition();
 
         /// <summary>图例高度估算 (行数 × 行高 + 内边距)。</summary>
         private float LegendHeight()

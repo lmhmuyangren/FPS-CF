@@ -63,7 +63,7 @@ namespace IronFlow.MapUI
         private bool _smoothYawInit;
 
         private Team _observerTeam = Team.None;
-        private float _fovDeg = 130f;
+        private float _fovDeg = 78f;
 
         private const string ZoomInAction = "radar_zoom_in";
         private const string ZoomOutAction = "radar_zoom_out";
@@ -112,29 +112,134 @@ namespace IronFlow.MapUI
         /// </summary>
         public void Attach(RuntimeState state, MapData map, MapMarkerStore markers)
         {
+            // 换数据源时先退订旧的, 否则同一个雷达被 Attach 两次会双倍订阅
+            UnsubscribeSound();
+
             _state = state;
             _map = map;
             _markers = markers;
+
+            // 订阅枪声/脚步声 → 雷达声音波纹。
+            //
+            // **必须在这里订阅, 不能在 _Ready 里**: 宿主的顺序是
+            //   radarHost.AddChild(radar)   → 触发 _Ready, 此时 _markers 还是 null
+            //   radar.Attach(state, map, markers)  → _markers 才有值
+            // 在 _Ready 里订阅的话, 事件到达时 _markers 为 null, AddWorldPing 直接 return,
+            // 波纹一条都画不出来 (装配自检的枪声探针就是这么抓到这个问题的)。
+            SubscribeSound();
 
             _zoomMeters = Mathf.Clamp(DefaultZoomMeters, MinZoomMeters, MaxZoomMeters);
             _smoothYawInit = false;
             QueueRedraw();
         }
 
+        /// <summary>订阅声音事件 (幂等)。</summary>
+        private void SubscribeSound()
+        {
+            var session = Game.GameSession.Instance;
+            if (session == null || _soundSubscribed) return;
+
+            session.Bus.Gunshot += OnGunshot;
+            session.Bus.Footstep += OnFootstep;
+            _soundSubscribed = true;
+        }
+
+        /// <summary>退订声音事件。</summary>
+        private void UnsubscribeSound()
+        {
+            if (!_soundSubscribed) return;
+
+            var session = Game.GameSession.Instance;
+            if (session != null)
+            {
+                session.Bus.Gunshot -= OnGunshot;
+                session.Bus.Footstep -= OnFootstep;
+            }
+            _soundSubscribed = false;
+        }
+
+        public override void _ExitTree()
+        {
+            // 必须退订: EventBus 由 GameSession 持有, 是长生命周期对象。
+            // 不退订的话切换场景后旧雷达仍会往已释放的 MapMarkerStore 里写。
+            UnsubscribeSound();
+            base._ExitTree();
+        }
+
+        /// <summary>是否已订阅声音事件 (避免重复订阅)。</summary>
+        private bool _soundSubscribed;
+
+        /// <summary>视野角是否已从配置解析过。配置一局内不变, 只解析一次。</summary>
+        private bool _fovResolved;
+
+        /// <summary>枪声 → 雷达声音波纹。</summary>
+        private void OnGunshot(Game.GunshotEvent e) => AddWorldPing(e.Position, IntelSource.Gunshot);
+
+        /// <summary>脚步声 → 雷达声音波纹。</summary>
+        private void OnFootstep(Game.FootstepEvent e) => AddWorldPing(e.Position, IntelSource.Footstep);
+
+        /// <summary>把世界坐标的声音转成俯视坐标后加进标点仓库。</summary>
+        private void AddWorldPing(Vector3 worldPos, IntelSource src)
+        {
+            if (_markers == null) return;
+
+            Vector2 td = MapData.WorldToTopDown(worldPos);
+            _markers.AddSoundPing(td, MapMarkerStore.SystemSeconds(), src,
+                MapMarkerStore.DefaultHearRadius(src));
+        }
+
         public override void _Process(double delta)
         {
             if (_state == null || _map == null) return;
 
-            _markers?.Tick(MapMarkerStore.SystemSeconds());
-            _fovDeg = ResolveFovDeg();
-            _observerTeam = LocalTeam();
+            // 逻辑侧打点。**放在 _Process 而不是 _Draw**:
+            // headless 用的是 dummy 渲染器, _Draw 里的绘制调用会被直接丢弃,
+            // 在那里打点永远测不到东西 (实测: 分项报告恒为"无分项数据")。
+            // _Process 在 headless 下照常执行, 所以逻辑开销测得到。
+            using (IronFlow.Perf.PerfTimer.Begin("Radar.逻辑"))
+            {
+                _markers?.Tick(MapMarkerStore.SystemSeconds());
 
-            // 缩放键: 只在雷达可见且未打开大地图时响应
-            if (Input.IsActionJustPressed(ZoomInAction)) ZoomMeters = _zoomMeters * 0.85f;
-            if (Input.IsActionJustPressed(ZoomOutAction)) ZoomMeters = _zoomMeters / 0.85f;
+                // 视野角来自配置, **配置一局内不会变** —— 只在没解析过时读一次。
+                // 之前每帧都去摸 GameConfig.Current 再取字段, 纯属浪费。
+                if (!_fovResolved)
+                {
+                    _fovDeg = ResolveFovDeg();
+                    _fovResolved = true;
+                }
 
-            UpdateRotation(delta);
-            QueueRedraw();
+                _observerTeam = LocalTeam();
+
+                // 缩放键: 只在雷达可见且未打开大地图时响应
+                bool zoomed = false;
+                if (Input.IsActionJustPressed(ZoomInAction)) { ZoomMeters = _zoomMeters * 0.85f; zoomed = true; }
+                if (Input.IsActionJustPressed(ZoomOutAction)) { ZoomMeters = _zoomMeters / 0.85f; zoomed = true; }
+
+                // 旋转变化量: UpdateRotation 返回它, 为 0 说明姿态没动
+                float yawDelta = UpdateRotation(delta);
+
+                // ---- 脏标记: 只在真有变化时才请求重绘 ----
+                //
+                // 【修正一个错误认知】原先以为"静态层可以跨帧缓存" (§K2 的建议)。
+                // 实测下来**不成立**: 静态层的投影中心 = 玩家位置, 玩家每帧都在动,
+                // 所以投影每帧都变, 静态层的内容每帧都不一样 —— 没有可缓存的东西。
+                // 真正能做的是"**玩家没动时不重绘**", 也就是这里的脏标记。
+                //
+                // 判据 (任一条成立就重绘):
+                //   缩放变了 / 姿态转了 / 有声波纹还活着 / 有进行中的目标物操作
+                // 都不成立时跳过 —— 静止站着且无事件时, 雷达本来就是同一帧画面。
+                //
+                // 注意: 实测机器人会持续开火/移动, 波纹几乎恒 > 0, 所以这个优化
+                // 在"有交火"时对局里收益有限; 它的价值在**静止观察期**和
+                // **单人无敌人场景** (那些帧本来就是白烧的)。
+                bool hasLivePings = _markers != null && _markers.Pings.Count > 0;
+                bool hasObjective = _state.Local != null &&
+                                    (_state.Local.PerformingObjective ||
+                                     _state.Bomb != null && _state.Bomb.DefuseProgress01 > 0f);
+
+                if (zoomed || yawDelta > 0.0005f || hasLivePings || hasObjective)
+                    QueueRedraw();
+            }
         }
 
         private Team LocalTeam()
@@ -144,25 +249,34 @@ namespace IronFlow.MapUI
         }
 
         /// <summary>
-        /// 从全局配置读 fov_deg。配置未加载时用 130 (与 config_global.yaml 的默认值一致),
-        /// 保证雷达视锥宽度与真实视野同步。
+        /// 从全局配置读玩家视野角, 供 <c>DrawLocalPlayer</c> 画雷达上的视野扇形。
+        ///
+        /// 注意取的是 <c>PlayerConfig.Fov</c> (默认 78°) 而**不是** <c>BotConfig.FovDeg</c>
+        /// (默认 130°): 雷达扇形表示的是"玩家此刻能看见多大范围", 所以必须跟相机 FOV 一致。
+        /// 早前这里误写成 cfg.Player.FovDeg —— PlayerConfig 根本没有该字段, 编译期就报错;
+        /// 就算能编过, 语义也是错的 (130° 的扇形会假装玩家能看见身后 130°)。
+        /// 配置未加载时退回 78f, 与 PlayerConfig.Fov 的默认值保持一致。
         /// </summary>
         private static float ResolveFovDeg()
         {
             GameConfig? cfg = GameConfig.Current;
-            return cfg != null ? cfg.Player.FovDeg : 130f;
+            return cfg != null ? cfg.Player.Fov : 78f;
         }
 
-        private void UpdateRotation(double delta)
+        /// <summary>
+        /// 推进旋转平滑。返回**本帧实际转过的角度** (弧度绝对值),
+        /// 供 _Process 的脏标记判断"姿态是否变了" —— 为 0 就不用重绘。
+        /// </summary>
+        private float UpdateRotation(double delta)
         {
             if (!_rotateWithPlayer)
             {
                 _smoothYawInit = false;
-                return;
+                return 0f;
             }
 
             UnitIntel? local = _state?.Local;
-            if (local == null) { _smoothYawInit = false; return; }
+            if (local == null) { _smoothYawInit = false; return 0f; }
 
             // 旋转模式下"玩家永远朝上" ⇒ 整张图要绕玩家转 -Yaw。
             // 用角度最短路径插值, 否则跨过 ±PI 时会整圈甩动。
@@ -171,13 +285,30 @@ namespace IronFlow.MapUI
             {
                 _smoothYaw = target;
                 _smoothYawInit = true;
-                return;
+                return Mathf.Abs(target);   // 首次对齐: 转过 |target| 这么多
             }
 
-            float diff = Mathf.Wrap(target - _smoothYaw + MathHelper.Pi, MathHelper.Tau) - MathHelper.Pi;
+            // 角度最短路径: 先把差值折算到 [-PI, PI)。
+            // 不用 Mathf.Wrap —— 它的重载解析在 float 实参上不稳 (报 CS1501 "没有采用
+            // 2 个参数的重载"), 而这里的折算自己写更直白也更便宜:
+            //   1) a - 2PI * floor(a / 2PI)  把 a 折到 [0, 2PI)
+            //   2) 再减 2PI                  折到 [-2PI, 0)
+            //   3) > 0 则减 2PI              最终落到 [-PI, PI)
+            float a = target - _smoothYaw;
+            a -= Mathf.Tau * Mathf.Floor(a / Mathf.Tau);
+            a -= Mathf.Tau;
+            float diff = a > 0f ? a - Mathf.Tau : a;
+
             float t = 1f - Mathf.Exp(-(float)delta * 14f);   // 帧率无关的指数平滑
-            _smoothYaw += diff * t;
-            _smoothYaw = Mathf.Wrap(_smoothYaw, -MathHelper.Pi, MathHelper.Pi);
+            float applied = diff * t;
+            _smoothYaw += applied;
+
+            // 把 _smoothYaw 也收进 [-PI, PI), 避免长时间运行后数值无限增大
+            _smoothYaw -= Mathf.Tau * Mathf.Floor((_smoothYaw + Mathf.Pi) / Mathf.Tau);
+            _smoothYaw -= Mathf.Pi;
+            if (_smoothYaw < -Mathf.Pi) _smoothYaw += Mathf.Tau;
+
+            return Mathf.Abs(applied);
         }
 
         // ------------------------------------------------------------------
@@ -208,14 +339,25 @@ namespace IronFlow.MapUI
             // 既省绘制又不会让内容溢出到边框外 —— 边框本身就是不透明底板上的圆盘。
             Rect2 view = VisibleTopDownRect(frame, p);
 
-            MapTheme.DrawGrid(this, p, _map.Bounds, _map.GridCell > 0f ? _map.GridCell : 4f);
-            MapDrawLayers.DrawFloors(this, p, _map, view);
-            MapDrawLayers.DrawWalls(this, p, _map, view);
-            MapTheme.DrawBoundary(this, p, _map.Bounds, 1.6f);
+            // ---- 静态层 (网格/地面/墙体/边界/POI/出生区) ----
+            // 这几层的内容**只取决于地图数据与投影**, 与玩家状态无关, 却每帧全量重画
+            // (_Process 每帧 QueueRedraw)。用 PerfTimer 打点量化它的占比 ——
+            // "觉得慢"没有用, 要有数字才知道该不该做静态层缓存 (§K2 / §17 的 45 FPS 目标)。
+            using (IronFlow.Perf.PerfTimer.Begin("Radar.静态层"))
+            {
+                MapTheme.DrawGrid(this, p, _map.Bounds, _map.GridCell > 0f ? _map.GridCell : 4f);
+                MapDrawLayers.DrawFloors(this, p, _map, view);
+                MapDrawLayers.DrawWalls(this, p, _map, view);
+                MapTheme.DrawBoundary(this, p, _map.Bounds, 1.6f);
 
-            // 小窗口只画包点/出生区, 否则字母会挤成一团
-            MapDrawLayers.DrawPois(this, p, _map, MapTheme.FontSizeMedium, onlyKeySites: true);
-            MapDrawLayers.DrawSpawnZones(this, p, _map);
+                // 小窗口只画包点/出生区, 否则字母会挤成一团
+                MapDrawLayers.DrawPois(this, p, _map, MapTheme.FontSizeMedium, onlyKeySites: true);
+                MapDrawLayers.DrawSpawnZones(this, p, _map);
+            }
+
+            // ---- 动态层 (敌情/波纹/本地玩家/标点) ----
+            using (IronFlow.Perf.PerfTimer.Begin("Radar.动态层"))
+            {
 
             if (_state != null)
             {
@@ -233,6 +375,8 @@ namespace IronFlow.MapUI
 
                 MapDrawLayers.DrawMarkers(this, p, _markers);
             }
+
+            }   // ← Radar.动态层 打点结束
 
             DrawBezel(frame);
             DrawModeBadge(frame);
@@ -303,7 +447,7 @@ namespace IronFlow.MapUI
             var pts = new Vector2[segments + 1];
             for (int i = 0; i <= segments; i++)
             {
-                float a = MathHelper.Tau * (i / (float)segments);
+                float a = Mathf.Tau * (i / (float)segments);
                 pts[i] = center + new Vector2(MathF.Cos(a), MathF.Sin(a)) * r;
             }
             DrawPolyline(pts, MapTheme.WithAlpha(MapTheme.BoundaryColor, 0.7f), 2f);

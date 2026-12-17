@@ -221,8 +221,16 @@ namespace IronFlow.MapUI
                     if (v.VariantType == Variant.Type.Dictionary)
                     {
                         var root = (Godot.Collections.Dictionary)v;
-                        ReadMaterials(MapLoader.DictOf(root["materials"]));
-                        ReadPoiKinds(MapLoader.DictOf(root["poi_kinds"]));
+
+                        // 用 ValueOf 而不是 root["materials"] —— 缺键时 Dictionary 会抛
+                        // KeyNotFoundException, 而下面的 catch 会把它上报成"整张表解析失败",
+                        // 于是**只少了 poi_kinds 也会连带把 materials 一起丢掉**。
+                        // 两个段彼此独立, 缺一个不该影响另一个。
+                        ReadMaterials(MapLoader.DictOf(MapLoader.ValueOf(root, "materials")));
+                        ReadPoiKinds(MapLoader.DictOf(MapLoader.ValueOf(root, "poi_kinds")));
+
+                        if (_materials.Count == 0 && _poiKinds.Count == 0)
+                            GD.PushWarning("[MapUI] materials.yaml 里既没有 materials 也没有 poi_kinds 段。");
                     }
                     else
                     {
@@ -254,13 +262,19 @@ namespace IronFlow.MapUI
                 string id = key.AsString();
                 var d = MapLoader.DictOf(root[key]);
                 if (d == null) continue;
+
+                // 同 ReadPoiKinds: 一律走 ValueOf, 不直接下标 —— 缺键是"用默认值",
+                // 不是"整张表作废"。ramp / platform 就没有 color_edge 之外的可选键,
+                // 而将来任何一张材质表少写一个字段都不该让 3D 与雷达一起降级成灰色。
                 _materials[id] = new MaterialLook
                 {
                     Id = id,
                     Label = MapLoader.StrOf(d, "label", id),
                     Kind = MapLoader.StrOf(d, "kind", "wall"),
-                    Fill = ReadColor(MapLoader.ArrayOf(d["color"]), new Color(0.35f, 0.36f, 0.40f, 1f)),
-                    Edge = ReadColor(MapLoader.ArrayOf(d["color_edge"]), new Color(0.55f, 0.58f, 0.64f, 1f)),
+                    Fill = ReadColor(MapLoader.ArrayOf(MapLoader.ValueOf(d, "color")),
+                        new Color(0.35f, 0.36f, 0.40f, 1f)),
+                    Edge = ReadColor(MapLoader.ArrayOf(MapLoader.ValueOf(d, "color_edge")),
+                        new Color(0.55f, 0.58f, 0.64f, 1f)),
                 };
                 if (_matOrderSeen.Add(id)) _matOrder.Add(id);
             }
@@ -274,17 +288,49 @@ namespace IronFlow.MapUI
                 string id = key.AsString();
                 var d = MapLoader.DictOf(root[key]);
                 if (d == null) continue;
+
+                // 每一项都走 MapLoader 的"取不到就给默认值"辅助方法, **不要直接下标**。
+                //
+                // 之前写的是 ArrayOf(d["color"]) / ArrayOf(d["safe_zone"]), 两个坑:
+                // 1) 直接下标 d["key"] 在 Godot 的 Dictionary 上是**抛 KeyNotFoundException**,
+                //    不是返回 null —— 于是整个 poi_kinds 解析炸掉, 被上层 catch 吞成
+                //    "materials.yaml 解析失败, 使用默认配色", 而那张表其实绝大部分是好的。
+                //    choke / sniper_nest / mid / route 这四项没有 safe_zone 键, 就踩在这里。
+                // 2) safe_zone / bomb_site 在 YAML 里是**标量布尔**, 不是数组;
+                //    就算键存在, ArrayOf 也会拿到 null, 于是 SafeZone 永远是 false ——
+                //    雷区/安全区的标记会静默失效。
+                //
+                // 正确写法: NumOf / StrOf 负责标量, ArrayOf 只喂真正是数组的 color。
                 _poiKinds[id] = new PoiLook
                 {
                     Id = id,
                     Label = MapLoader.StrOf(d, "label", id),
                     Short = MapLoader.StrOf(d, "short", ""),
                     Icon = MapLoader.StrOf(d, "icon", ""),
-                    Color = ReadColor(MapLoader.ArrayOf(d["color"]), new Color(0.70f, 0.72f, 0.78f, 1f)),
-                    SafeZone = ReadBool(MapLoader.ArrayOf(d["safe_zone"]), false),
-                    BombSite = ReadBool(MapLoader.ArrayOf(d["bomb_site"]), false),
+                    Color = ReadColor(MapLoader.ArrayOf(MapLoader.ValueOf(d, "color")),
+                        new Color(0.70f, 0.72f, 0.78f, 1f)),
+                    SafeZone = BoolOf(d, "safe_zone"),
+                    BombSite = BoolOf(d, "bomb_site"),
                 };
             }
+        }
+
+        /// <summary>
+        /// 从字典里读一个标量布尔。YAML 的 true/false 会经 YamlToJson 变成 Variant 的 Bool,
+        /// 但写成 1/0 或 "true" 的表也得能认 —— 所以 Bool / Int / Float / String 都试。
+        /// </summary>
+        private static bool BoolOf(Godot.Collections.Dictionary d, string key)
+        {
+            Variant v = MapLoader.ValueOf(d, key);
+            if (v.VariantType == Variant.Type.Nil) return false;
+            return v.VariantType switch
+            {
+                Variant.Type.Bool => v.AsBool(),
+                Variant.Type.Int => v.AsInt32() != 0,
+                Variant.Type.Float => !Mathf.IsZeroApprox(v.AsDouble()),
+                Variant.Type.String => v.AsString().ToLowerInvariant() is "true" or "yes" or "1",
+                _ => false,
+            };
         }
 
         private static Color ReadColor(Godot.Collections.Array? a, Color def)
@@ -297,19 +343,9 @@ namespace IronFlow.MapUI
             return new Color(r, g, b, al);
         }
 
-        // MapLoader 没有暴露 BoolOf, 这里就地从 Variant 判定, 不新增第二套解析路径。
-        private static bool ReadBool(Godot.Collections.Array? a, bool def)
-        {
-            if (a == null || a.Count == 0) return def;
-            Variant v = a[0];
-            return v.VariantType switch
-            {
-                Variant.Type.Bool => v.AsBool(),
-                Variant.Type.Int => v.AsInt32() != 0,
-                Variant.Type.Float => !Mathf.IsZeroApprox(v.AsDouble()),
-                _ => def,
-            };
-        }
+        // 旧的 ReadBool(Array?) 已删除: 它按"布尔藏在数组里"的假设写的,
+        // 而 YAML 里 safe_zone/bomb_site 是标量, 于是永远返回默认值。
+        // 现在的 BoolOf(Dictionary, key) 直接从标量判, 见上方。
 
         // 兜底表: 只有 data/materials.yaml 完全读不到时才会用到, 键集合与该文件一致,
         // 保证图例/墙体在缺表情况下仍然可读 (但配色是降级的)。
@@ -779,9 +815,11 @@ namespace IronFlow.MapUI
             float textW = 0f;
             foreach (var e in entries)
             {
-                if (e.IsHeader) { textW = MathF.Max(textW, MeasureText(ci, e.Label, (float)fontSize)); continue; }
+                // MeasureText 返回 Vector2, 这里只关心宽度 —— 必须取 .X,
+                // 直接把 Vector2 喂给 MathF.Max 会 CS1503。
+                if (e.IsHeader) { textW = MathF.Max(textW, MeasureText(ci, e.Label, (float)fontSize).X); continue; }
                 string line = e.Hint.Length > 0 ? e.Label + "  ·  " + e.Hint : e.Label;
-                textW = MathF.Max(textW, MeasureText(ci, line, (float)fontSize));
+                textW = MathF.Max(textW, MeasureText(ci, line, (float)fontSize).X);
             }
 
             float w = swatch + gap + textW + padding * 2f;

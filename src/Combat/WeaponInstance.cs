@@ -250,6 +250,14 @@ namespace IronFlow.Combat
 
             ApplyHit(hit, d);
 
+            // ---- 跨模块事件发布 ----
+            // 这两个事件之前**全仓库零发布**, 导致一整批功能断链:
+            //   WeaponFiredEvent → 枪声情报 (IntelSource.Gunshot)、曳光同步、后坐同步
+            //   HitEvent         → 命中标记、命中确认音
+            // 订阅方: BotPerception (声音情报)、AudioBus (音效)、雷达 (声音波纹)。
+            // 发布点放在这里而不是别处, 是因为"真的打出去一发"只有这里知道。
+            PublishFireEvents(origin, dir, hit, d);
+
             // ---- 后坐力 / 散布 ----
             Recoil.OnShot(d);
             AddSpreadPerShot(d);
@@ -272,6 +280,59 @@ namespace IronFlow.Combat
 
             Fired?.Invoke(this, hit);
             return true;
+        }
+
+        /// <summary>
+        /// 发布开火与命中事件。
+        ///
+        /// <para>这两个事件之前**全仓库零发布**, 一批功能因此断链:
+        /// <list type="bullet">
+        /// <item><see cref="Game.WeaponFiredEvent"/> → 枪声情报 (IntelSource.Gunshot)、
+        ///       雷达声音波纹、枪声方位音频、曳光/后坐同步</item>
+        /// <item><see cref="Game.HitEvent"/> → 命中标记、命中确认音</item>
+        /// </list></para>
+        ///
+        /// <para>枪声半径按 config 的 hear_range 兜底 34m (与 BotPerception.GunshotDefaultRadius
+        /// 一致), 这样"听见枪声"的范围和机器人的听觉范围是同一个数。</para>
+        ///
+        /// <para>GameSession 缺失时静默跳过 —— 事件是**通知**, 不是主流程,
+        /// 不能因为没人听就把开火搞失败。</para>
+        /// </summary>
+        private void PublishFireEvents(Vector3 origin, Vector3 dir, HitResult hit, WeaponDef d)
+        {
+            var session = Game.GameSession.Instance;
+            if (session == null) return;
+
+            var team = Body != null ? Body.Team : OwnerTeam;
+            float loudness = Mathf.Clamp(1f - (hit.Distance / 120f), 0.15f, 1f);
+
+            session.Bus.Publish(new Game.WeaponFiredEvent
+            {
+                AttackerUnitId = OwnerUnitId,
+                AttackerTeam = team,
+                WeaponId = d.Id,
+                Origin = origin,
+                Direction = dir,
+                Distance = hit.Distance,
+            });
+
+            // 枪声情报: 让所有队伍里够近、穿墙后仍可闻的观察者收到
+            AI.BotPerception.ReportGunshot(origin, AI.BotPerception.GunshotDefaultRadius, team, OwnerUnitId);
+
+            // 命中确认 (只在本局真的打中人时发)
+            if (hit.Hit && hit.TargetUnitId >= 0)
+            {
+                session.Bus.Publish(new Game.HitEvent
+                {
+                    AttackerUnitId = OwnerUnitId,
+                    VictimUnitId = hit.TargetUnitId,
+                    Bone = hit.Bone,
+                    Damage = hit.RawDamage,
+                    Headshot = hit.Bone == HitBone.Head,
+                    Killed = false,     // 致死由 UnitBody.Died 那条链负责, 这里不猜
+                    Distance = hit.Distance,
+                });
+            }
         }
 
         private void ApplyHit(HitResult hit, WeaponDef d)

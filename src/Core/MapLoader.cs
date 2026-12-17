@@ -187,18 +187,56 @@ namespace IronFlow.Core
             var sb = new System.Text.StringBuilder(yaml.Length * 2);
             var lines = new List<(int indent, string text)>();
 
+            // 保留原始行号: 下面用行号递增来记录每条有效行, 解析失败时能报出
+            // "第几行" —— Godot 的 Json.ParseString 只说 "Error at line 0",
+            // 不带任何位置信息, 没有这个的话排查 YAML 语法问题几乎无从下手。
+            int sourceLine = 0;
             foreach (var raw in yaml.Replace("\r\n", "\n").Replace("\t", "  ").Split('\n'))
             {
+                sourceLine++;
                 string line = StripComment(raw);
                 if (line.Trim().Length == 0) continue;
                 int indent = 0;
                 while (indent < line.Length && line[indent] == ' ') indent++;
-                lines.Add((indent, line.TrimEnd()));
+
+                // text 必须是 **去掉前导缩进** 的内容: 缩进已经单独记在 indent 里了。
+                //
+                // 这里原先写的是 line.TrimEnd() —— 只去尾部空白, 前导空格留在 text 里。
+                // 后果是 ParseBlock 里所有基于文本的判断全部失效:
+                //   isSeq   = text.StartsWith("- ")        → 序列行带缩进, 永远 False
+                //   IsSeqLine(text) 同上                    → while 循环一次都不进
+                //   FindKeyColon("- {dist: 22, mult: 1.0}") → 在 '{' 后面找到冒号,
+                //              于是整行被当成 "键: 值", 值又被拆成空片段
+                // 最终 - {dist: 22, mult: 1.0} 这类"内联映射的序列项"被解析成 {},
+                // 多行拼出 {,,} —— 非法 JSON, 整个 weapons.yaml 加载失败。
+                lines.Add((indent, line.Trim()));
             }
 
             int i = 0;
             ParseBlock(lines, ref i, 0, sb);
-            return sb.ToString();
+            string json = sb.ToString();
+
+            // 自检: 生成的 JSON 必须能被解析。解析不了就**整份写到文件**,
+            // 因为 Godot 的报错不带位置, 只能靠肉眼看全文找断裂点。
+            Variant probe = Json.ParseString(json);
+            if (probe.VariantType == Variant.Type.Nil)
+            {
+                try
+                {
+                    string dumpPath = System.IO.Path.Combine(
+                        System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", ".."),
+                        "yaml_parse_failed.json");
+                    System.IO.File.WriteAllText(dumpPath, json);
+                    GD.PrintErr($"[Yaml] 生成的 JSON 无法解析, 全文已写到: {dumpPath} " +
+                                $"(共 {json.Length} 字符)");
+                }
+                catch (System.Exception e)
+                {
+                    GD.PrintErr($"[Yaml] 生成的 JSON 无法解析, 且转储失败: {e.Message}");
+                }
+            }
+
+            return json;
         }
 
         private static string StripComment(string s)
@@ -221,6 +259,7 @@ namespace IronFlow.Core
             if (i >= lines.Count) return;
             bool isSeq = lines[i].text.StartsWith("- ", StringComparison.Ordinal)
                          || lines[i].text == "-";
+
 
             if (isSeq)
             {
@@ -339,26 +378,33 @@ namespace IronFlow.Core
 
         private static string NormalizeArray(string s)
         {
-            // 把 "- [a,b]" 序列中的连续项拼成合法 JSON 数组: 去掉换行/多余空格, 保证逗号分隔
-            s = s.Replace('\n', ' ');
-            var sb = new System.Text.StringBuilder();
-            bool inStr = false;
-            char quote = '"';
-            for (int i = 0; i < s.Length; i++)
+            // 把 "- [a,b]" / "[a, b]" 这类行内数组变成合法 JSON。
+            //
+            // 关键: **每一项都要过一遍 InlineToValue**, 不能只做引号归一化。
+            // 原先只把单引号换成双引号、压掉多余空格, 于是裸词原样进 JSON:
+            //   supported_modes: [team_deathmatch, demolition]
+            //   → [team_deathmatch, demolition]   ← 非法, Godot 报
+            //     "Expected 'true', 'false', or 'null', got 'team'"
+            // 逐项规范化后才会变成 ["team_deathmatch","demolition"]。
+            s = s.Replace('\n', ' ').Trim();
+            if (!s.StartsWith("[")) return s;
+
+            // 去掉最外层的 [ ]
+            string inner = s.Substring(1, s.Length - 2);
+
+            var parts = SplitTopLevel(inner);
+            var sb = new System.Text.StringBuilder("[");
+            bool first = true;
+            foreach (var p in parts)
             {
-                char c = s[i];
-                if (inStr)
-                {
-                    sb.Append(c);
-                    if (c == quote) inStr = false;
-                    continue;
-                }
-                if (c == '"' || c == '\'') { inStr = true; quote = c; sb.Append('"'); continue; }
-                sb.Append(c);
+                string item = p.Trim();
+                if (item.Length == 0) continue;      // 尾随逗号 / 空项
+                if (!first) sb.Append(',');
+                first = false;
+                sb.Append(InlineToValue(item));
             }
-            string outS = sb.ToString();
-            while (outS.Contains("  ")) outS = outS.Replace("  ", " ");
-            return outS.Trim();
+            sb.Append(']');
+            return sb.ToString();
         }
 
         private static string InlineToValue(string s)
@@ -389,6 +435,8 @@ namespace IronFlow.Core
             string inner = s.Substring(1, s.Length - 2);
 
             var parts = SplitTopLevel(inner);
+
+
             var sb = new System.Text.StringBuilder("{");
             bool first = true;
             foreach (var p in parts)
@@ -563,6 +611,22 @@ namespace IronFlow.Core
             => parent != null && parent.ContainsKey(key) ? Array((Variant)parent[key]) : null;
         internal static string StrOf(Godot.Collections.Dictionary d, string k, string def) => Str(d, k, def);
         internal static double NumOf(Godot.Collections.Dictionary d, string k, double def = 0) => Num(d, k, def);
+
+        /// <summary>
+        /// 取父字典下某个键的原始 Variant; 键不存在或父字典为 null 时返回 Nil。
+        ///
+        /// <para><b>为什么需要这个</b>: <c>Godot.Collections.Dictionary</c> 的索引器在
+        /// 键缺失时**抛 KeyNotFoundException**, 不是返回 null。所以
+        /// <c>ArrayOf(d["color"])</c> 这种写法在表里少写一个字段时就会抛异常,
+        /// 而调用方的 catch 往往把它上报成"整个文件解析失败", 于是绝大部分好数据
+        /// 被一份缺字段的表连坐作废 (实测踩过: data/materials.yaml 的 poi_kinds
+        /// 里 choke/sniper_nest/mid/route 没有 safe_zone 键, 整张材质表降级成默认灰)。</para>
+        ///
+        /// <para>正确姿势是 <c>ArrayOf(ValueOf(d, "color"))</c> —— 缺键得到 Nil,
+        /// <c>Array()</c> 对 Nil 返回 null, 调用方于是走自己的默认值分支。</para>
+        /// </summary>
+        internal static Variant ValueOf(Godot.Collections.Dictionary d, string k)
+            => d != null && d.ContainsKey(k) ? (Variant)d[k] : default(Variant);
 
         internal static int IntOf(Godot.Collections.Dictionary d, string k, int def = 0)
         {

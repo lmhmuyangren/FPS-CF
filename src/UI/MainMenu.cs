@@ -47,12 +47,30 @@ namespace IronFlow.UI
             var session = GameSession.Instance;
             if (session != null) session.InMenu = true;
 
+            // 节点路径必须和 main_menu.tscn 的实际层级**逐字一致**。
+            // 这里之前写的是 Layout/Desc、Layout/Panel/MapRow/... —— 少了一层
+            // Panel/Margin/VBox, 运行时全部报 "Node not found" 然后 NullReferenceException。
+            // 场景真实层级 (见 scenes/main_menu.tscn):
+            //   Layout (VBoxContainer)
+            //     ├ Title / Subtitle / Spacer / Hint
+            //     ├ Panel (PanelContainer)
+            //     │   └ Margin (MarginContainer)
+            //     │        └ VBox (VBoxContainer)
+            //     │             ├ MapRow/MapLbl, MapRow/MapOpt
+            //     │             ├ ModeRow/ModeLbl, ModeRow/ModeOpt
+            //     │             ├ SizeRow/SizeLbl, SizeRow/SizeOpt
+            //     │             ├ NetRow/NetLbl, NetRow/NetChk
+            //     │             └ Desc
+            //     │   (Panel 直属) StartBtn
+            //     └ BtnRow ├ StartBtn2 / SettingsBtn / QuitBtn
+            const string VBox = "Layout/Panel/Margin/VBox";
+
             _title = GetNode<Label>("Layout/Title");
-            _desc = GetNode<Label>("Layout/Desc");
-            _mapOpt = GetNode<OptionButton>("Layout/Panel/MapRow/MapOpt");
-            _modeOpt = GetNode<OptionButton>("Layout/Panel/ModeRow/ModeOpt");
-            _sizeOpt = GetNode<OptionButton>("Layout/Panel/SizeRow/SizeOpt");
-            _netOpt = GetNode<CheckBox>("Layout/Panel/NetRow/NetChk");
+            _desc = GetNode<Label>(VBox + "/Desc");
+            _mapOpt = GetNode<OptionButton>(VBox + "/MapRow/MapOpt");
+            _modeOpt = GetNode<OptionButton>(VBox + "/ModeRow/ModeOpt");
+            _sizeOpt = GetNode<OptionButton>(VBox + "/SizeRow/SizeOpt");
+            _netOpt = GetNode<CheckBox>(VBox + "/NetRow/NetChk");
 
             foreach (var (id, label) in Maps) _mapOpt.AddItem(label);
             foreach (var (id, label) in Modes) _modeOpt.AddItem(label);
@@ -64,15 +82,19 @@ namespace IronFlow.UI
             _mapOpt.Select(0);
             _modeOpt.Select(0);
 
+            // StartBtn 在 Panel 直属; QuitBtn 在 BtnRow (不在 Panel 里) —— 这两个路径不同,
+            // 之前都写成 Layout/Panel/..., QuitBtn 因此找不到。
             GetNode<Button>("Layout/Panel/StartBtn").Pressed += StartMatch;
-            GetNode<Button>("Layout/Panel/QuitBtn").Pressed += () => GetTree().Quit();
+            GetNode<Button>("Layout/BtnRow/QuitBtn").Pressed += () => GetTree().Quit();
 
             // ---- 设置面板 ----
             // 面板控件全部由 SettingsPanel 代码构建 (没有独立 .tscn);
             // "设置"按钮在 main_menu.tscn 的 BtnRow 里声明, 这里连线切换显隐。
             _settings = new SettingsPanel { Name = "SettingsPanel", Visible = false };
             AddChild(_settings);
-            GetNode<Button>("Layout/BtnRow/SettingsBtn").Pressed += _ => _settings.Toggle();
+            // Button.Pressed 是 Action (无参)。写成 `_ => ...` 会 CS1593
+            // "委托 Action 未采用 1 个参数" —— 那只适用于 ToggleOn 之类带参事件。
+            GetNode<Button>("Layout/BtnRow/SettingsBtn").Pressed += () => _settings.Toggle();
 
             UpdateDesc();
             GD.Print("[Menu] 主菜单就绪");

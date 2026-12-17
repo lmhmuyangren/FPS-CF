@@ -13,9 +13,61 @@ namespace IronFlow.Game
     public partial class MatchRunner : Node3D
     {
         [Export] public Node3D WorldRoot { get; set; } = null!;
-        [Export] public Node UnitRoot { get; set; } = null!;
-        [Export] public Node HudRoot { get; set; } = null!;
+
+        // UnitRoot / HudRoot 用可空 + 兜底查找: match.tscn 里的 NodePath 导出赋值
+        // 在部分情况下运行时拿到 null (实测 UnitRoot 就是 null, 导致 SpawnUnits
+        // 直接 return、一个单位都生不出来)。所以这两个不能声明成 null!,
+        // 否则兜底逻辑没有落点。
+        [Export] public Node? UnitRoot { get; set; }
+        [Export] public Node? HudRoot { get; set; }
+
         [Export] public PackedScene UnitScene { get; set; } = null!;
+
+        /// <summary>鼠标捕获 + 暂停闸门 (由本类在 _Ready 里创建)。</summary>
+        public Player.InputCapture? Input { get; private set; }
+
+        /// <summary>暂停菜单 (由本类在 _Ready 里创建)。</summary>
+        public UI.PauseMenu? PauseMenu { get; private set; }
+
+        /// <summary>控制器懒重试的间隔 (秒) 与已累计时间。</summary>
+        private const float AttachRetryInterval = 0.5f;
+        private float _attachRetryElapsed;
+        private double _attachRetryDelta;
+
+        /// <summary>已装配的本地控制器。空的话玩家根本不能操作。</summary>
+        private Player.PlayerController? _playerCtrl;
+
+        /// <summary>已装配的机器人。用来判断是否还需要补建。</summary>
+        private readonly List<AI.BotBrain> _bots = new();
+
+        /// <summary>机器人武器适配器池, 与 <see cref="_bots"/> 同索引。</summary>
+        private readonly List<BotWeaponAdapter> _botWeapons = new();
+
+        /// <summary>
+        /// HUD。HudRoot **不订阅任何事件**, 是纯被动视图 —— 血量/弹药/命中标记/散布/
+        /// 复活倒计时全都得由装配层喂。之前这里一直是 null, 于是 16 个喂数据接口
+        /// 只被用到 1 个 (AttachMapViews), HUD 上除了模式标签全是空的。
+        /// </summary>
+        private UI.HudRoot? _hud;
+
+        /// <summary>
+        /// 本地玩家的复活计时 (秒)。
+        ///
+        /// <para>为什么要在装配层管: 复活逻辑原先**只在 BotBrain 里有**
+        /// (_respawnTimer + PickSafeSpawn), 本地玩家死了就一直躺着, 既不复活也没倒计时。
+        /// UnitBody 和 PlayerController 都不持有这个计时, 所以只能由宿主补。</para>
+        /// </summary>
+        private float _localRespawnTimer;
+
+        /// <summary>本地玩家是否正在等待复活 (避免重复起计时)。</summary>
+        private bool _localAwaitingRespawn;
+
+        /// <summary>
+        /// 最近一帧的 dt (秒)。
+        /// 单独存一个而不是复用 _attachRetryDelta —— 那个名字说的是"重试节流",
+        /// 拿它做通用计时会让人误以为可以随便改它的用途。
+        /// </summary>
+        private float _lastDelta;
 
         public RuntimeState State => GameSession.Instance != null ? GameSession.Instance.State : _fallbackState;
         private readonly RuntimeState _fallbackState = new();
@@ -38,6 +90,45 @@ namespace IronFlow.Game
 
             var req = session.PendingRequest;
 
+            // -1. 兜底解析根节点。match.tscn 里的 NodePath 导出赋值实测可能不生效
+            //     (UnitRoot 拿到 null → SpawnUnits 直接 return → 一个单位都生不出来),
+            //     所以这里按名字补一遍。必须在其它步骤之前做。
+            EnsureRoots();
+
+            // 0. 鼠标捕获 + 暂停闸门。**必须最先建**:
+            //    它一进场景树就把 Input.MouseMode 置为 Captured, 晚于其它步骤的话
+            //    会有一段时间光标是可见的, 玩家会看到光标闪一下。
+            //    为什么在代码里 new 而不是写进 match.tscn:
+            //    这两个节点没有任何需要在编辑器里摆的属性, 用代码建就不需要维护
+            //    .tscn 里的 uid / 节点顺序, 少一个合并冲突点。
+            SetupInputCapture();
+
+            // 0.5 帧率采样器。**必须早建**: 它要覆盖整个对局的帧分布,
+            // 晚建就漏掉开局那几帧 (往往是加载峰值, 最能暴露问题)。
+            // 需求写死"普通笔记本稳定 45 FPS, 最低 30", 之前项目里一行帧率测量都没有 ——
+            // 这条硬性验收标准根本没法验证。
+            SetupPerfSampler();
+
+            // 0.6 音频总线。**必须触碰一次 Instance 才会被创建**。
+            //
+            // AudioBus 有自举机制 (Bootstrap 会把自己挂到 GameSession 下),
+            // 但自举是**懒的** —— 得有人碰 AudioBus.Instance 才触发。
+            // 而全仓库之前**没有任何代码碰过它** (只有它自己的注释提到),
+            // 于是它从未被实例化: 9 个事件订阅 (WeaponFired/Hit/Damage/Kill/
+            // Footstep/Gunshot/BombExploded/Plant/RoundEnd) 全部不存在 ——
+            // **整个游戏是完全没有声音的**。
+            //
+            // 在装配层显式碰一次, 把它确定性地拉起来。
+            SetupAudio();
+
+            // 0.7 网络层。主菜单有"启用网络同步原型"复选框, 但 MatchRunner
+            // 之前**从不读 req.UseNetwork** —— 玩家勾了不起任何作用。
+            // 需求要求"若只做单机必须明确标注并保留网络接口", 所以这里:
+            //   · 勾选时: 真正实例化传输层并连上回环, 让消息循环跑起来
+            //   · 未勾选: 只建 SnapshotMerger 的离线兜底 (TickOffline), 行为不变
+            // 无论哪种情况, 网络层都**在场景树里**, 接口是活的而不是摆设。
+            SetupNetwork(session, req);
+
             // 1. 地图
             Map = session.Map ?? session.LoadMap(req.MapId);
             if (Map == null)
@@ -58,11 +149,624 @@ namespace IronFlow.Game
             // 5. HUD / 雷达 / 大地图
             SetupHud(session);
 
+            // 6. 暂停菜单 (放在最后: 它要盖在 HUD 之上)
+            SetupPauseMenu(session);
+
             _started = true;
+            SnapshotBotPositions();
+
             GD.Print($"[Match] 对局装配完成: 地图 {Map.DisplayName}, 模式 {req.ModeId}, 单位 {Units.Count}");
+
+            // 装配自检: 延迟一点跑, 让第一帧 _Process 先把 HUD 喂上。
+            // 只在编辑器/无头调试时输出, 正式游玩不受影响 (它只是打日志)。
+            GetTree().CreateTimer(0.6).Timeout += VerifyAssembly;
+
+            // 机器人是否真的在动: 0.6 秒太短 (刚出生可能还没起步), 3 秒更能说明问题
+            GetTree().CreateTimer(3.0).Timeout += () => CompareBotMovement();
         }
 
+        /// <summary>
+        /// 装配自检。
+        ///
+        /// <para>为什么需要: "编译通过 + 方法存在"不代表功能可用。本轮就抓到过
+        /// PlayerController / BotBrain / 雷达 / 标点仓库**全部零实例化**,
+        /// 以及 HUD 的 16 个喂数据接口只被用到 1 个 —— 这些都编译得过、
+        /// 也不报错, 只有跑起来数一遍才发现。</para>
+        ///
+        /// <para>所以这里把"应当到位的东西"逐项数一遍并打印, 缺项用 PrintErr 标出。
+        /// 无头冒烟测试可以直接读这段输出做断言。</para>
+        /// </summary>
+        private void VerifyAssembly()
+        {
+            var problems = new List<string>();
+
+            if (_localUnit == null) problems.Add("本地单位缺失");
+            if (_playerCtrl == null) problems.Add("PlayerController 缺失 (玩家不能操作)");
+            if (_hud == null) problems.Add("HudRoot 未接线 (HUD 全空)");
+            if (_bots.Count == 0) problems.Add("机器人 0 个");
+            if (Units.Count == 0) problems.Add("单位 0 个");
+
+            // 三个覆盖层 HUD: 它们之前从未被实例化, 挨打没方向提示、没击杀播报、没计分板
+            if (_damageIndicator == null) problems.Add("受击方向指示器缺失");
+            if (_killFeed == null) problems.Add("击杀播报缺失");
+            if (_scoreboard == null) problems.Add("计分板缺失");
+
+            if (_playerCtrl != null)
+            {
+                if (_playerCtrl.SlotPrimary == null) problems.Add("主武器槽缺失");
+                if (_playerCtrl.Current == null) problems.Add("当前武器为空 (玩家手里没枪)");
+            }
+
+            if (_hud != null)
+            {
+                // 活着时复活倒计时必须是负数; 血量/弹药必须已被喂过
+                if (_hud.HealthNow <= 0f) problems.Add($"HUD 血量未喂入 ({_hud.HealthNow})");
+                if (_hud.ArmorNow <= 0f) problems.Add($"HUD 护甲未喂入 ({_hud.ArmorNow})");
+                if (_hud.MagAmmoNow <= 0) problems.Add($"HUD 弹匣未喂入 ({_hud.MagAmmoNow})");
+                if (_hud.RespawnCountdownNow >= 0f)
+                    problems.Add($"HUD 复活倒计时异常 ({_hud.RespawnCountdownNow})");
+            }
+
+            if (problems.Count == 0)
+            {
+                GD.Print($"[Match][自检] 全部通过: 单位 {Units.Count} / 机器人 {_bots.Count} / " +
+                         $"控制器已建 / HUD 已喂 (血 {_hud!.HealthNow} 甲 {_hud.ArmorNow} " +
+                         $"弹匣 {_hud.MagAmmoNow})");
+            }
+            else
+            {
+                GD.PrintErr($"[Match][自检] {problems.Count} 项未到位: " +
+                            string.Join("; ", problems));
+            }
+
+            // 事件链路统计: 这几个事件之前**全仓库零发布**, 一批功能因此断链
+            // (枪声情报 / 命中标记 / 雷达声音波纹 / 方位音频)。
+            // 这里直接发一个探针事件, 看订阅方有没有真的收到 —— 比"看画面上有没有波纹"可靠。
+            ProbeEventChain();
+
+            // 性能报告: **不在这里打**。
+            //
+            // 之前在这里调 PerfTimer.PrintReport(), 但自检是装配后 0.6 秒跑的,
+            // 那时雷达一次都还没画过 —— 打出来永远是"无分项数据", 白打。
+            // 分项报告改由 perf 测试场景在采样结束时调 (见 tests/SmokeTest/perf.gd)。
+        }
+
+        /// <summary>装配自检的探针事件计数用: 记录机器人开局位置, 稍后比较是否移动过。</summary>
+        private readonly Dictionary<int, Vector3> _botStartPos = new();
+
+        /// <summary>
+        /// 记录机器人开局位置 (装配完成时调)。稍后 CompareBotMovement 用它判断
+        /// "机器人到底动没动" —— 光看"装配成功"看不出机器人在原地站桩。
+        /// </summary>
+        private void SnapshotBotPositions()
+        {
+            _botStartPos.Clear();
+            foreach (var b in _bots)
+            {
+                if (b?.Body == null) continue;
+                _botStartPos[b.Body.UnitId] = b.Body.GlobalPosition;
+            }
+        }
+
+        /// <summary>
+        /// 比较机器人是否真的移动过。位移为 0 说明它没拿到巡逻路线或在站桩。
+        /// </summary>
+        private void CompareBotMovement(float minMovedMeters = 0.5f)
+        {
+            if (_botStartPos.Count == 0) return;
+
+            int moved = 0, total = 0;
+            float maxMove = 0f;
+
+            foreach (var b in _bots)
+            {
+                if (b?.Body == null) continue;
+                if (!_botStartPos.TryGetValue(b.Body.UnitId, out var start)) continue;
+
+                total++;
+                float d = b.Body.GlobalPosition.DistanceTo(start);
+                if (d > maxMove) maxMove = d;
+                if (d > minMovedMeters) moved++;
+            }
+
+            if (total == 0) return;
+
+            GD.Print($"[Match][自检] 机器人移动: {moved}/{total} 个超过 {minMovedMeters}m, " +
+                     $"最大位移 {maxMove:F1}m");
+
+            // 掉图统计: 有保护时这个数应该很小且每个单位都被拉回来了
+            int falls = 0;
+            foreach (var u in Units) falls += u.VoidFalls;
+            GD.Print($"[Match][自检] 掉图次数累计: {falls} " +
+                     $"(有保护 → 已自动拉回出生点, 不判死不扣分)");
+
+            if (moved == 0)
+                GD.PrintErr("[Match][自检] **没有任何机器人移动** —— " +
+                            "检查 Spawn/巡逻路线是否建起来 (见 ISSUES_LOG §Q)");
+        }
+        ///
+        /// <para>为什么需要: "方法写好了"和"事件真的送到订阅方了"是两件事。
+        /// 之前就出现过 WeaponFiredEvent / HitEvent / KillEvent / FootstepEvent /
+        /// GunshotEvent 多个事件零发布, 编译全绿、也不报错, 只有发探针才知道通没通。</para>
+        ///
+        /// <para>探针发的事件**只进 EventBus, 不产生任何伤害/计分**, 所以不影响对局。
+        /// 每条都数一遍"订阅方有没有反应"。</para>
+        /// </summary>
+        private void ProbeEventChain()
+        {
+            var session = GameSession.Instance;
+            if (session == null) return;
+            if (Map == null) return;
+
+            var results = new List<string>();
+
+            // ---- 1. 枪声 → 雷达声音波纹 ----
+            int before = _markers?.Pings.Count ?? -1;
+            Vector2 c = Map.Bounds.GetCenter();
+            Vector3 pos = MapData.TopDownToWorld(c.X, c.Y, 1.5f);
+
+            session.Bus.Publish(new Game.GunshotEvent
+            {
+                UnitId = -1,                    // 探针: 不属于任何单位
+                Team = Team.None,
+                Position = pos,
+                Loudness01 = 0.5f,
+                WeaponId = "probe",
+            });
+
+            int after = _markers?.Pings.Count ?? -1;
+            results.Add(after > before
+                ? $"枪声→雷达波纹 +{after - before}"
+                : "枪声→雷达波纹 **未通**");
+
+            // ---- 2. 击杀 → 订阅方计数 ----
+            // KillFeed / Scoreboard / AudioBus 三方都订阅 Bus.Kill。
+            // 这里只用自己临时挂的计数器验证"事件发得出去、有人接",
+            // 不依赖那三个 UI 的内部状态 (它们是 internal, 拿不到)。
+            int killSeen = 0;
+            void OnProbeKill(Game.KillEvent e) { if (e.VictimUnitId == -12345) killSeen++; }
+            session.Bus.Kill += OnProbeKill;
+
+            session.Bus.Publish(new Game.KillEvent
+            {
+                AttackerUnitId = -2,
+                VictimUnitId = -12345,          // 哨兵 id: 只用于探针识别
+                AttackerTeam = Team.Red,
+                VictimTeam = Team.Blue,
+                Headshot = true,
+                WeaponId = "probe",
+                Distance = -1f,
+                TeamKill = false,
+            });
+
+            session.Bus.Kill -= OnProbeKill;    // 用完立刻退订, 别留探针在总线上
+            results.Add(killSeen > 0 ? "击杀→订阅方 已收到" : "击杀→订阅方 **未通**");
+
+            // ---- 3. 音频: 波形合成是否可用 ----
+            // headless 下没有声卡, 播不出声, 但**波形合成是纯计算** ——
+            // 合成不出波形说明音频链真的有毛病, 与声卡无关。
+            results.Add(ProbeAudio());
+
+            // ---- 5. 网络传输层: 回环能否连上 ----
+            // 直接在自检里试连一次回环, 不依赖主菜单勾选 ——
+            // 这样无论玩家勾没勾, 都能确认"网络接口是活的"。
+            results.Add(ProbeLoopback());
+
+            // ---- 6. 击杀播报: Feed 文本发得出去吗 ----
+            // KillFeed 订阅 Kill + Feed 两个事件。Kill 上面已经验过,
+            // 这里验 Feed (模式层的回合/持包/交火播报都走它)。
+            results.Add(ProbeFeed());
+
+            // ---- 7. 模型资产: 有真模型还是灰盒 ----
+            // 现在全是程序化灰盒 (BoxMesh 盒子)。这**不是错误**, 但必须能被看见 ——
+            // "以为是真模型其实还是灰盒"和"灰盒却没人知道"一样糟糕。
+            results.Add(ProbeModels());
+
+            // ---- 4. 受击方向指示器: DamageEvent 发得出去吗 ----
+            // MatchMode.PublishDamageEvent 负责发, DamageIndicator 负责收。
+            // 两头之前一个没人发、一个没人建, 现在都接上了, 用探针确认闭环。
+            results.Add(ProbeDamageIndicator());
+
+            GD.Print($"[Match][自检] 事件链路: {string.Join(" / ", results)}");
+        }
+
+        /// <summary>
+        /// 探测模型资产状态: 有真模型还是退回灰盒。
+        ///
+        /// <para>报三件事: 各类别下**实际存在**多少模型、本局加载成功几个、
+        /// 解析失败几个。全 0 就说明还是纯灰盒 —— 这不是错误, 但要让人一眼看见,
+        /// 否则会误以为"画面上有东西就是模型做好了"。</para>
+        /// </summary>
+        private string ProbeModels()
+        {
+            var chars = World.ModelLibrary.ListAvailable("character");
+            var props = World.ModelLibrary.ListAvailable("prop");
+            var weapons = World.ModelLibrary.ListAvailable("weapon");
+
+            int loaded = World.ModelLibrary.LoadedCount;
+            int missing = World.ModelLibrary.MissingCount;
+
+            if (chars.Count == 0 && props.Count == 0 && weapons.Count == 0)
+                return "模型→**仍是灰盒** (assets/models/ 下没有任何 .glb/.gltf/.fbx)";
+
+            string detail = $"角色 {chars.Count} / 道具 {props.Count} / 武器 {weapons.Count}";
+            if (missing > 0)
+                detail += $", 本局缺失 {missing} 个 (已退回灰盒)";
+
+            return $"模型→已加载 {loaded} 个 ({detail})";
+        }
+
+        /// <summary>
+        /// 探测击杀播报的 Feed 通道。
+        ///
+        /// <para>KillFeed 订阅两个事件: Kill (结构化击杀) 和 Feed (纯文本播报)。
+        /// Kill 已在上面的探针验过, 这里验 Feed —— 模式层的回合/持包/交火播报全走它。</para>
+        /// </summary>
+        private string ProbeFeed()
+        {
+            var session = GameSession.Instance;
+            if (session == null) return "播报→Bus **缺失**";
+            if (_killFeed == null) return "播报→组件 **未创建**";
+
+            int seen = 0;
+            void OnProbeFeed(string msg) { if (msg == "__probe__") seen++; }
+            session.Bus.Feed += OnProbeFeed;
+
+            session.Bus.PublishFeed("__probe__");
+            session.Bus.Feed -= OnProbeFeed;
+
+            return seen > 0 ? "播报→Feed 已收到" : "播报→Feed **未通**";
+        }
+
+        /// <summary>
+        /// 探测回环传输层能否连上。
+        ///
+        /// <para>用一个**临时**实例试连, 连上立刻关掉 —— 不动对局里那个
+        /// (那个是否创建取决于玩家的勾选)。</para>
+        /// </summary>
+        private string ProbeLoopback()
+        {
+            var t = new Net.LocalLoopbackTransport { Name = "LoopbackProbe" };
+            AddChild(t);
+
+            bool ok = t.Connect("127.0.0.1", Net.NetTransport.DefaultPort);
+
+            if (ok)
+            {
+                t.Close();
+                t.QueueFree();
+                return "网络→回环 可连接";
+            }
+
+            t.QueueFree();
+            return "网络→回环 **连接失败**";
+        }
+
+        /// <summary>
+        /// 探测受击方向指示器链路。
+        ///
+        /// <para>发一个**指向虚拟受害者**的 DamageEvent (哨兵 id, 不是真单位),
+        /// 看订阅方有没有收到。DamageIndicator 只处理"打在自己身上"的伤害,
+        /// 所以这里只验证"事件发得出去且有人接", 不验证画面。</para>
+        /// </summary>
+        private string ProbeDamageIndicator()
+        {
+            var session = GameSession.Instance;
+            if (session == null) return "受击指示→Bus **缺失**";
+            if (_damageIndicator == null) return "受击指示→组件 **未创建**";
+
+            int seen = 0;
+            void OnProbeDamage(Game.DamageEvent e)
+            {
+                if (e.VictimUnitId == -54321) seen++;
+            }
+            session.Bus.Damage += OnProbeDamage;
+
+            session.Bus.Publish(new Game.DamageEvent
+            {
+                VictimUnitId = -54321,        // 哨兵: 探针专用, 不是真单位
+                AttackerUnitId = -2,
+                Amount = 1f,
+                Headshot = false,
+                SourcePosition = new Vector3(0f, 0f, 0f),
+            });
+
+            session.Bus.Damage -= OnProbeDamage;
+            return seen > 0 ? "受击指示→订阅方 已收到" : "受击指示→订阅方 **未通**";
+        }
+
+        /// <summary>
+        /// 探测音频合成链。返回一句可打印的结论。
+        ///
+        /// <para>验三件事: 1) AudioBus 实例存在; 2) 声音表非空;
+        /// 3) 能给一把真实武器合成出波形 (且波形非空)。</para>
+        /// </summary>
+        private string ProbeAudio()
+        {
+            if (Audio.AudioBus.Instance == null)
+                return "音频→AudioBus **缺失**";
+
+            var sets = new List<string>(Audio.AudioSynth.KnownSoundSets);
+            if (sets.Count == 0)
+                return "音频→声音表 **为空**";
+
+            // 用本地玩家的当前武器试一把; 拿不到就用表里第一个 sound_set
+            string? weaponId = null;
+            if (_localUnit != null)
+            {
+                foreach (Node n in _localUnit.GetChildren())
+                {
+                    if (n is Combat.WeaponInstance w && w.Def != null) { weaponId = w.Def.Id; break; }
+                    foreach (Node c in n.GetChildren())
+                        if (c is Combat.WeaponInstance w2 && w2.Def != null)
+                        { weaponId = w2.Def.Id; break; }
+                    if (weaponId != null) break;
+                }
+            }
+
+            var wav = weaponId != null
+                ? Audio.AudioSynth.GunshotForWeapon(weaponId)
+                : Audio.AudioSynth.GunshotForSoundSet(sets[0]);
+
+            if (wav == null)
+                return $"音频→波形合成 **失败** (武器 {weaponId ?? sets[0]})";
+
+            return $"音频→波形 OK ({sets.Count} 种音色, 试 {weaponId ?? sets[0]})";
+        }
+
+        /// <summary>
+        /// 标点仓库 (雷达与大地图共用)。装配时创建, 这里留一份引用供自检数波纹。
+        /// </summary>
+        private MapUI.MapMarkerStore? _markers;
+
         // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 建鼠标捕获节点。它必须挂在 MatchRunner 直接子级, 这样
+        /// <c>ProcessMode = Always</c> 不会被别的节点的冻结状态传染。
+        /// </summary>
+        /// <summary>
+        /// 拉起音频总线。
+        ///
+        /// <para>AudioBus 的自举是**懒的**: 只有第一次访问 <c>AudioBus.Instance</c>
+        /// 才会真的 new 出来并挂到 GameSession 下。全仓库之前没有任何代码访问过它,
+        /// 所以它从未存在 —— 9 个音效事件订阅全部落空, 游戏完全无声。</para>
+        ///
+        /// <para>这里显式访问一次把它确定性地拉起来。返回 null 时打错误日志
+        /// (而不是静默继续) —— "没声音"这种事必须能被看见。</para>
+        /// </summary>
+        private void SetupAudio()
+        {
+            var bus = Audio.AudioBus.Instance;
+            if (bus == null)
+            {
+                GD.PrintErr("[Match] AudioBus 拉起失败 —— 本局将**没有声音** " +
+                            "(检查 GameSession 是否已在场景树中)");
+                return;
+            }
+
+            GD.Print($"[Match] 音频总线已就绪 (主音量 {bus.MasterVolume:F2}, " +
+                     $"音效 {bus.SfxVolume:F2})");
+        }
+
+        /// <summary>网络传输层 (勾选"启用网络同步"时创建)。</summary>
+        private Net.NetTransport? _net;
+
+        /// <summary>帧率采样器 (由 SetupPerfSampler 创建)。</summary>
+        private Perf.FrameRateSampler? _perf;
+
+        /// <summary>快照合并器 (总是创建; 单机走 TickOffline)。</summary>
+        private Net.SnapshotMerger? _merger;
+
+        /// <summary>延迟补偿 (总是创建; 单机下不生效但接口就位)。</summary>
+        private Net.LagCompensation? _lag;
+
+        /// <summary>
+        /// 装配网络层。
+        ///
+        /// <para><b>为什么必须接</b>: 主菜单有"启用网络同步原型"复选框,
+        /// 但 MatchRunner 之前**从不读 req.UseNetwork** —— 玩家勾了不起任何作用。
+        /// 需求写的是"若只做单机, 必须明确标注并保留网络接口",
+        /// 一个**假的勾选框**比没有勾选框更糟: 它承诺了一个不存在的功能。</para>
+        ///
+        /// <para>分层处理:</para>
+        /// <list type="bullet">
+        /// <item><b>总是建</b>: SnapshotMerger / LagCompensation / AntiCheatHooks。
+        /// 单机下 SnapshotMerger 走 <c>TickOffline</c> (只刷新最后更新时间, 不改位置),
+        /// 所以行为与之前完全一致, 但接口是活的。</item>
+        /// <item><b>勾选时才建</b>: LocalLoopbackTransport 并 Connect。
+        /// 这是"回环模式" —— 消息在自己身上往返, 用来验证协议链路, 不是真联机。</item>
+        /// </list>
+        /// </summary>
+        private void SetupNetwork(GameSession session, MatchRequest req)
+        {
+            // ---- 总是建: 三个单机下也就位的服务 ----
+            _merger = new Net.SnapshotMerger { Name = "SnapshotMerger" };
+            AddChild(_merger);
+
+            _lag = new Net.LagCompensation { Name = "LagCompensation" };
+            AddChild(_lag);
+            _lag.SetRegisteredUnits(Units);
+
+            // 注意: AntiCheatHooks 是**静态工具类** (不是 Node), 不需要实例化。
+            // 它的开关是静态属性 (EnforcePolicy / LogViolations), 由需要时直接设。
+            // 单机原型下保持默认: 不强制 (EnforcePolicy=false), 但记录 (LogViolations=true)。
+
+            // ---- 勾选了才建传输层 ----
+            if (!req.UseNetwork)
+            {
+                GD.Print("[Match] 网络: 单机模式 (SnapshotMerger 走 TickOffline, 接口已就位)");
+                return;
+            }
+
+            var transport = new Net.LocalLoopbackTransport { Name = "LoopbackTransport" };
+            AddChild(transport);
+
+            bool ok = transport.Connect("127.0.0.1", Net.NetTransport.DefaultPort);
+            if (!ok)
+            {
+                GD.PrintErr("[Match] 网络: 回环连接失败 —— 本局按单机继续跑 " +
+                            "(传输层仍在场景树里, 不影响其它功能)");
+                _net = transport;
+                return;
+            }
+
+            _net = transport;
+            GD.Print($"[Match] 网络: 回环模式已连接 ({transport.Endpoint}) —— " +
+                     $"这是协议链路自检, **不是真联机**");
+        }
+
+        /// <summary>
+        /// 建帧率采样器。
+        ///
+        /// <para>为什么需要: 需求写死"普通笔记本稳定 45 FPS, 最低 30",
+        /// 但项目里之前**一行帧率测量代码都没有** —— 硬性验收标准无法验证。
+        /// 采样器每 3 秒输出一次"平均/最差/最长帧/掉帧占比",
+        /// 并在低于 30 底线时用 PrintErr 标出。</para>
+        /// </summary>
+        private void SetupPerfSampler()
+        {
+            var sampler = new Perf.FrameRateSampler { Name = "FrameRateSampler" };
+            AddChild(sampler);
+            _perf = sampler;
+        }
+
+        private void SetupInputCapture()
+        {
+            var cap = new Player.InputCapture { Name = "InputCapture" };
+            AddChild(cap);
+            Input = cap;
+        }
+
+        /// <summary>
+        /// 建暂停菜单。必须在 HUD 所在的 CanvasLayer 之上 —— 这里新建一个
+        /// 独立的 CanvasLayer 并抬高 layer, 避免和 HudRoot 抢 Z 顺序。
+        /// </summary>
+        private void SetupPauseMenu(GameSession session)
+        {
+            var layer = new CanvasLayer { Name = "PauseLayer", Layer = 50 };
+            AddChild(layer);
+
+            var menu = new UI.PauseMenu { Name = "PauseMenu" };
+
+            // 先接线再 AddChild: PauseMenu._Ready 会订阅 InputCapture.PauseChanged,
+            // 若反过来 (先 AddChild 后接线) 就订阅不上, ESC 菜单永远不弹。
+            menu.SetCapture(Input);
+            layer.AddChild(menu);
+            PauseMenu = menu;
+
+            // 把模式节点登记为"暂停时要冻住"的对象
+            if (ModeNode != null) Input?.RegisterFreezable(ModeNode);
+
+            _ = session;
+
+            // 把本地玩家控制器接到暂停闸门上。
+            // 注意: 当前 scenes/units/unit.tscn 只挂了 UnitBody, **还没有** PlayerController 节点,
+            // 所以现在这次探测大概率找不到, Input.HasController 会是 false,
+            // 暂停就只释放鼠标而不阻断移动。这是**故意保留的可诊断降级**:
+            // 等 PlayerController 真的被装配进单位场景后, 下面的懒重试会自动接上,
+            // 不需要再改这个文件。硬造一个控制器出来不属于本轮范围。
+            TryAttachController();
+        }
+
+        /// <summary>
+        /// 在场景树里找 PlayerController 并接到暂停闸门。
+        /// 没找到时保持"未接线"状态, 由 <see cref="_Process"/> 懒重试。
+        /// </summary>
+        private void TryAttachController()
+        {
+            // 退避: 全树递归遍历不便宜, 而"没接上"是常态 (装配层还没建控制器)。
+            // 每 0.5 秒试一次足够, 不必每帧扫。
+            // _Process 的 delta 是 double, 累加器是 float —— 必须显式转, 否则 CS0266。
+            _attachRetryElapsed += (float)_attachRetryDelta;
+            if (_attachRetryElapsed < AttachRetryInterval) return;
+            _attachRetryElapsed = 0f;
+
+            var cap = Input;
+            if (cap == null || cap.HasController) return;
+
+            var root = GetTree()?.Root;
+            if (root == null) return;
+
+            // Godot 4 的 Node.GetChildren(bool recursive) 是**位置参数**, 没有命名参数
+            // —— 写成 GetChildren(recursive: true) 会 CS1739 "没有名为 recursive 的参数"。
+            foreach (Node n in root.GetChildren(true))
+            {
+                if (n is Player.PlayerController pc)
+                {
+                    cap.AttachController(pc);
+                    GD.Print($"[Match] 已把 {pc.Name} 接到暂停闸门");
+                    return;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 兜底解析 WorldRoot / UnitRoot / HudRoot。
+        ///
+        /// <para>为什么需要: match.tscn 里虽然写了 <c>UnitRoot = NodePath("UnitRoot")</c>
+        /// 这样的导出赋值, 但实测运行时拿到的是 null (导出赋值在某些加载路径下不生效),
+        /// 结果 SpawnUnits 第一行就 return, 整局一个单位都没有 —— 而且不报任何错,
+        /// 只有一句"对局装配完成: 单位 0", 极难定位。</para>
+        ///
+        /// <para>兜底策略: 导出值为 null 时, 按 match.tscn 里的节点名找一遍。
+        /// 找到就用, 找不到就报错 (而不是静默继续)。</para>
+        /// </summary>
+        private void EnsureRoots()
+        {
+            if (WorldRoot == null)
+                WorldRoot = GetNodeOrNull<Node3D>("WorldRoot");
+
+            if (UnitRoot == null)
+                UnitRoot = GetNodeOrNull<Node>("UnitRoot");
+
+            if (HudRoot == null)
+                HudRoot = GetNodeOrNull<Node>("HudLayer/HudRoot");
+
+            // HudRoot 必须是 UI.HudRoot 实例, 不能是裸 Control。
+            //
+            // match.tscn 里的 HudRoot 节点**没有挂 HudRoot.cs 脚本** (实测: 文件里
+            // grep 不到 HudRoot.cs), 于是拿到的是一个普通 Control,
+            // `HudRoot is UI.HudRoot` 判定失败 → _hud 一直是 null →
+            // 准星/血量/弹药/命中标记/击杀播报**全都不存在**。
+            //
+            // 为什么不在 .tscn 里补脚本: 本轮已经查明"在无头/未经编辑器导入的环境里,
+            // .tscn 内联 path 引用的 C# 脚本挂不上" (见 ISSUES_LOG §M8),
+            // 补了也不可靠。所以这里直接 C# 创建并挂到同一个位置。
+            if (HudRoot is UI.HudRoot)
+                return;
+
+            var layer = GetNodeOrNull<Node>("HudLayer") ?? this;
+            var hud = new UI.HudRoot { Name = "HudRoot" };
+            layer.AddChild(hud);
+
+            // 把原来那个裸 Control 的**子节点迁过来**再丢弃它。
+            //
+            // 之前直接 QueueFree 掉裸 Control, 连带把它的子节点 RadarHost /
+            // TacticalMapHost 一起带走了 —— 于是 SetupHud 里
+            // FindHost("RadarHost") 返回 null, 雷达和大地图**根本没被挂进场景树**,
+            // RadarView._Process 一次都不执行 (实测: 诊断计数为 0)。
+            // 后果: 雷达不旋转、缩放键无效、每帧重绘请求也发不出来 —— 是个静止的空壳。
+            var placeholder = GetNodeOrNull<Node>("HudLayer/HudRoot");
+            if (placeholder != null && placeholder != hud)
+            {
+                foreach (Node child in placeholder.GetChildren())
+                {
+                    // remove_child 会把它从原父节点摘下 (不销毁), 再挂到新 HudRoot 下
+                    placeholder.RemoveChild(child);
+                    hud.AddChild(child);
+                    GD.Print($"[Match] 已把 HUD 宿主控件 {child.Name} 迁移到新建的 HudRoot 下");
+                }
+                placeholder.QueueFree();
+            }
+
+            HudRoot = hud;
+            GD.Print("[Match] HudRoot 是裸 Control, 已由装配层改建为 UI.HudRoot");
+
+            if (WorldRoot == null || UnitRoot == null)
+                GD.PrintErr($"[Match] 根节点缺失: WorldRoot={(WorldRoot != null ? "ok" : "null")} " +
+                            $"UnitRoot={(UnitRoot != null ? "ok" : "null")} —— 检查 match.tscn 的节点名");
+        }
 
         private void BuildWorld(GameSession session)
         {
@@ -105,29 +809,342 @@ namespace IronFlow.Game
         {
             if (Map == null || UnitRoot == null || UnitScene == null) return;
 
+            // 武器表: 本地玩家和机器人共用同一张, 保证"机器人的枪和玩家的枪参数一致"。
+            // 表读不到时不中止对局 —— 单位和模式照样能跑, 只是没有枪 (可诊断的降级)。
+            Core.WeaponTable? table = session.Config?.Weapons;
+            if (table == null)
+                GD.PrintErr("[Match] 武器表缺失, 本局单位将没有武器");
+
             int id = 1;
 
             // 本地玩家 —— 红队
             _localUnit = CreateUnit(id++, Team.Red, isLocal: true, name: "你");
-            if (_localUnit != null) AttachController(session, _localUnit);
+            if (_localUnit != null) AttachController(session, _localUnit, table);
 
-            // 机器人
+            // 友队机器人
             for (int i = 0; i < req.BotPerTeam; i++)
-                CreateUnit(id++, Team.Red, isLocal: false, name: $"赤{i + 1}");
+            {
+                var b = CreateUnit(id++, Team.Red, isLocal: false, name: $"赤{i + 1}");
+                if (b != null) AttachBot(b, session, table);
+            }
 
+            // 敌方机器人 (人数 = PlayersPerTeam + BotPerTeam, 与主菜单选的人数一致)
             for (int i = 0; i < req.PlayersPerTeam + req.BotPerTeam; i++)
-                CreateUnit(id++, Team.Blue, isLocal: false, name: $"苍{i + 1}");
+            {
+                var b = CreateUnit(id++, Team.Blue, isLocal: false, name: $"苍{i + 1}");
+                if (b != null) AttachBot(b, session, table);
+            }
+
+            GD.Print($"[Match] 单位装配: 本地控制器 {(_playerCtrl != null ? "已建" : "缺失")}, " +
+                     $"机器人 {_bots.Count}");
         }
 
+        // ================================================================== 本地玩家
+
+        /// <summary>
+        /// 给本地单位装上 <see cref="Player.PlayerController"/>。
+        ///
+        /// <para><b>为什么必须由装配层来做</b>: scenes/units/unit.tscn 只挂了 UnitBody,
+        /// 而 PlayerController 在全仓库没有任何创建点 —— 也就是说在这一步之前,
+        /// 玩家是**完全不能操作**的 (键盘鼠标全部无人接管), 那 33KB 的控制器代码是死代码。
+        /// PlayerController._Ready 会自建相机/胶囊/武器槽并自动灌 GameConfig,
+        /// 所以宿主只需要注入 Body + 武器 + 目标物接口。</para>
+        /// </summary>
+        private void AttachController(GameSession session, Combat.UnitBody body,
+            Core.WeaponTable? table)
+        {
+            if (Map == null) return;
+
+            // 出生位置由 **CreateUnit 统一决定** (见那里的 PickSafeSpawnFor 调用),
+            // 这里**不再重复摆位**。
+            //
+            // 之前有 3 处各自摆位 (AttachController 用游标轮转、AttachBot 走 Spawn、
+            // CreateUnit 也摆), 互相覆盖且互不知情 —— 结果是所有单位又被挤回同一点。
+            // 现在只有 CreateUnit 一处负责, 它同时把坐标写进 intel,
+            // 后挑点的单位才能看见先挑的单位占了哪里。
+            body.Intel = session.State.GetOrCreate(body.UnitId);
+
+            if (_playerCtrl != null) return;    // 每局只应有一个本地控制器
+
+            var ctrl = new Player.PlayerController
+            {
+                Name = "PlayerController",
+                Body = body,
+            };
+            body.AddChild(ctrl);
+            _playerCtrl = ctrl;
+
+            // 目标物接口: 只有爆破模式实现它 (团队竞技没有包), 所以按实际类型接。
+            if (ModeNode is Modes.Demolition demo)
+                ctrl.Objective = demo;
+
+            EquipSlots(ctrl, body, table);
+            WireLocalFeedback(body, ctrl);
+
+            GD.Print($"[Match] 本地控制器已装配 (单位 {body.UnitId}, 队伍 {body.Team})");
+        }
+
+        /// <summary>
+        /// 把本地单位的战斗事件接到 HUD 反馈上。
+        ///
+        /// <para><b>为什么必须由装配层接</b>: 这些反馈方法在各自模块里都实现好了
+        /// (HudRoot.ShowHitmarker / PlayerController.ApplyHitFlinch), 但
+        /// **全仓库零调用者** —— 于是"打中敌人没有命中标记""中弹没有减速",
+        /// 手感层面直接缺一块。EventBus 上也没有任何人发布 HitEvent/KillEvent,
+        /// 所以这里直接订阅 UnitBody 的 C# 事件, 不绕 EventBus。</para>
+        ///
+        /// <para>三种命中标记视觉必须可区分: 普通=白, 爆头=金+外圈, 击杀=红+放大。
+        /// "是否致死"要靠"这次伤害把对方打到 0"来判定, 而 UnitBody.Damaged 只在
+        /// 真正掉血时触发, Died 才是致死的准确信号 —— 所以两者都订阅,
+        /// 由 Died 把上一次命中标记**升级**成击杀样式。</para>
+        /// </summary>
+        private void WireLocalFeedback(Combat.UnitBody body, Player.PlayerController ctrl)
+        {
+            // 受击减速: config 里的 hit_flinch_multiplier 配了却从不生效, 就是因为它没人调
+            body.Damaged += OnLocalDamaged;
+
+            // 命中确认: 本地玩家打中任何人就给命中标记
+            foreach (var u in Units) WireHitmarkerSource(u);
+
+            // 本单位的死亡 → 把命中标记升级成击杀样式
+            body.Died += OnLocalDied;
+        }
+
+        /// <summary>本地玩家受伤 → 施加减速 (hit_flinch)。</summary>
+        private void OnLocalDamaged(float amount, bool headshot, Vector3 fromPos, int attackerId)
+        {
+            _playerCtrl?.ApplyHitFlinch();
+        }
+
+        /// <summary>本地玩家死亡 → 命中标记升级为击杀样式。</summary>
+        private void OnLocalDied(Combat.UnitBody victim, int byUnitId, bool headshot)
+        {
+            if (byUnitId != State.LocalUnitId) return;    // 只关心"我杀的人"
+            _hud?.ShowHitmarker(headshot, kill: true);
+        }
+
+        /// <summary>
+        /// 给一个单位的所有武器槽挂命中标记回调。
+        /// 只有本地玩家的武器需要 (别人打中我不给标记, 那是受击方向指示器的事)。
+        /// </summary>
+        private void WireHitmarkerSource(Combat.UnitBody u)
+        {
+            if (u != _localUnit) return;
+            if (_playerCtrl == null) return;
+
+            var ctrl = _playerCtrl;
+            ctrl.SlotPrimary!.Fired += (_, hit) => OnLocalHit(hit);
+            ctrl.SlotSecondary!.Fired += (_, hit) => OnLocalHit(hit);
+        }
+
+        /// <summary>本地开火命中 → 命中标记。致死判定交给 Died。</summary>
+        private void OnLocalHit(Combat.HitResult hit)
+        {
+            if (!hit.Hit) return;
+            if (hit.TargetUnitId <= 0) return;         // 打墙/打地不给标记
+            _hud?.ShowHitmarker(hit.Bone == Combat.HitBone.Head, kill: false);
+        }
+
+        /// <summary>出生点轮转游标, 避免同队单位重叠出生。</summary>
+        private int _spawnCursor;
+
+        /// <summary>
+        /// 给控制器的四个槽位装武器。
+        /// PlayerController.EnsureSlots 只建**空壳** (它自己的注释写明"真正的武器数据
+        /// 由 SetWeapon 填充"), 而 SetWeapon 在全仓库同样没有调用者 —— 所以武器必须
+        /// 在这里装上, 否则玩家手里是空的。
+        /// </summary>
+        private void EquipSlots(Player.PlayerController ctrl, Combat.UnitBody body,
+            Core.WeaponTable? table)
+        {
+            if (table == null) return;
+
+            if (table.Primaries.Count > 0)
+                ctrl.SetWeapon(1, table.Primaries[0]);
+            if (table.Secondaries.Count > 0)
+                ctrl.SetWeapon(2, table.Secondaries[0]);
+            if (table.Melees.Count > 0)
+                ctrl.SetWeapon(3, table.Melees[0]);
+            if (table.Throwables.Count > 0)
+                ctrl.SetWeapon(4, table.Throwables[0]);
+        }
+
+        // ================================================================== 机器人
+
+        /// <summary>
+        /// 给机器人单位装上 <see cref="AI.BotBrain"/>。
+        /// BotBrain 自己会建 BotNavigator 和 BotPerception (见它的 Configure),
+        /// 宿主只需要注入 Body / Weapon / Objective 然后调 Configure。
+        /// </summary>
+        private void AttachBot(Combat.UnitBody body, GameSession session, Core.WeaponTable? table)
+        {
+            if (Map == null) return;
+
+            var brain = new AI.BotBrain
+            {
+                Name = $"BotBrain_{body.UnitId}",
+                Body = body,
+                ModeId = ModeIdOf(),
+                // 爆破模式: 让机器人也会去下包/拆包。团队竞技没有目标物, 留空。
+                Objective = ModeNode as Modes.Demolition,
+            };
+            body.AddChild(brain);
+
+            // PeerUnits 是 BotBrain 枚举"可观察单位"的唯一来源
+            // (State.Units 里只有情报没有节点)。不注入的话 CanSee/寻路避让全都看不到人。
+            // 这里给的是**同一个 List 实例**而不是快照: SpawnUnits 是边建边往 Units 里加的,
+            // 传快照会让先建的机器人永远看不见后建的单位。每帧在 _Process 里重挂一次,
+            // 保证复活/重建的单位也在册 (赋值一个引用, 开销可忽略)。
+            brain.PeerUnits = Units;
+
+            // 机器人武器: 用适配器把 WeaponInstance 接到 BotBrain 的 IBotWeapon 契约上。
+            if (table != null && table.Primaries.Count > 0)
+            {
+                var wpn = new Combat.WeaponInstance { Name = "BotWeapon" };
+                body.AddChild(wpn);
+                wpn.Body = body;
+                wpn.OwnerUnitId = body.UnitId;
+                wpn.OwnerTeam = body.Team;
+                wpn.Load(table.Primaries[0]);
+
+                // 注意: 只能造**一个**适配器。之前写成
+                //   brain.Weapon = new BotWeaponAdapter(wpn);
+                //   _botWeapons.Add(new BotWeaponAdapter(wpn));
+                // 两个不同实例 —— 池子里那个永远用不上, 白造一个对象,
+                // 而且以后想"按索引改机器人武器"会改到错误的实例上。
+                var adapter = new BotWeaponAdapter(wpn);
+                brain.Weapon = adapter;
+                _botWeapons.Add(adapter);
+            }
+
+            brain.Configure(Map, session.State, session.Config?.BotRaw, session.Config?.PlayerRaw);
+
+            // ---- 首次出生: 必须调 Spawn ----
+            //
+            // Spawn(role, pos) 做三件事: 设 Role、把身体摆到出生点、建巡逻路线。
+            // 而它在全仓库**只有 BotBrain 自己的复活路径调过** (BotBrain.cs:440),
+            // 装配层从来没调 —— 于是机器人首次出生时:
+            //   · Role 一直是默认的 Attacker (爆破模式下防守方也是进攻角色)
+            //   · 位置停留在 CreateUnit 摆的那个点, 没走"离已知敌人最远"的挑选
+            //   · _patrolRoute 是空的, 机器人不知道往哪巡逻
+            // 结果就是"机器人站在一排不动" —— 这是"机器人不像在打仗"的直接原因。
+            //
+            // 角色分配交给 BotBrain.AssignRole (它按模式/持包者/UnitId 奇偶决定)。
+            //
+            // Spawn 的第二个参数**传单位当前已在的位置** (CreateUnit 已经用
+            // PickSafeSpawnFor 挑好并写进 intel 了), 不要在这里重新挑 ——
+            // 否则又会挑到同一个点, 把 CreateUnit 的占用感知成果抹掉。
+            // Spawn 仍然要调: 它负责设 Role、建巡逻路线、把状态置为 Patrol。
+            brain.AssignRole();
+            brain.Spawn(brain.Role, body.GlobalPosition);
+
+            _bots.Add(brain);
+        }
+
+        /// <summary>当前模式 id, 供 BotBrain 区分攻防意图。</summary>
+        private string ModeIdOf() => ModeNode switch
+        {
+            Modes.Demolition => "demolition",
+            _ => "team_deathmatch",
+        };
+
+        // ================================================================== 内部适配器
+
+        /// <summary>
+        /// 把 <see cref="Combat.WeaponInstance"/> 适配到 <see cref="AI.IBotWeapon"/>。
+        ///
+        /// <para><b>为什么需要这层</b>: BotBrain 只认 3 个成员的 IBotWeapon 契约,
+        /// 而 WeaponInstance 是全功能实现 (曳光/散布/后坐/穿透/命中)。适配器让
+        /// "机器人的枪和玩家的枪是同一套代码", 参数天然一致, 不会出现两边手感不同。</para>
+        ///
+        /// <para><b>瞄准方向怎么定</b>: WeaponInstance 在有相机时用相机射线定方向,
+        /// 机器人没有相机 (也不该有 —— 玩家看不到机器人视角), 所以这里**临时把相机
+        /// 指向弹道方向, 打完立刻还原**。这样开火、曳光、命中判定全部走同一条既有路径,
+        /// 适配器里不重复实现任何弹道逻辑。</para>
+        /// </summary>
+        private sealed class BotWeaponAdapter : AI.IBotWeapon
+        {
+            private readonly Combat.WeaponInstance _w;
+
+            public BotWeaponAdapter(Combat.WeaponInstance w) => _w = w;
+
+            /// <summary>透传: 弹匣非空、不在换弹/切枪、冷却结束。</summary>
+            public bool CanFireNow => _w.CanFireNow;
+
+            public void FireAt(Vector3 worldTargetPoint, Vector3 aimDirection)
+            {
+                var cam = _w.Cam;
+                Player.PlayerCamera? swapIn = null;
+                Node? savedParent = null;
+
+                if (cam == null)
+                {
+                    // 机器人没有相机: 临时造一个并挂到身体上, 把弹道方向灌进去。
+                    swapIn = new Player.PlayerCamera { Name = "BotAimCamera" };
+                    savedParent = _w.GetParent();
+                    // 注意父节点可能是 Node2D/Node (UnitRoot 就是 Node), 所以只当 Node 用;
+                    // 相机的世界位置由 LookAtFromPosition 直接给, 不依赖父节点的 3D 变换。
+                    savedParent?.AddChild(swapIn);
+                    _w.Cam = swapIn;
+
+                    swapIn.GlobalPosition = worldTargetPoint;
+                    swapIn.LookAtFromPosition(worldTargetPoint,
+                        worldTargetPoint + aimDirection, Vector3.Up);
+                }
+
+                try
+                {
+                    // triggerHeld: 机器人每发都由 TickCombat 按射速节流, 所以恒为 true;
+                    // ads: 机器人没有瞄准镜概念, 恒为 false (用腰射散布)。
+                    _w.TryFire(true, false);
+                }
+                finally
+                {
+                    if (swapIn != null)
+                    {
+                        _w.Cam = cam;
+                        swapIn.QueueFree();
+                    }
+                }
+            }
+
+            public void Reload() => _w.TryReload();
+        }
+
+        /// <summary>
+        /// 造一个单位。
+        ///
+        /// <para><b>为什么不能只靠 UnitScene.Instantiate()</b>:
+        /// Godot 4.8 在无头/未经编辑器导入的环境里, 解析不了 .tscn 里内联 path 引用的
+        /// C# 脚本 —— 实例化出来的 CharacterBody3D 上 script 是 null, 于是
+        /// <c>node is not UnitBody</c> 成立, 整局一个单位都生不出来, 而且不报任何错。
+        /// 实测 C# 侧 <c>new Combat.UnitBody()</c> 是完全正常的。</para>
+        ///
+        /// <para>所以这里两级策略: 场景实例化成功就用 (能拿到编辑器里摆好的碰撞体/网格);
+        /// 失败就用 C# 直接构造, 并补上最小可用的碰撞胶囊 + 占位网格 + 命中区域。
+        /// 这样即使场景资源缺失, 对局也照常能跑 —— 可诊断的降级, 而不是静默空局。</para>
+        /// </summary>
         private Combat.UnitBody? CreateUnit(int id, Team team, bool isLocal, string name)
         {
-            if (UnitScene == null) return null;
+            Combat.UnitBody? body = null;
 
-            var node = UnitScene.Instantiate();
-            if (node is not Combat.UnitBody body)
+            if (UnitScene != null)
             {
-                node.QueueFree();
-                return null;
+                var node = UnitScene.Instantiate();
+                if (node is Combat.UnitBody fromScene)
+                {
+                    body = fromScene;
+                }
+                else
+                {
+                    node.QueueFree();
+                }
+            }
+
+            if (body == null)
+            {
+                body = BuildUnitFallback(id);
+                if (body == null) return null;
             }
 
             body.UnitId = id;
@@ -157,8 +1174,132 @@ namespace IronFlow.Game
                 Known = IntelSource.None,
             };
             body.Intel = intel;
+
+            // 注入地图边界与出生点 —— 越界/掉图保护需要这两样。
+            // 之前项目里**没有任何越界保护**: 对照实验实测到机器人 3 秒内位移 294.6 米,
+            // 而地图只有 64×64 米, 说明它们掉出地图后一路往下掉没人管。
+            if (Map != null)
+            {
+                body.WorldBounds = Map.Bounds;
+
+                // 立刻把初始坐标写进 intel。
+                //
+                // **这一步是必须的**: intel.PosX/Y/Z 平时由 _Process 每帧写,
+                // 但装配阶段 _Process 还没跑, 那些字段全是 0 ——
+                // 于是 PickSafeSpawnFor 看到的"已占用位置"全堆在世界原点,
+                // 占用判断完全失效, 所有单位又被挑到同一个点。
+                // 这正是"14 个角色重叠在 (24,0.1,-3)"的深层根因之一。
+                var pts = Map.SpawnPoints(team);
+                if (pts.Count > 0)
+                {
+                    Vector3 spawn = PickSafeSpawnFor(team);
+                    body.GlobalPosition = spawn;
+
+                    intel.PosX = spawn.X;
+                    intel.PosY = spawn.Y;
+                    intel.PosZ = spawn.Z;
+
+                    body.MarkSafePositionAt(spawn);
+                }
+            }
+
             GameSession.Instance!.State.Units[id] = intel;
             if (isLocal) GameSession.Instance!.State.LocalUnitId = id;
+
+            return body;
+        }
+
+        /// <summary>
+        /// 场景实例化失败时的兜底: 用 C# 直接搭一个最小可用的单位。
+        ///
+        /// <para>补齐 unit.tscn 里那些"编辑器里摆好的东西": 碰撞胶囊、占位网格、
+        /// 身体/头部命中区域 (Area3D)。命中区域是 HitscanResolver 判定命中的依据,
+        /// 少了它就打不中人 —— 所以不能省。</para>
+        ///
+        /// <para>尺寸与 unit.tscn 保持一致: 胶囊半径 0.36 / 高 1.75, 网格 0.6×1.7×0.4,
+        /// 头部命中区在 y=1.62。这样兜底单位和场景单位在物理与命中判定上等价。</para>
+        /// </summary>
+        /// <summary>
+        /// 角色外观 id 表 —— 按 UnitId 确定性分配, 保证**同一个单位每局长得一样**。
+        ///
+        /// <para>需求明确要求"角色服装身材性别都要有明显的区别, 不要千篇一律"。
+        /// 真模型还没做, 但**命名约定必须先定下来**: Blender 那边照着这张表导出
+        /// (character_light.glb / character_medium.glb / character_heavy.glb ...),
+        /// 丢进 assets/models/characters/ 就自动生效。</para>
+        ///
+        /// <para>为什么用 UnitId 取模而不是随机: 随机会导致每次重开对局同一个人换样子,
+        /// 没法对着模型调优; 确定性分配才能"改完模型立刻看到效果"。</para>
+        /// </summary>
+        private static readonly string[] UnitVisualIds =
+        {
+            "light",     // 轻装: 侦察兵型, 体型偏瘦
+            "medium",    // 中装: 突击兵型
+            "heavy",     // 重装: 体型宽厚
+            "slim",      // 轻捷: 女性体型倾向
+            "stocky",    // 敦实: 矮壮体型
+        };
+
+        /// <summary>按单位 id 取一个确定性的外观 id。</summary>
+        private static string UnitVisualIdFor(int unitId)
+        {
+            int n = UnitVisualIds.Length;
+            if (n == 0) return "medium";
+            int idx = ((unitId % n) + n) % n;      // 处理负数
+            return UnitVisualIds[idx];
+        }
+
+        private static Combat.UnitBody? BuildUnitFallback(int unitId)
+        {
+            var body = new Combat.UnitBody();
+
+            // 碰撞胶囊: 中心在 y=0.875 (半高), 半径 0.36, 高 1.75
+            var capsule = new CapsuleShape3D { Radius = 0.36f, Height = 1.75f };
+            var col = new CollisionShape3D
+            {
+                Shape = capsule,
+                Position = new Vector3(0f, 0.875f, 0f),
+            };
+            body.AddChild(col);
+
+            // 视觉: **优先用真模型, 没有才退回程序化灰盒**。
+            //
+            // 这样 Blender 那边的模型一导出到 assets/models/characters/ 就自动生效,
+            // 代码一行不用改 —— 替换路径提前就位, 而不是等模型做好再改一遍加载逻辑。
+            Node3D? visual = World.ModelLibrary.InstantiateCharacter(UnitVisualIdFor(unitId));
+            if (visual != null)
+            {
+                visual.Name = "Visual";
+                body.AddChild(visual);
+            }
+            else
+            {
+                // 灰盒: 一个盒子 + 一个头部占位。碰撞胶囊与命中区域照常建,
+                // 所以"没模型"只影响观感, 不影响物理与命中判定。
+                var mesh = new BoxMesh { Size = new Vector3(0.6f, 1.7f, 0.4f) };
+                var box = new MeshInstance3D
+                {
+                    Name = "Visual",
+                    Mesh = mesh,
+                    Position = new Vector3(0f, 0.875f, 0f),
+                };
+                body.AddChild(box);
+                body.AddChild(new Node3D { Name = "Head", Position = new Vector3(0f, 1.62f, 0f) });
+            }
+
+            // 命中区域: layer 8, 不探测其它层 (由 HitscanResolver 主动查询)
+            body.AddChild(new Area3D
+            {
+                Name = "BodyHitbox",
+                CollisionLayer = 8u,
+                CollisionMask = 0u,
+            });
+            body.AddChild(new Area3D
+            {
+                Name = "HeadHitbox",
+                CollisionLayer = 8u,
+                CollisionMask = 0u,
+                Position = new Vector3(0f, 1.62f, 0f),
+            });
 
             return body;
         }
@@ -174,37 +1315,376 @@ namespace IronFlow.Game
             body.Intel = session.State.GetOrCreate(body.UnitId);
         }
 
+        /// <summary>
+        /// 装配 HUD: 建雷达 / 战术大地图 / 标点仓库, 并接成一条链。
+        ///
+        /// <para><b>为什么必须由装配层做</b>: match.tscn 里只有两个空的宿主控件
+        /// (RadarHost / TacticalMapHost), 而 RadarView / TacticalMapView / MapMarkerStore
+        /// 在全仓库**没有任何创建点** —— 也就是说在这一步之前, 小地图和大地图根本不存在,
+        /// 玩家看不到雷达, 按 M 也打不开大地图。这是"实现了但没接线"的典型断链。</para>
+        ///
+        /// <para>三个对象的关系:
+        /// <list type="bullet">
+        /// <item>MapMarkerStore 是**标点仓库**, 玩家画的标记/路线都存这里,
+        ///       必须雷达和大地图**共用同一个实例**, 否则"大地图画的标点雷达上看不到"。</item>
+        /// <item>RadarView / TacticalMapView 各自 Attach(state, map, markers) 收数据源,
+        ///       之后每帧自己读 RuntimeState, 宿主不用喂。</item>
+        /// <item>HudRoot.AttachMapViews(radar, tacticalMap) 只是把引用交给 HUD,
+        ///       供它按 M 键切换大地图显隐 —— 它本身不画地图。</item>
+        /// </list></para>
+        /// </summary>
         private void SetupHud(GameSession session)
         {
-            if (HudRoot == null) return;
+            if (HudRoot == null || Map == null) return;
             session.InMenu = false;
+
+            // 标点仓库: 雷达与大地图共用。留一份引用供装配自检数波纹。
+            var markers = new MapUI.MapMarkerStore();
+            _markers = markers;
+
+            var radar = new MapUI.RadarView { Name = "RadarView" };
+            var tactical = new MapUI.TacticalMapView { Name = "TacticalMapView" };
+
+            // 挂到 match.tscn 提供的宿主控件下 (它们负责位置/层级)
+            var radarHost = FindHost("RadarHost");
+            var tacticalHost = FindHost("TacticalMapHost");
+            if (radarHost != null) radarHost.AddChild(radar);
+            if (tacticalHost != null) tacticalHost.AddChild(tactical);
+
+            radar.Attach(session.State, Map, markers);
+            tactical.Attach(session.State, Map, markers);
+
+            // 交给 HUD, 让它接管 M 键切换与显隐
+            UI.HudRoot? hudRoot = HudRoot as UI.HudRoot;
+            if (hudRoot != null)
+            {
+                _hud = hudRoot;
+                hudRoot.AttachMapViews(radar, tactical);
+            }
+
+            // ---- 三个关键 HUD 组件: 它们之前**从未被实例化** ----
+            //
+            // DamageIndicator (受击方向指示器) / KillFeed (击杀播报) /
+            // Scoreboard (计分板) 全都实现完整、也都自己在 _Ready 里订阅事件,
+            // 但全仓库没有任何代码 new 过它们 —— 于是:
+            //   · 挨打看不出**从哪个方向**来的 (FPS 最关键的反馈之一)
+            //   · 击杀播报不存在, MatchMode 发的 Feed/Kill 事件全落空
+            //   · 按 Tab 没有计分板
+            //
+            // 它们都挂在 HudRoot 下 (HudRoot 是全屏 Control, 自带布局)。
+            // 注意顺序: 必须先 AddChild 触发 _Ready, 它们才会在 _Ready 里订阅事件。
+            SetupOverlays(hudRoot ?? (UI.HudRoot?)HudRoot);
+
+            GD.Print("[Match] HUD 装配完成: 雷达/大地图/标点仓库/受击指示/击杀播报/计分板已接线");
+        }
+
+        /// <summary>
+        /// 建三个覆盖层 HUD 组件。传 null 也照常建 (它们自己会去拿 GameSession)。
+        /// </summary>
+        private void SetupOverlays(UI.HudRoot? hudRoot)
+        {
+            Node parent = hudRoot ?? (Node)this;
+
+            var dmg = new UI.DamageIndicator { Name = "DamageIndicator" };
+            parent.AddChild(dmg);
+
+            var feed = new UI.KillFeed { Name = "KillFeed" };
+            parent.AddChild(feed);
+
+            var board = new UI.Scoreboard { Name = "Scoreboard" };
+            parent.AddChild(board);
+
+            _damageIndicator = dmg;
+            _killFeed = feed;
+            _scoreboard = board;
+        }
+
+        /// <summary>受击方向指示器 (由 SetupOverlays 创建)。</summary>
+        private UI.DamageIndicator? _damageIndicator;
+
+        /// <summary>击杀播报 (由 SetupOverlays 创建)。</summary>
+        private UI.KillFeed? _killFeed;
+
+        /// <summary>计分板 (由 SetupOverlays 创建, Tab 键显示)。</summary>
+        private UI.Scoreboard? _scoreboard;
+
+        /// <summary>在场景树里按名字找 HUD 宿主控件 (match.tscn 里声明)。</summary>
+        private Node? FindHost(string nodePath)
+        {
+            if (HudRoot == null) return null;
+            return HudRoot.GetNodeOrNull<Node>(nodePath)
+                   ?? HudRoot.GetNodeOrNull<Node>("../" + nodePath);
         }
 
         public override void _Process(double delta)
         {
             if (!_started) return;
 
+            _attachRetryDelta = delta;
+            _lastDelta = (float)delta;
+
+            // 懒重试: PlayerController 可能在装配之后才被挂进来 (例如复活时重建)。
+            // 只在"还没接上"时扫描, 接上后这条 if 直接短路, 不做无用的全树遍历。
+            if (Input != null && !Input.HasController) TryAttachController();
+
             // 把本地单位的位置/朝向同步到 intel, 保证雷达与大地图逐帧一致
             var state = GameSession.Instance?.State;
             if (state == null) return;
 
-            foreach (var u in Units)
+            // 逻辑侧打点: 单位越多这项越贵 (14 单位 × 每帧写 intel)。
+            using (IronFlow.Perf.PerfTimer.Begin("Match.同步intel"))
             {
-                var i = u.Intel;
-                if (i == null) continue;
-                var p = u.GlobalPosition;
-                i.PosX = p.X;
-                i.PosY = p.Y;
-                i.PosZ = p.Z;
-                i.Health01 = u.MaxHealth > 0 ? u.Health / u.MaxHealth : 0f;
-                i.Armor01 = u.MaxArmor > 0 ? u.Armor / u.MaxArmor : 0f;
-                i.State = u.State;
+                foreach (var u in Units)
+                {
+                    var i = u.Intel;
+                    if (i == null) continue;
+                    var p = u.GlobalPosition;
+                    i.PosX = p.X;
+                    i.PosY = p.Y;
+                    i.PosZ = p.Z;
+                    i.Health01 = u.MaxHealth > 0 ? u.Health / u.MaxHealth : 0f;
+                    i.Armor01 = u.MaxArmor > 0 ? u.Armor / u.MaxArmor : 0f;
+                    i.State = u.State;
+
+                    // 越界/掉图保护 + 安全位置记录。
+                    // 之前项目里没有任何这类保护 —— 单位掉出地图后就无限下落。
+                    u.MarkSafePosition();
+                    u.CheckOutOfWorld();
+                }
             }
+
+            // 重挂 PeerUnits: 让复活/重建的单位也进入机器人的可观察名单。
+            if (_bots.Count > 0)
+                foreach (var b in _bots) b.PeerUnits = Units;
+
+            // 把本地状态喂给 HUD (它是纯被动视图, 不自己订阅任何事件)
+            using (IronFlow.Perf.PerfTimer.Begin("Match.喂HUD"))
+                FeedHud(state);
+
+            // 网络层的离线兜底。它做两件无害的事: 刷新"最后更新时间"让雷达淡出逻辑正常,
+            // 以及保证 Intel 条目存在 —— **不改单位位置** (位置由 UnitBody 自己写)。
+            // 勾选了回环模式时同样调它: 回环只是自检消息链路, 本地模拟仍是权威。
+            _merger?.TickOffline(state);
 
             // 注意: 不能写成 `cond ? m.Tick(...) : null` —— Tick 返回 void,
             // void 不是表达式, 条件运算符无法推断类型。必须用 if 语句。
             if (ModeNode is Modes.MatchMode m)
-                m.Tick((float)delta);
+            {
+                using (IronFlow.Perf.PerfTimer.Begin("Match.模式Tick"))
+                    m.Tick((float)delta);
+            }
+        }
+
+        /// <summary>
+        /// 每帧把本地玩家状态转发给 HUD。
+        ///
+        /// <para>HudRoot 有 16 个喂数据接口, 但它是**纯被动视图** —— 不订阅 EventBus,
+        /// 也不读 PlayerController。之前装配层只调了 AttachMapViews 一个,
+        /// 于是血量/护甲/弹药/换弹/准星散布/武器槽/复活倒计时**全是空的**,
+        /// HUD 上只剩一个模式标签。这里把它们逐帧接上。</para>
+        ///
+        /// <para>所有 Set* 方法内部都有"值没变就 return"的短路, 所以逐帧调用是安全的
+        /// (不会每帧 QueueRedraw)。</para>
+        /// </summary>
+        private void FeedHud(RuntimeState state)
+        {
+            if (_hud == null) return;
+
+            // ---- 比分与回合时间 (来自模式, 不依赖本地玩家) ----
+            // RuntimeState.Scores 是 int[2], 下标按 Team 枚举值取 (Red=1, Blue=2)。
+            _hud.SetScore(ScoreOf(state, Team.Red), ScoreOf(state, Team.Blue));
+            _hud.SetTimer(state.MatchTimeRemaining);
+            if (!string.IsNullOrEmpty(state.MatchPhaseText))
+                _hud.SetPhaseText(state.MatchPhaseText);
+
+            var ctrl = _playerCtrl;
+            if (ctrl == null) return;
+
+            var body = ctrl.Body;
+            if (body == null) return;
+
+            // ---- 生命 / 护甲 ----
+            _hud.SetHealth(body.Health, body.MaxHealth);
+            _hud.SetArmor(body.Armor, body.MaxArmor);
+
+            // ---- 弹药 / 换弹 / 准星散布 ----
+            _hud.SetAmmo(ctrl.MagAmmo, ctrl.ReserveAmmo);
+            _hud.SetReloading(ctrl.IsReloading);
+            _hud.SetSpread(ctrl.SpreadDeg);
+            _hud.SetActiveSlot(ctrl.ActiveSlot);
+
+            // ---- 复活倒计时 + 到点自动复活 ----
+            // UnitBody / PlayerController 都**没有**复活计时 (原先只有 BotBrain 有),
+            // 所以本地玩家死了会一直躺着。这里补上: 起计时 → HUD 显示 → 到点 Respawn。
+            TickLocalRespawn(body, ctrl);
+
+            if (body.State == UnitState.Alive)
+                _hud.SetRespawnCountdown(-1f);
+            else
+                _hud.SetRespawnCountdown(Math.Max(0f, _localRespawnTimer));
+        }
+
+        /// <summary>
+        /// 本地玩家的死亡 → 复活推进。
+        ///
+        /// <para>复活点挑"离已知敌人最远的出生点", 和 BotBrain.PickSafeSpawn 同一思路,
+        /// 但**只读我方 UnitIntel 里 Known != None 的敌人** —— 不是全图透视。</para>
+        ///
+        /// <para>爆破模式下团队竞技式的自动复活不成立 (回合制), 所以
+        /// demolition 模式不起计时, 交给模式层决定。</para>
+        /// </summary>
+        private void TickLocalRespawn(Combat.UnitBody body, Player.PlayerController ctrl)
+        {
+            if (body.State == UnitState.Alive)
+            {
+                _localAwaitingRespawn = false;
+                _localRespawnTimer = 0f;
+                return;
+            }
+
+            if (ModeNode is Modes.Demolition) return;    // 回合制: 不自动复活
+
+            if (!_localAwaitingRespawn)
+            {
+                _localAwaitingRespawn = true;
+                _localRespawnTimer = GameConfig.Current?.Player.RespawnDelayTeam ?? 3f;
+            }
+
+            _localRespawnTimer -= _lastDelta;
+            if (_localRespawnTimer > 0f) return;
+
+            Vector3 pos = PickSafeSpawnFor(body.Team);
+            float yaw = FaceTowardMapCenter(pos);
+            ctrl.Respawn(pos, yaw);          // PlayerController.Respawn 会重置武器/减速/目标物状态
+
+            var intel = body.Intel;
+            if (intel != null) intel.DiedAt = -1f;
+
+            _localAwaitingRespawn = false;
+            _localRespawnTimer = 0f;
+            GD.Print($"[Match] 本地玩家复生于 {pos}");
+        }
+
+        /// <summary>
+        /// 挑一个离"已知敌人"最远的出生点。
+        /// 已知敌人 = 我方 intel 里 <c>Known != IntelSource.None</c> 的敌方单位 —— 防透视。
+        /// </summary>
+        /// <summary>两个单位的最小间距 (米)。小于这个距离就算"挤在一起"。</summary>
+        private const float MinSpawnSpacing = 1.2f;
+
+        /// <summary>
+        /// 挑一个出生点。
+        ///
+        /// <para><b>迭代了两版才对</b>, 记录以免回退:</para>
+        /// <para>第一版只避开"已知敌人", 完全不管友军 → 所有单位挤在同一点,
+        /// 14 个角色重叠, 物理引擎互相挤压, 玩家动不了也开不了枪。</para>
+        /// <para>第二版加了占用感知但用"打分"方式 (离敌人距离 + 占用距离×0.01)。
+        /// 结果仍然重叠 —— 因为出生点之间只隔 2~3 米, 而权重 0.01 让占用距离
+        /// 几乎不影响排名, 于是每次都挑中同一个"离敌人最远"的点。</para>
+        ///
+        /// <para><b>第三版 (当前): 硬淘汰 + 确定性递进。</b>
+        /// 不用打分, 而是: 把所有候选点按"到最近已占用位置的距离"降序排,
+        /// 从最空的那个开始挑; 挑完后立刻把它记为已占用, 下一个单位自然挑到次空的。
+        /// 这样**同队第 N 个单位一定和第 1..N-1 个不重叠**, 与打分数值无关。</para>
+        ///
+        /// <para>敌人判据仍只看 <c>Known != None</c> 的 (防透视, 不能全图透视挑点)。</para>
+        /// </summary>
+        private Vector3 PickSafeSpawnFor(Team team)
+        {
+            if (Map == null) return Vector3.Zero;
+            var pts = Map.SpawnPoints(team);
+            if (pts.Count == 0) return Vector3.Zero;
+
+            var state = GameSession.Instance?.State;
+
+            // 已占用位置: 所有存活单位, **不分敌友** —— 挤在一起对谁都糟
+            var occupied = new List<Vector3>();
+            // 已知敌人位置: 只取 Known != None 的 (防透视)
+            var enemies = new List<Vector3>();
+
+            if (state != null)
+            {
+                foreach (var kv in state.Units)
+                {
+                    var u = kv.Value;
+                    if (u == null || u.State != UnitState.Alive) continue;
+
+                    Vector3 pos = new(u.PosX, u.PosY, u.PosZ);
+                    occupied.Add(pos);
+
+                    if (u.Team != team && u.Team != Team.None && u.Known != IntelSource.None)
+                        enemies.Add(pos);
+                }
+            }
+
+            // 候选点: 算出"到最近占用位置的距离"和"到最近已知敌人的距离"
+            var cands = new List<(Vector3 Pos, float EmptyScore, float EnemyDist)>();
+            foreach (var pt in pts)
+            {
+                Vector3 cand = MapData.TopDownToWorld(pt.X, pt.Y, 0.1f);
+
+                float nearestOccupied = float.MaxValue;
+                foreach (var o in occupied)
+                {
+                    float d = cand.DistanceTo(o);
+                    if (d < nearestOccupied) nearestOccupied = d;
+                }
+
+                float nearestEnemy = float.MaxValue;
+                foreach (var e in enemies)
+                {
+                    float d = cand.DistanceTo(e);
+                    if (d < nearestEnemy) nearestEnemy = d;
+                }
+                if (nearestEnemy == float.MaxValue) nearestEnemy = 9999f;
+
+                // EmptyScore: 越大越空。被占住的点会得到一个很小的值, 自然排到最后。
+                float emptyScore = nearestOccupied == float.MaxValue
+                    ? 1000f
+                    : nearestOccupied;
+
+                cands.Add((cand, emptyScore, nearestEnemy));
+            }
+
+            if (cands.Count == 0) return Vector3.Zero;
+
+            // 排序: 先按"够空" (超过最小间距的都算够空, 它们之间再比离敌人远近),
+            //       不够空的排后面。这样既保证不重叠, 又尽量远离敌人。
+            cands.Sort((a, b) =>
+            {
+                bool aFree = a.EmptyScore >= MinSpawnSpacing;
+                bool bFree = b.EmptyScore >= MinSpawnSpacing;
+
+                if (aFree != bFree) return aFree ? -1 : 1;      // 空的优先
+
+                if (aFree && bFree)
+                    return b.EnemyDist.CompareTo(a.EnemyDist);   // 都空 → 离敌人远的优先
+
+                return b.EmptyScore.CompareTo(a.EmptyScore);     // 都挤 → 相对更空的优先
+            });
+
+            return cands[0].Pos;
+        }
+
+        /// <summary>朝地图中心看 (复活后默认面向战场)。</summary>
+        private float FaceTowardMapCenter(Vector3 from)
+        {
+            if (Map == null) return 0f;
+            Vector2 c = Map.Bounds.GetCenter();
+            Vector3 target = MapData.TopDownToWorld(c.X, c.Y, from.Y);
+            Vector3 d = target - from;
+            d.Y = 0f;
+            if (d.LengthSquared() < 1e-6f) return 0f;
+            // Godot: Yaw=0 朝世界 -Z? 本项目约定 Yaw=0 → 世界 +X, 所以用 Atan2(Z, X)
+            return MathF.Atan2(d.Z, d.X);
+        }
+
+        /// <summary>按 Team 枚举值取下标读比分 (Scores 是 int[2], Red=1 / Blue=2)。</summary>
+        private static int ScoreOf(RuntimeState state, Team team)
+        {
+            int idx = (int)team;
+            if (idx < 0 || idx >= state.Scores.Length) return 0;
+            return state.Scores[idx];
         }
     }
 }

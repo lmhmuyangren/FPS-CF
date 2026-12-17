@@ -194,6 +194,87 @@ namespace IronFlow.Combat
         //  设计取舍: 无敌时间要给得**短** (默认 1.5s), 且**主动开火即解除**。
         //  否则会变成"复活后站着让人打也死不了"的赖皮机制。
         // ------------------------------------------------------------------
+        //  越界 / 掉图保护
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 地图边界 (俯视 x0,y0,x1,y1)。由装配层注入。
+        /// null = 不检查 (例如 headless 冒烟测试里没有地图)。
+        /// </summary>
+        public Godot.Rect2? WorldBounds { get; set; }
+
+        /// <summary>掉到这个世界高度以下就判定为"掉出地图"。</summary>
+        [Export] public float VoidY = -20f;
+
+        /// <summary>单位掉出地图的次数 (调试用)。</summary>
+        public int VoidFalls { get; private set; }
+
+        /// <summary>
+        /// 每帧物理步里调: 掉出地图就拉回出生点。
+        ///
+        /// <para><b>为什么必须有</b>: 项目里之前**没有任何越界保护**。
+        /// 对照实验实测到机器人在 3 秒内位移 294.6 米 —— 而地图只有 64×64 米
+        /// (对角线约 90 米), 说明它们穿墙/掉出地图后没人管, 一路掉下去。
+        /// 玩家同样会: 跳出去、被击退到墙外、踩空, 之后就是无限下落。</para>
+        ///
+        /// <para>处理方式: 传送回上一个安全位置 (RespawnPoint), 并计一次 VoidFalls。
+        /// **不扣分不判死** —— 掉图是引擎/关卡问题, 不该惩罚玩家。</para>
+        /// </summary>
+        public void CheckOutOfWorld(Vector3? safeSpawn = null)
+        {
+            if (State != UnitState.Alive) return;
+
+            Vector3 p = GlobalPosition;
+            bool outOfWorld = p.Y < VoidY;
+
+            if (!outOfWorld && WorldBounds.HasValue)
+            {
+                // 俯视边界 → 世界 XZ 平面 (Godot 约定: 俯视 y 对应世界 -z)
+                Rect2 b = WorldBounds.Value;
+                float wx0 = b.Position.X, wx1 = b.End.X;
+                float wz0 = -b.End.Y, wz1 = -b.Position.Y;
+
+                // 留 4 米余量: 边界墙本身有厚度, 贴太近会误判
+                const float margin = 4f;
+                outOfWorld = p.X < wx0 - margin || p.X > wx1 + margin
+                          || p.Z < wz0 - margin || p.Z > wz1 + margin;
+            }
+
+            if (!outOfWorld) return;
+
+            VoidFalls++;
+            Vector3 target = safeSpawn ?? _lastSafePos;
+            if (target == Vector3.Zero) return;
+
+            GlobalPosition = target;
+            Velocity = Vector3.Zero;      // 清掉下落速度, 否则拉回来还在往下坠
+            if (DebugLogVoid) GD.Print($"[Unit] {UnitId} 掉出地图, 已拉回 {target}");
+        }
+
+        /// <summary>是否在调试日志里报告掉图 (默认关, 14 个单位刷屏很难看)。</summary>
+        [Export] public bool DebugLogVoid { get; set; }
+
+        /// <summary>最近一次"确认安全"的位置, 掉图时拉回这里。</summary>
+        private Vector3 _lastSafePos;
+
+        /// <summary>
+        /// 记录安全位置。由移动代码在"踩在地上且没越界"时调用。
+        /// </summary>
+        public void MarkSafePosition()
+        {
+            if (State != UnitState.Alive) return;
+            if (!IsOnFloor()) return;
+            _lastSafePos = GlobalPosition;
+        }
+
+        /// <summary>
+        /// 显式指定安全位置 (出生点)。由装配层在生成单位时调用 ——
+        /// 那时单位还没落地, <see cref="MarkSafePosition"/> 的 IsOnFloor 判据不成立。
+        /// </summary>
+        public void MarkSafePositionAt(Vector3 pos)
+        {
+            _lastSafePos = pos;
+        }
 
         /// <summary>出生保护时长 (秒)。0 = 关闭该机制。</summary>
         [Export] public float SpawnProtectionDuration = 1.5f;

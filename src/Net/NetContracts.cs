@@ -219,6 +219,33 @@ namespace IronFlow.Net
     /// </summary>
     public static class NetPacket
     {
+        /// <summary>
+        /// <see cref="TryParse"/> 拒绝一个包的原因。
+        ///
+        /// <para>为什么用返回码而不是直接 GD.Print:
+        /// GD.Print 需要 Godot 引擎运行时。脱离引擎跑纯单元测试时调用它会段错误,
+        /// 而且连 <c>Engine.GetMainLoop()</c> 都不能用来探测 —— 访问 Godot.Engine
+        /// 的静态成员就会触发类型初始化, 一样崩。所以把"为什么失败"作为状态返回,
+        /// 由调用方 (在引擎内) 决定要不要打日志。这样解析函数本身保持纯函数。</para>
+        /// </summary>
+        public enum RejectReason
+        {
+            /// <summary>没有被拒绝。</summary>
+            None = 0,
+            /// <summary>数据太短, 连包头都不完整。</summary>
+            TooShort,
+            /// <summary>包头魔数不对 (不是本项目的包)。</summary>
+            BadMagic,
+            /// <summary>协议版本不匹配 —— 真实服务器应在握手阶段就拒掉这类对端。</summary>
+            ProtocolVersionMismatch,
+        }
+
+        /// <summary>
+        /// 最近一次 <see cref="TryParse"/> 的拒绝原因。仅在返回 false 时有意义。
+        /// 供引擎内的调用方打日志用; 纯单元测试可以完全忽略它。
+        /// </summary>
+        public static RejectReason LastParseRejectReason { get; private set; } = RejectReason.None;
+
         /// <summary>构造一个带包头的完整数据包。</summary>
         public static byte[] Create(NetPacketKind kind, byte[] body)
         {
@@ -251,7 +278,14 @@ namespace IronFlow.Net
             if (version != NetProtocol.ProtocolVersion)
             {
                 // 版本不匹配: 明确失败, 绝不猜。真实服务器应当在握手阶段就拒绝这类对端。
-                GD.Print($"[Net] 丢弃包: 协议版本不匹配 (对端 v{version}, 本地 v{NetProtocol.ProtocolVersion})");
+                //
+                // 这里**不能无条件调 GD.Print**: 它需要 Godot 引擎运行时,
+                // 脱离引擎跑纯单元测试 (tests/NetContractsSmoke) 时段错误 0xC0000005。
+                // 而且连 Engine.GetMainLoop() 都不能用来探测 —— 访问 Godot.Engine
+                // 的静态成员就会触发它的类型初始化, 同样崩。
+                // 唯一安全的做法是把日志挪出纯函数路径: 用返回码告诉调用方,
+                // 由调用方 (在引擎内) 决定要不要打日志。
+                LastParseRejectReason = RejectReason.ProtocolVersionMismatch;
                 return false;
             }
 

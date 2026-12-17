@@ -229,7 +229,10 @@ namespace IronFlow.MapUI
                 Rect2 row = new(area.Position.X + pad - 4f, y - 3f,
                     new Vector2(area.Size.X - pad * 2f + 8f, rowH));
 
-                bool hovered = row.HasPoint(Godot.Input.GetMousePosition());
+                // Godot.Input 没有 GetMousePosition (它是静态输入单例, 不提供鼠标坐标)。
+                // 用调用方 ci 的 GetGlobalMousePosition(): 返回相对所属 CanvasLayer 的坐标,
+                // 与 TacticalMapView.MouseCanvas (Viewport 坐标) 在本 HUD 下同一坐标系。
+                bool hovered = row.HasPoint(ci.GetGlobalMousePosition());
                 if (hovered || r.Drawing)
                     ci.DrawRect(row, MapTheme.WithAlpha(MapTheme.MarkerColor, r.Drawing ? 0.22f : 0.12f));
 
