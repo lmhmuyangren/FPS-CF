@@ -139,7 +139,17 @@ namespace IronFlow.Combat
         public UnitIntel? Intel { get; set; }
 
         public event Action<UnitIntel>? IntelChanged;
-        public event Action<float, bool>? Damaged;
+
+        /// <summary>
+        /// 受伤事件。
+        /// <para>参数: (伤害值, 是否爆头, **伤害来源世界坐标**, 攻击者 id)。</para>
+        /// <para>为什么必须带来源坐标: 受击方向指示器 (DamageIndicator) 要算"从哪打来的",
+        /// 受击减速 (ApplyHitFlinch) 也常配合方向做镜头抖动。只有伤害数值是不够的。</para>
+        /// <para>保留旧的 (float,bool) 重载签名兼容: 见 <see cref="DamagedLegacy"/>。</para>
+        /// </summary>
+        public event Action<float, bool, Vector3, int>? Damaged;
+
+        /// <summary>死亡事件。</summary>
         public event Action<UnitBody>? Died;
 
         // ---- 移动状态 (给脚步声/散布/雷达速度提示用) ----
@@ -231,7 +241,9 @@ namespace IronFlow.Combat
             if (IsSpawnProtected) return;
 
             Health = MathF.Max(0f, Health - amount);
-            Damaged?.Invoke(amount, headshot);
+
+            // 把来源位置一起广播 —— 方向指示器与镜头反馈都依赖它。
+            Damaged?.Invoke(amount, headshot, fromPos, attackerId);
             SyncIntel();
 
             if (Health <= 0f)

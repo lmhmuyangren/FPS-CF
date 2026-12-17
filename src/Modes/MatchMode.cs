@@ -224,9 +224,47 @@ namespace IronFlow.Modes
         /// <para>这里给派生类留一个"任意单位受伤"的钩子 (爆破模式用它打断下包/拆包),
         /// 基类默认什么都不做 —— 计时存储走 <see cref="NoteDamage"/>。</para>
         /// </summary>
-        protected virtual void OnUnitDamagedEvent(float amount, bool headshot)
+        protected virtual void OnUnitDamagedEvent(float amount, bool headshot, Vector3 fromPos, int attackerId)
         {
-            _ = amount; _ = headshot;
+            _ = amount; _ = headshot; _ = fromPos; _ = attackerId;
+
+            PublishDamageEvent(amount, headshot, fromPos, attackerId);
+        }
+
+        /// <summary>
+        /// 把一次受伤广播到事件总线。
+        /// <para>为什么需要这一步: <see cref="IronFlow.UI.DamageIndicator"/> 订阅的是
+        /// <c>EventBus.Damage</c>, 而 <c>UnitBody.Damaged</c> 是节点级事件 ——
+        /// 两者之间必须有人搭桥, 否则受击方向指示器永远不会亮。</para>
+        /// </summary>
+        private void PublishDamageEvent(float amount, bool headshot, Vector3 fromPos, int attackerId)
+        {
+            var bus = GameSession.Instance?.Bus;
+            if (bus == null) return;
+
+            // 本回调只知道攻击者 id, 受害者要从来源位置反推:
+            // 受击瞬间"离伤害来源最近的那个不是攻击者的单位"就是被打的人。
+            // 这比给 ApplyDamage 再加一个 victimId 参数更省事, 也够准 ——
+            // 因为弹道命中时来源点必然贴着受害者。
+            UnitBody? victim = null;
+            float bestDist = float.MaxValue;
+            foreach (var cand in _units)
+            {
+                if (cand == null || cand.UnitId == attackerId) continue;
+                if (cand.State != Core.UnitState.Alive) continue;
+                float d = cand.GlobalPosition.DistanceTo(fromPos);
+                if (d < bestDist) { bestDist = d; victim = cand; }
+            }
+            if (victim == null) return;
+
+            bus.Publish(new IronFlow.Game.DamageEvent
+            {
+                VictimUnitId = victim.UnitId,
+                AttackerUnitId = attackerId,
+                Amount = amount,
+                Headshot = headshot,
+                SourcePosition = fromPos,
+            });
         }
 
         /// <summary>单位死亡。派生类用它做"全歼判定"与爆破回合判定。</summary>

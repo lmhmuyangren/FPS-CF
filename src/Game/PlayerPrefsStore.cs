@@ -5,18 +5,23 @@ using System.Collections.Generic;
 namespace IronFlow.Game
 {
     /// <summary>
-    /// 玩家偏好设置持久化 (灵敏度 / FOV / 音量等)。
+    /// 玩家偏好设置持久化 (鼠标灵敏度 / FOV / 反转 Y / 音量)。
     ///
-    /// 存储位置: <c>user://player_prefs.json</c> (Godot 的用户数据目录)。
+    /// 存储位置: <c>user://player_prefs.json</c> —— Godot 的用户数据目录
+    /// (Windows 上是 %APPDATA%\Godot\app_userdata\&lt;项目名&gt;\)。
+    ///
     /// 设计原则:
     ///   - **任何失败都不抛异常**: 文件缺失 / JSON 损坏 / 写入失败一律退回默认值并打日志。
     ///   - 静态单例 <see cref="Instance"/>, 首次访问时自动 <see cref="Load"/> 一次。
     ///   - 修改值后调用 <see cref="Save"/> 落盘; 也可以攒着最后统一保存。
     ///
     /// 用法示例:
-    ///   float sens = PlayerPrefsStore.Instance.GetFloat("mouse_sensitivity", 0.0022f);
-    ///   PlayerPrefsStore.Instance.SetFloat("mouse_sensitivity", 0.003f);
+    ///   float sens = PlayerPrefsStore.Instance.GetFloat(PrefKeys.MouseSensitivity, 0.0022f);
+    ///   PlayerPrefsStore.Instance.SetFloat(PrefKeys.MouseSensitivity, 0.003f);
     ///   PlayerPrefsStore.Instance.Save();
+    ///
+    /// 契约注意: Godot 4 的容器是 <c>Godot.Collections.Dictionary</c>
+    /// (Dictionary&lt;string, Variant&gt;), 判存在用 ContainsKey, 不用 Contains。
     /// </summary>
     public sealed class PlayerPrefsStore
     {
@@ -24,18 +29,38 @@ namespace IronFlow.Game
 
         private static PlayerPrefsStore? _instance;
 
-        /// <summary>全局单例 (null-safe: 永远不会是 null)。</summary>
+        /// <summary>
+        /// 全局单例。首次访问时创建并自动从磁盘加载一次 (文件缺失/损坏时静默用默认值)。
+        /// 永远不会返回 null。
+        /// </summary>
         public static PlayerPrefsStore Instance
         {
             get
             {
-                if (_instance == null)
-                {
-                    _instance = new PlayerPrefsStore();
-                    _instance.Load();
-                }
+                _instance ??= CreateAndLoad();
                 return _instance;
             }
+        }
+
+        /// <summary>
+        /// 返回已存在的单例; 从未初始化过时返回 null (null-safe, 不触发加载)。
+        /// 供"可能早于单例初始化"的调用方做安全检查。
+        /// </summary>
+        public static PlayerPrefsStore? InstanceOrNull => _instance;
+
+        private static PlayerPrefsStore CreateAndLoad()
+        {
+            var s = new PlayerPrefsStore();
+            try
+            {
+                s.Load();
+            }
+            catch (Exception e)
+            {
+                // Load 内部已兜底, 这里只是双保险: 单例创建路径绝不允许抛异常。
+                GD.PrintErr($"[Prefs] 初始化异常, 使用默认值: {e.Message}");
+            }
+            return s;
         }
 
         private readonly Dictionary<string, Variant> _data = new();
@@ -57,14 +82,17 @@ namespace IronFlow.Game
                 return;
             }
 
-            using var f = FileAccess.Open(PrefFilePath, FileAccess.ModeFlags.Read);
-            if (f == null)
+            string text;
+            using (var f = FileAccess.Open(PrefFilePath, FileAccess.ModeFlags.Read))
             {
-                GD.PrintErr($"[Prefs] 无法打开偏好文件: {PrefFilePath} (错误 {FileAccess.GetOpenError()})");
-                return;
+                if (f == null)
+                {
+                    GD.PrintErr($"[Prefs] 无法打开偏好文件: {PrefFilePath} (错误 {FileAccess.GetOpenError()})");
+                    return;
+                }
+                text = f.GetAsText();
             }
 
-            string text = f.GetAsText();
             if (string.IsNullOrWhiteSpace(text))
             {
                 GD.Print("[Prefs] 偏好文件为空, 使用默认值");
@@ -80,23 +108,27 @@ namespace IronFlow.Game
                     return;
                 }
 
+                // Godot 4: 显式强转到 Godot.Collections.Dictionary (不要用 .AsString())。
                 var dict = (Godot.Collections.Dictionary)json;
-                foreach (var kv in dict)
+
+                // 枚举 Keys 得到的是 string (Dictionary<string, Variant> 的键类型)。
+                foreach (var k in dict.Keys)
                 {
-                    _data[kv.Key.AsString()] = (Variant)kv.Value;
+                    _data[k] = (Variant)dict[k];
                 }
 
-                GD.Print($"[Prefs] 已加载 { _data.Count } 项偏好设置");
+                GD.Print($"[Prefs] 已加载 {_data.Count} 项偏好设置");
             }
             catch (Exception e)
             {
-                GD.PrintErr($"[Prefs] 解析偏好文件失败: {e.Message}");
+                // 文件损坏 (手写坏 JSON 等) 也走这里: 清库回默认值, 绝不抛。
+                GD.PrintErr($"[Prefs] 解析偏好文件失败, 回退默认值: {e.Message}");
                 _data.Clear();
             }
         }
 
         /// <summary>
-        /// 把当前内存中的偏好写回磁盘。有变更时才写 (由 <c>_dirty</c> 标记)。
+        /// 把当前内存中的偏好写回磁盘。有变更时才写 (由脏标记控制)。
         /// 写入失败只打日志, 不抛异常。
         /// </summary>
         public void Save()
@@ -116,24 +148,25 @@ namespace IronFlow.Game
                 return;
             }
 
-            using var f = FileAccess.Open(PrefFilePath, FileAccess.ModeFlags.Write);
-            if (f == null)
+            using (var f = FileAccess.Open(PrefFilePath, FileAccess.ModeFlags.Write))
             {
-                GD.PrintErr($"[Prefs] 无法写入偏好文件: {PrefFilePath} (错误 {FileAccess.GetOpenError()})");
-                return;
+                if (f == null)
+                {
+                    GD.PrintErr($"[Prefs] 无法写入偏好文件: {PrefFilePath} (错误 {FileAccess.GetOpenError()})");
+                    return;
+                }
+                f.StoreString(json);
+                f.Flush();
             }
 
-            f.StoreString(json);
-            f.Flush();   // Godot 4 的 FileAccess 有 Flush 方法
-
             _dirty = false;
-            GD.Print($"[Prefs] 已保存 { _data.Count } 项偏好到 {PrefFilePath}");
+            GD.Print($"[Prefs] 已保存 {_data.Count} 项偏好到 {PrefFilePath}");
         }
 
-        // ---------------------------------------------------------------- 类型化读写
+        // ---------------------------------------------------------------- 类型化读取
 
         /// <summary>
-        /// 读取 float。键不存在时返回 <paramref name="fallback"/>。
+        /// 读取 float。键不存在 (或类型不符) 时返回 <paramref name="fallback"/>。
         /// </summary>
         public float GetFloat(string key, float fallback)
         {
@@ -148,7 +181,7 @@ namespace IronFlow.Game
         }
 
         /// <summary>
-        /// 读取 bool。键不存在时返回 <paramref name="fallback"/>。
+        /// 读取 bool。键不存在 (或类型不符) 时返回 <paramref name="fallback"/>。
         /// </summary>
         public bool GetBool(string key, bool fallback)
         {
@@ -162,7 +195,7 @@ namespace IronFlow.Game
         }
 
         /// <summary>
-        /// 读取 int。键不存在时返回 <paramref name="fallback"/>。
+        /// 读取 int。键不存在 (或类型不符) 时返回 <paramref name="fallback"/>。
         /// </summary>
         public int GetInt(string key, int fallback)
         {
@@ -177,16 +210,20 @@ namespace IronFlow.Game
         }
 
         /// <summary>
-        /// 读取 string。键不存在时返回 <paramref name="fallback"/>。
+        /// 读取 string。键不存在 (或类型不符) 时返回 <paramref name="fallback"/>。
         /// </summary>
         public string GetString(string key, string fallback)
         {
             if (!_data.TryGetValue(key, out var v)) return fallback;
 
-            return v.VariantType == Variant.Type.String ? v.AsString() : fallback;
+            return v.VariantType switch
+            {
+                Variant.Type.String => v.AsString(),
+                _ => fallback,
+            };
         }
 
-        // ---------------------------------------------------------------- 写入 (自动标脏)
+        // ---------------------------------------------------------------- 类型化写入 (自动标脏)
 
         /// <summary>写入 float 并标记需要保存。</summary>
         public void SetFloat(string key, float value)
@@ -218,22 +255,16 @@ namespace IronFlow.Game
 
         // ---------------------------------------------------------------- 辅助
 
-        /// <summary>
-        /// 判断某个键是否存在于内存中 (不检查磁盘)。
-        /// </summary>
+        /// <summary>判断某个键是否存在于内存中 (不检查磁盘)。</summary>
         public bool Has(string key) => _data.ContainsKey(key);
 
-        /// <summary>
-        /// 删除一个键并标记需要保存。
-        /// </summary>
+        /// <summary>删除一个键并标记需要保存。</summary>
         public void Remove(string key)
         {
             if (_data.Remove(key)) _dirty = true;
         }
 
-        /// <summary>
-        /// 清空所有偏好并标记需要保存。
-        /// </summary>
+        /// <summary>清空所有偏好并标记需要保存。</summary>
         public void Clear()
         {
             if (_data.Count == 0) return;
@@ -244,13 +275,23 @@ namespace IronFlow.Game
 
     /// <summary>
     /// 偏好键名常量。集中定义, 避免硬编码字符串散落各处。
+    /// 值域约定见 <c>src/UI/SettingsPanel.cs</c>。
     /// </summary>
     public static class PrefKeys
     {
+        /// <summary>鼠标灵敏度 (弧度/像素)。默认来自 config_global.yaml 的 player.mouse_sensitivity_default。</summary>
         public const string MouseSensitivity = "mouse_sensitivity";
+
+        /// <summary>视野 FOV (度)。默认来自 config_global.yaml 的 player.fov。</summary>
         public const string Fov = "fov";
+
+        /// <summary>反转 Y 轴。</summary>
         public const string InvertY = "invert_y";
+
+        /// <summary>主音量 0..1。</summary>
         public const string MasterVolume = "master_volume";
+
+        /// <summary>音效音量 0..1。</summary>
         public const string SfxVolume = "sfx_volume";
     }
 }
