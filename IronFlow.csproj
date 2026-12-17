@@ -29,6 +29,17 @@
 
     <Deterministic>true</Deterministic>
 
+    <!--
+      关闭 SourceLink: 它硬编码假设 SHA-1 提交哈希,
+      本仓库使用 SHA-256 (与远端 GitHub 仓库一致), 会让构建报
+      "RevisionId 的值不是有效的提交哈希"。
+      本项目不需要从 NuGet 包反向定位源码, 关掉即可。
+    -->
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <IncludeSymbols>false</IncludeSymbols>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
+
     <!-- Godot 源生成器产生的可空告警在编辑器工程里很常见, 这里放宽 -->
     <NoWarn>CS8632;CS0436;CS0649</NoWarn>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
@@ -66,6 +77,10 @@
   <ItemGroup>
     <Compile Remove=".build/**/*.cs" />
     <Compile Remove="tools/**/*.cs" />
+    <!-- 测试工程是独立的 csproj, 主工程不能把它编进来
+         (否则 tests/NetContractsSmoke/Stubs.cs 里的 HitBone 替身会与
+          src/Combat/UnitBody.cs 的正式定义冲突, 报 CS0101) -->
+    <Compile Remove="tests/**/*.cs" />
   </ItemGroup>
 
 </Project>

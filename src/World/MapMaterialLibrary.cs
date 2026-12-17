@@ -393,15 +393,15 @@ namespace IronFlow.World
         {
             if (string.IsNullOrEmpty(id)) return "";
             string m = id!.ToLowerInvariant();
-            if (m.ContainsKey("crate") || m.ContainsKey("wood")) return "tex_crate_wood";
-            if (m.ContainsKey("barrel") || m.ContainsKey("metal_plate") || m.ContainsKey("steel")) return "tex_metal_plate";
-            if (m.ContainsKey("rust") || m.ContainsKey("ramp")) return "tex_metal_rust";
-            if (m.ContainsKey("grate") || m.ContainsKey("fence")) return "tex_grate";
-            if (m.ContainsKey("tile")) return "tex_floor_tiles";
-            if (m.ContainsKey("asphalt") || m.ContainsKey("road")) return "tex_asphalt";
-            if (m.ContainsKey("plaster") || m.ContainsKey("drywall")) return "tex_wall_plaster";
-            if (m.ContainsKey("concrete") || m.ContainsKey("wall") || m.ContainsKey("barrier")
-                || m.ContainsKey("platform") || m.ContainsKey("floor")) return "tex_wall_concrete";
+            if (m.Contains("crate") || m.Contains("wood")) return "tex_crate_wood";
+            if (m.Contains("barrel") || m.Contains("metal_plate") || m.Contains("steel")) return "tex_metal_plate";
+            if (m.Contains("rust") || m.Contains("ramp")) return "tex_metal_rust";
+            if (m.Contains("grate") || m.Contains("fence")) return "tex_grate";
+            if (m.Contains("tile")) return "tex_floor_tiles";
+            if (m.Contains("asphalt") || m.Contains("road")) return "tex_asphalt";
+            if (m.Contains("plaster") || m.Contains("drywall")) return "tex_wall_plaster";
+            if (m.Contains("concrete") || m.Contains("wall") || m.Contains("barrier")
+                || m.Contains("platform") || m.Contains("floor")) return "tex_wall_concrete";
             return "";
         }
 
@@ -417,7 +417,7 @@ namespace IronFlow.World
                          "concrete_floor", "asphalt",
                      })
             {
-                if (_byId.TryGetValue(key, out var def) && m.ContainsKey(key)) return def;
+                if (_byId.TryGetValue(key, out var def) && m.Contains(key)) return def;
             }
             return null;
         }

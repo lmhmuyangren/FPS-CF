@@ -17,7 +17,7 @@ namespace IronFlow.Core
                 throw new FileNotFoundException("地图文件不存在: " + path);
 
             string text = File.ReadAllText(path);
-            Variant? v = Json.ParseString(YamlToJson(text));
+            Variant v = Json.ParseString(YamlToJson(text));
             if (v.VariantType != Variant.Type.Dictionary)
                 throw new Exception("地图 YAML 解析失败: " + path);
 
@@ -32,8 +32,8 @@ namespace IronFlow.Core
             map.RecommendedPlayers = IntArray(d, "recommended_players");
 
             var b = Dict(d, "bounds");
-            map.Bounds = new Rect2(Num(b, "x0"), Num(b, "y0"),
-                Num(b, "x1") - Num(b, "x0"), Num(b, "y1") - Num(b, "y0"));
+            map.Bounds = new Rect2((float)Num(b, "x0"), (float)Num(b, "y0"),
+                (float)(Num(b, "x1") - Num(b, "x0")), (float)(Num(b, "y1") - Num(b, "y0")));
 
             var g = Dict(d, "grid");
             map.GridCell = (float)Num(g, "cell", 4.0);
@@ -164,10 +164,10 @@ namespace IronFlow.Core
                 if (!box.BlocksSight) continue;
                 if (box.Top - box.Bottom < 1.2f) continue;      // 半高掩体不遮挡雷达
                 if (box.IsSlope) continue;
-                int x0 = ClampI((int)Math.Floor(box.Rect.Position.X / cell), 0, w - 1);
-                int x1 = ClampI((int)MathF.Ceil(box.Rect.End.X / cell), 0, w - 1);
-                int y0 = ClampI((int)Math.Floor(box.Rect.Position.Y / cell), 0, h - 1);
-                int y1 = ClampI((int)MathF.Ceil(box.Rect.End.Y / cell), 0, h - 1);
+                int x0 = ClampI((int)System.Math.Floor(box.Rect.Position.X / cell), 0, w - 1);
+                int x1 = ClampI((int)System.Math.Ceiling(box.Rect.End.X / cell), 0, w - 1);
+                int y0 = ClampI((int)System.Math.Floor(box.Rect.Position.Y / cell), 0, h - 1);
+                int y1 = ClampI((int)System.Math.Ceiling(box.Rect.End.Y / cell), 0, h - 1);
                 for (int y = y0; y <= y1; y++)
                     for (int x = x0; x <= x1; x++)
                         map.SolidCells[y * w + x] = true;
@@ -357,7 +357,7 @@ namespace IronFlow.Core
                 sb.Append(c);
             }
             string outS = sb.ToString();
-            while (outS.ContainsKey("  ")) outS = outS.Replace("  ", " ");
+            while (outS.Contains("  ")) outS = outS.Replace("  ", " ");
             return outS.Trim();
         }
 
@@ -474,6 +474,18 @@ namespace IronFlow.Core
         private static Godot.Collections.Array Array(Variant v)
             => v.VariantType == Variant.Type.Array ? (Godot.Collections.Array)v : null;
 
+        // 两参重载: 取父字典下的子容器。
+        // 命名刻意与 ChildDict/ChildArray 保持一致的风格, 但供本类内部使用。
+        private static Godot.Collections.Dictionary Dict(Godot.Collections.Dictionary parent, string k)
+            => parent != null && parent.ContainsKey(k)
+                ? (parent[k].VariantType == Variant.Type.Dictionary ? (Godot.Collections.Dictionary)parent[k] : null)
+                : null;
+
+        private static Godot.Collections.Array Array(Godot.Collections.Dictionary parent, string k)
+            => parent != null && parent.ContainsKey(k)
+                ? (parent[k].VariantType == Variant.Type.Array ? (Godot.Collections.Array)parent[k] : null)
+                : null;
+
         private static bool HasKey(Godot.Collections.Dictionary d, string k)
             => d != null && d.ContainsKey(k);
 
@@ -499,7 +511,7 @@ namespace IronFlow.Core
         private static string[] StrArray(Godot.Collections.Dictionary d, string k)
         {
             var a = Array(d, k);
-            if (a == null) return Array.Empty<string>();
+            if (a == null) return System.Array.Empty<string>();
             var list = new List<string>(a.Count);
             foreach (var v in a) list.Add(v.AsString());
             return list.ToArray();
@@ -508,7 +520,7 @@ namespace IronFlow.Core
         private static int[] IntArray(Godot.Collections.Dictionary d, string k)
         {
             var a = Array(d, k);
-            if (a == null) return Array.Empty<int>();
+            if (a == null) return System.Array.Empty<int>();
             var list = new List<int>(a.Count);
             foreach (var v in a) list.Add((int)v.AsDouble());
             return list.ToArray();

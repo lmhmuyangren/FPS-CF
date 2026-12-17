@@ -118,8 +118,9 @@ namespace IronFlow.Combat
                 }
                 else
                 {
-                    MagAmmo = System.MathF.Min(MagAmmo, def.Mag);
-                    ReserveAmmo = System.MathF.Min(ReserveAmmo, def.MaxReserve);
+                    // MagAmmo / def.Mag 都是 int -> 用 Math.Min (MathF 只处理 float)
+                    MagAmmo = System.Math.Min(MagAmmo, def.Mag);
+                    ReserveAmmo = System.Math.Min(ReserveAmmo, def.MaxReserve);
                 }
                 _throwCount = def.IsThrowable ? def.Count : 0;
             }
@@ -327,7 +328,7 @@ namespace IronFlow.Combat
             if (dir.LengthSquared() < 1e-6f) dir = new Vector3(0f, 0f, -1f);
             dir = dir.Normalized();
 
-            float bestDot = Mathf.Cos(30f * Mathf.DegToRad);   // 60 度锥
+            float bestDot = Mathf.Cos(Mathf.DegToRad(30f));   // 60 度锥
             UnitBody? best = null;
             float bestDist = 0f;
 
@@ -525,7 +526,7 @@ namespace IronFlow.Combat
             if (d == null) { State = WeaponState.Idle; return; }
 
             int need = d.Mag - MagAmmo;
-            int take = System.MathF.Min(need, ReserveAmmo);
+            int take = System.Math.Min(need, ReserveAmmo);   // int 运算用 Math.Min
             MagAmmo += take;
             ReserveAmmo -= take;
 

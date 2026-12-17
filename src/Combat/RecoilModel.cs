@@ -85,8 +85,12 @@ namespace IronFlow.Combat
 
             // 偏移上限: 防止超长连发把镜头顶到天上 (以单发 recoil_v × 12 为软上限)
             float maxDeg = _weapon.RecoilV * 12f + 4f;
-            CurrentOffsetDeg.X = System.Math.Clamp(CurrentOffsetDeg.X, -maxDeg, maxDeg);
-            CurrentOffsetDeg.Y = System.Math.Clamp(CurrentOffsetDeg.Y, -maxDeg * 1.4f, maxDeg * 1.4f);
+            // Vector2 是值类型, `CurrentOffsetDeg.X = ...` 会改到属性的**副本**上 (CS1612)。
+            // 必须读出来改完再整体赋回。
+            Vector2 off = CurrentOffsetDeg;
+            off.X = System.Math.Clamp(off.X, -maxDeg, maxDeg);
+            off.Y = System.Math.Clamp(off.Y, -maxDeg * 1.4f, maxDeg * 1.4f);
+            CurrentOffsetDeg = off;
 
             _firing = true;
             _shotIndex++;
@@ -131,6 +135,6 @@ namespace IronFlow.Combat
 
         /// <summary>把累积偏移转成弧度 (相机直接可用)。</summary>
         public Vector2 CurrentOffsetRad =>
-            new(CurrentOffsetDeg.X * Mathf.DegToRad, CurrentOffsetDeg.Y * Mathf.DegToRad);
+            new(Mathf.DegToRad(CurrentOffsetDeg.X), Mathf.DegToRad(CurrentOffsetDeg.Y));
     }
 }

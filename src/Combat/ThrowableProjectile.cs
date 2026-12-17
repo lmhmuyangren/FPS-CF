@@ -97,7 +97,9 @@ namespace IronFlow.Combat
             Vector3 dir = direction.LengthSquared() > 1e-6f ? direction.Normalized() : new Vector3(1f, 0f, 0f);
             LinearVelocity = dir * speed;
             // 随机自旋让落地翻滚更自然
-            AngularVelocity = new Vector3(GD.RandRange(-6f, 6f), GD.RandRange(-6f, 6f), GD.RandRange(-6f, 6f));
+            // GD.RandRange 返回 double, Vector3 构造要 float -> 显式转换。
+            // (用 float 字面量传参时重载会选 Double 版本, 所以这里必须转。)
+            AngularVelocity = new Vector3((float)GD.RandRange(-6.0, 6.0), (float)GD.RandRange(-6.0, 6.0), (float)GD.RandRange(-6.0, 6.0));
             _primed = true;
         }
 

@@ -106,6 +106,9 @@ namespace IronFlow.Net
     /// </summary>
     public partial class SnapshotMerger : Node
     {
+
+        /// <summary>宿主每帧通过 Tick(delta) 传入的帧间隔; 未驱动时为 0。</summary>
+        private double _lastDelta;
         // ---------------------------------------------------------------------------
         // 配置
         // ---------------------------------------------------------------------------
@@ -372,8 +375,11 @@ namespace IronFlow.Net
         /// <summary>当前帧长。脱离场景树时退回 60Hz 假设。</summary>
         private double FrameDelta()
         {
-            var tree = GetTree();
-            return tree != null ? tree.ProcessDelta : 1.0 / 60.0;
+            // Godot 4.8 的 SceneTree **没有** ProcessDelta 属性 (已查 GodotSharp.xml)。
+            // 节点内没有直接读"上一帧 delta"的公开入口, 因此:
+            //   - 宿主每帧调 Tick(delta) 时会更新 _lastDelta
+            //   - 没被驱动时退回 60Hz 的假设
+            return _lastDelta > 0.0 ? _lastDelta : 1.0 / 60.0;
         }
 
         /// <summary>

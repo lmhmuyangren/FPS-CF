@@ -57,7 +57,7 @@ namespace IronFlow.Modes
         /// </summary>
         private readonly Dictionary<int, float> _respawnTimers = new();
 
-        /// <summary>本队最近使用的复活点 (下一轮同队复活时用来错开距离)。</summary>
+        /// <summary>本队最近使用的复活点 (下一轮同队复活时用来错开距离)。键 = Scores 下标。</summary>
         private readonly Dictionary<int, Vector3> _lastSpawn = new();
 
         /// <summary>上一次检查"是否达上限"的比分快照, 避免每帧重复判定。</summary>
@@ -140,9 +140,9 @@ namespace IronFlow.Modes
                 var u = UnitById(id);
                 if (u == null || u.State == UnitState.Alive) continue;
 
-                _lastSpawn.TryGetValue(u.Team, out var prev);
+                _lastSpawn.TryGetValue(ScoreIndex(u.Team), out var prev);
                 Vector3 pos = RespawnUnit(u, prev);
-                _lastSpawn[u.Team] = pos;
+                _lastSpawn[ScoreIndex(u.Team)] = pos;
 
                 var intel = State.GetOrCreate(id);
                 PublishFeed($"{intel.Name} 已重新部署");
@@ -276,8 +276,8 @@ namespace IronFlow.Modes
             if (RespawnDelay <= 0f)
             {
                 // 配置成 0 表示立即复活
-                _lastSpawn.TryGetValue(u.Team, out var prev);
-                _lastSpawn[u.Team] = RespawnUnit(u, prev);
+                _lastSpawn.TryGetValue(ScoreIndex(u.Team), out var prev);
+                _lastSpawn[ScoreIndex(u.Team)] = RespawnUnit(u, prev);
                 return;
             }
 

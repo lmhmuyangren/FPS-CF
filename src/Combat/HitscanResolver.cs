@@ -28,10 +28,7 @@ namespace IronFlow.Combat
         public const string GroupUnits = "units";
         public const string GroupThrowable = "throwable";
 
-        /// <summary>
-        /// 穿透能力分档阈值。数据表 penetration 是 0-100 的连续值,
-        /// 但"能不能穿过某种表面"必须离散成有限档, 否则薄木板和承重墙会一个结论。
-        /// </summary>
+        /// <summary>各穿透分档的阈值 (武器穿透力低于此值就打不穿该表面)。</summary>
         public static float SurfaceThreshold(SurfaceKind kind) => kind switch
         {
             SurfaceKind.None => 0f,
@@ -128,7 +125,7 @@ namespace IronFlow.Combat
             Material = material ?? "";
             BlocksBullet = blocksBullet;
             Destructible = destructible;
-            Kind = ClassifyMaterial(Material);
+            Kind = Ballistics.ClassifyMaterial(Material);
         }
 
         public readonly float PenetrationThreshold => Ballistics.SurfaceThreshold(Kind);
@@ -290,7 +287,10 @@ namespace IronFlow.Combat
                     WorldPos = c.Point,
                     WorldNormal = worldNormal,
                     TargetUnitId = -1,
-                    TargetNode = c.BodyRoot ?? c.HitNode,
+                    // Cast 里存的是 Node?(命中盒可能是 Area3D 等非 Node3D),
+                    // 而 HitResult.TargetNode 声明为 Node3D?。用 as 安全降级,
+                    // 拿不到 Node3D 时置 null —— 调用方本来就要判空。
+                    TargetNode = (c.BodyRoot ?? c.HitNode) as Node3D,
                     RawDamage = w != null ? w.DamageAt(c.Distance) : 0f,
                     Penetrated = penetrations > 0,
                     PenetrationCount = penetrations,
@@ -324,7 +324,7 @@ namespace IronFlow.Combat
         public static Vector3 ConeDirection(Vector3 direction, float spreadDeg)
         {
             Vector3 dir = direction.Normalized();
-            float radiusRatio = Mathf.Sin(spreadDeg * Mathf.DegToRad);
+            float radiusRatio = Mathf.Sin(Mathf.DegToRad(spreadDeg));
             if (radiusRatio <= 0f) return dir;
 
             float r = radiusRatio * Mathf.Sqrt(GD.Randf());
@@ -353,8 +353,13 @@ namespace IronFlow.Combat
 
         private static PhysicsDirectSpaceState3D? SpaceFor(Node? context)
         {
-            Node? root = context ?? Engine.GetMainLoop();
-            Viewport? vp = root != null ? root.GetViewport() : null;
+            // 有 context 就用它的视口; 否则从当前场景树的根视口兜底。
+            // 注意: Engine.GetMainLoop() 返回 MainLoop 而非 Node/SceneTree,
+            // 不能直接当 context 用, 也不能对它用 ?? 。
+            // Engine.GetMainLoop() 返回 MainLoop (不是 Node / SceneTree), 不能当 context 用。
+            // 调用方没传 context 时返回 null —— 射线查询没有物理空间就是查不了,
+            // 与其猜一个视口, 不如让调用方拿到 null 后自行处理 (Resolve 已有判空路径)。
+            Viewport? vp = context != null ? context.GetViewport() : null;
             return vp != null ? vp.GetWorld3D()?.DirectSpaceState : null;
         }
 

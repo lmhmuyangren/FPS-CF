@@ -124,7 +124,9 @@ namespace IronFlow.World
             if (tree == null) return;
 
             Vector3 center = GlobalPosition;
-            Godot.Collections.Array? nodes = tree.GetNodesInGroup("units");
+            // GetNodesInGroup 返回泛型 Array<Node>; 这里按下面的遍历方式取成非泛型 Array,
+            // 以便沿用 Variant 语义逐项判定 (泛型→非泛型只有显式转换)。
+            Godot.Collections.Array? nodes = (Godot.Collections.Array?)tree.GetNodesInGroup("units");
             if (nodes == null || nodes.Count == 0) return;
 
             DamagePipeline? pipeline = DamagePipeline.Current;

@@ -201,7 +201,10 @@ namespace IronFlow.Game
                 i.State = u.State;
             }
 
-            ModeNode is Modes.MatchMode m ? m.Tick((float)delta) : null;
+            // 注意: 不能写成 `cond ? m.Tick(...) : null` —— Tick 返回 void,
+            // void 不是表达式, 条件运算符无法推断类型。必须用 if 语句。
+            if (ModeNode is Modes.MatchMode m)
+                m.Tick((float)delta);
         }
     }
 }

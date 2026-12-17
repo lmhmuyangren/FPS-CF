@@ -476,6 +476,12 @@ namespace IronFlow.MapUI
         /// <summary>保持色相、只调透明度。</summary>
         public static Color WithAlpha(Color c, float alpha) => new(c.R, c.G, c.B, Clamp01(alpha));
 
+        /// <summary>整圆 = 2π。Godot 的 <c>Mathf.Tau</c> 就是这个值。</summary>
+        private const float Tau = Mathf.Tau;
+
+        /// <summary>半圆 = π/2。Godot 没有这个常量, 用 π/2 现算。</summary>
+        private const float HalfPi = Mathf.Pi * 0.5f;
+
         private static float Clamp01(float v) => v < 0f ? 0f : (v > 1f ? 1f : v);
 
         // ------------------------------------------------------------------
@@ -510,7 +516,7 @@ namespace IronFlow.MapUI
             if (!blocksSight)
                 fill = WithAlpha(fill, fill.A * 0.72f);
 
-            ci.DrawPolygon(new Vector2[] { a, b, c, d }, fill);
+            ci.DrawColoredPolygon(new Vector2[] { a, b, c, d }, fill);
 
             var pts = new Vector2[] { a, b, c, d, a };
             if (lowCover) DrawDashedLoop(ci, pts, WithAlpha(edge, edge.A * 0.9f), edgeWidth);
@@ -543,7 +549,7 @@ namespace IronFlow.MapUI
             Vector2 d = p.Project(new Vector2(rectTopDown.Position.X, rectTopDown.End.Y));
 
             // 填充非常淡: 大地图上区域框不能盖住墙体信息
-            ci.DrawPolygon(new Vector2[] { a, b, cc, d }, WithAlpha(c, 0.10f));
+            ci.DrawColoredPolygon(new Vector2[] { a, b, cc, d }, WithAlpha(c, 0.10f));
             ci.DrawPolyline(new Vector2[] { a, b, cc, d, a }, WithAlpha(c, 0.75f), width);
 
             if (!showShort) return;
@@ -552,7 +558,7 @@ namespace IronFlow.MapUI
 
             Vector2 center = p.Project(rectTopDown.GetCenter());
             Vector2 ts = MeasureText(ci, letter, (float)fontSize);
-            DrawText(ci, letter, center - ts * 0.5f, WithAlpha(c, 0.95f), (float)fontSize);
+            DrawText(ci, letter, center - ts * 0.5f, WithAlpha(c, 0.95f), fontSize);
         }
 
         /// <summary>
@@ -580,7 +586,7 @@ namespace IronFlow.MapUI
 
             var tri = new Vector2[] { tip, backL, notch, backR };
             Color body = WithAlpha(teamColor, alpha);
-            ci.DrawPolygon(tri, body);
+            ci.DrawColoredPolygon(tri, body);
 
             float w = isLocal ? 2f : 1.2f;
             ci.DrawPolyline(new Vector2[] { tip, backL, notch, backR, tip },
@@ -589,8 +595,8 @@ namespace IronFlow.MapUI
             if (isLocal)
             {
                 // 本地玩家: 外面再套一圈细环, 在密集人群中也不会认错
-                ci.DrawArc(center, s * 1.45f, 0f, MathHelper.Tau, 24,
-                    WithAlpha(Colors.White, alpha * 0.55f), true, 1.2f);
+                ci.DrawArc(center, s * 1.45f, 0f, Tau, 24,
+                    WithAlpha(Colors.White, alpha * 0.55f), 1.2f, true);
             }
         }
 
@@ -627,8 +633,8 @@ namespace IronFlow.MapUI
             if (planted)
             {
                 // 已下包: 外圈脉冲环, 越接近爆炸越亮
-                ci.DrawArc(c, size * (2.0f + pulse * 1.4f), 0f, MathHelper.Tau, 28,
-                    WithAlpha(BombColor, 0.30f + 0.55f * pulse), true, 1.6f);
+                ci.DrawArc(c, size * (2.0f + pulse * 1.4f), 0f, Tau, 28,
+                    WithAlpha(BombColor, 0.30f + 0.55f * pulse), 1.6f, true);
             }
 
             // 菱形主体 (比圆形更像"雷管"), 与任何现有产品的 C4 图形无关
@@ -640,7 +646,7 @@ namespace IronFlow.MapUI
                 c + new Vector2(0f, s),
                 c + new Vector2(-s, 0f),
             };
-            ci.DrawPolygon(diamond, WithAlpha(BombColor, planted ? (0.55f + 0.45f * pulse) : 0.95f));
+            ci.DrawColoredPolygon(diamond, WithAlpha(BombColor, planted ? (0.55f + 0.45f * pulse) : 0.95f));
             ci.DrawPolyline(new Vector2[] { diamond[0], diamond[1], diamond[2], diamond[3], diamond[0] },
                 WithAlpha(Darken(BombColor, 0.5f), 0.9f), 1f);
 
@@ -669,8 +675,8 @@ namespace IronFlow.MapUI
 
             Vector2 pos = p.Project(topDownPos);
             // 双层环: 外环虚、内环实, 表示"声音正在扩散"
-            ci.DrawArc(pos, r, 0f, MathHelper.Tau, 32, WithAlpha(c, 0.55f * a), true, 1.4f);
-            ci.DrawArc(pos, r * 0.62f, 0f, MathHelper.Tau, 26, WithAlpha(c, 0.85f * a), true, 1f);
+            ci.DrawArc(pos, r, 0f, Tau, 32, WithAlpha(c, 0.55f * a), 1.4f, true);
+            ci.DrawArc(pos, r * 0.62f, 0f, Tau, 26, WithAlpha(c, 0.85f * a), 1f, true);
             ci.DrawCircle(pos, 2.2f, WithAlpha(c, 0.9f * a), false, 1f, true);
         }
 
@@ -679,7 +685,7 @@ namespace IronFlow.MapUI
             Color color, float alpha)
         {
             if (ci == null || radiusPx < 1.5f) return;
-            ci.DrawArc(canvasPos, radiusPx, 0f, MathHelper.Tau, 30, WithAlpha(color, alpha), true, 1f);
+            ci.DrawArc(canvasPos, radiusPx, 0f, Tau, 30, WithAlpha(color, alpha), 1f, true);
         }
 
         /// <summary>虚线折线 (预置参考线 / 未确认路线)。输入是俯视坐标。</summary>
@@ -817,7 +823,7 @@ namespace IronFlow.MapUI
                     ci.DrawRect(new Rect2(at, new Vector2(size, size)), c);
                     break;
                 case LegendSwatch.Arrow:
-                    ci.DrawPolygon(new Vector2[]
+                    ci.DrawColoredPolygon(new Vector2[]
                     {
                         center + new Vector2(size * 0.55f, 0f),
                         center + new Vector2(-size * 0.45f, size * 0.45f),
@@ -825,7 +831,7 @@ namespace IronFlow.MapUI
                     }, c);
                     break;
                 case LegendSwatch.Ring:
-                    ci.DrawArc(center, size * 0.5f, 0f, MathHelper.Tau, 18, c, true, 1.4f);
+                    ci.DrawArc(center, size * 0.5f, 0f, Tau, 18, c, 1.4f, true);
                     break;
                 case LegendSwatch.Dot:
                     ci.DrawCircle(center, size * 0.34f, c, false, 1f, true);
@@ -843,7 +849,7 @@ namespace IronFlow.MapUI
                     break;
                 case LegendSwatch.Bomb:
                     float s = size * 0.42f;
-                    ci.DrawPolygon(new Vector2[]
+                    ci.DrawColoredPolygon(new Vector2[]
                     {
                         center + new Vector2(0f, -s), center + new Vector2(s, 0f),
                         center + new Vector2(0f, s), center + new Vector2(-s, 0f),
@@ -1003,10 +1009,10 @@ namespace IronFlow.MapUI
             float h = Clamp01(health01);
 
             // 先画暗底环, 再按血量画亮弧; 血量低时转红, 一眼能看出谁在挨打
-            ci.DrawArc(canvasPos, radius, 0f, MathHelper.Tau, 24, new Color(0f, 0f, 0f, 0.45f), true, width);
+            ci.DrawArc(canvasPos, radius, 0f, Tau, 24, new Color(0f, 0f, 0f, 0.45f), width, true);
             Color c = h > 0.55f ? FriendlyColor : (h > 0.28f ? MarkerColor : HostileColor);
-            ci.DrawArc(canvasPos, radius, -MathHelper.PiOver2, -MathHelper.PiOver2 + MathHelper.Tau * h,
-                24, WithAlpha(c, 0.9f), true, width);
+            ci.DrawArc(canvasPos, radius, -HalfPi, -HalfPi + Tau * h,
+                24, WithAlpha(c, 0.9f), width, true);
         }
 
         /// <summary>玩家标记图形 (十字 + 文本)。</summary>
@@ -1016,7 +1022,7 @@ namespace IronFlow.MapUI
             if (ci == null) return;
             ci.DrawLine(canvasPos + new Vector2(-size, 0f), canvasPos + new Vector2(size, 0f), c, 1.6f);
             ci.DrawLine(canvasPos + new Vector2(0f, -size), canvasPos + new Vector2(0f, size), c, 1.6f);
-            ci.DrawArc(canvasPos, size * 0.75f, 0f, MathHelper.Tau, 16, WithAlpha(c, 0.7f), true, 1f);
+            ci.DrawArc(canvasPos, size * 0.75f, 0f, Tau, 16, WithAlpha(c, 0.7f), 1f, true);
             if (text.Length > 0)
             {
                 Vector2 ts = MeasureText(ci, text, 12f);

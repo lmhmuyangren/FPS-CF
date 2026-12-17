@@ -540,8 +540,8 @@ namespace IronFlow.Net
         {
             t = float.MaxValue;
             Vector3 oc = origin - center;
-            float b = Vector3.Dot(oc, dir);
-            float c = Vector3.Dot(oc, oc) - radius * radius;
+            float b = oc.Dot(dir);
+            float c = oc.Dot(oc) - radius * radius;
             float disc = b * b - c;
             if (disc < 0f) return false;
             float sq = Mathf.Sqrt(disc);

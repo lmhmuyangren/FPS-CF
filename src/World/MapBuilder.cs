@@ -369,30 +369,40 @@ namespace IronFlow.World
             AddQuad(verts, norms, uvs, baseSE, baseNE, nE, sE, new Vector3(1f, 0f, 0f), tile);    // 东 (局部 +X)
 
             var mesh = new ArrayMesh();
-            // Godot 要求 arrays 是"长度 = Mesh.ArrayType.Max 的数组的数组", 缺项填 null。
+            // Godot 要求 arrays 是"长度 = Mesh.ArrayType.Max 的数组的数组", 缺项填 nil。
             // 逐个 Add 而不是用泛型 AddRange: Vector2/Vector3 → Variant 有隐式转换,
             // 这样不依赖 AddRange 的泛型约束, 任何绑定版本都能编译。
+            // 注意 Variant 是不可为 null 的值类型, 缺项必须显式构造成 Nil, 不能写 null。
             var arrays = new Godot.Collections.Array();
             arrays.Add(PackArray(verts));
             arrays.Add(PackArray(norms));
-            arrays.Add(null);                                       // Tangent
-            arrays.Add(null);                                       // Color
+            arrays.Add(NilVariant);                                 // Tangent
+            arrays.Add(NilVariant);                                 // Color
             arrays.Add(PackArray(uvs));                             // TexUV
-            arrays.Add(null);                                       // TexUV2
-            arrays.Add(null); arrays.Add(null); arrays.Add(null);   // Custom0..3
-            arrays.Add(null); arrays.Add(null);                     // Bones, Weights
-            arrays.Add(null);                                       // Index (非索引模式)
+            arrays.Add(NilVariant);                                 // TexUV2
+            arrays.Add(NilVariant); arrays.Add(NilVariant); arrays.Add(NilVariant);   // Custom0..3
+            arrays.Add(NilVariant); arrays.Add(NilVariant);                     // Bones, Weights
+            arrays.Add(NilVariant);                                 // Index (非索引模式)
 
             mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays,
-                new Godot.Collections.Array[0], new Godot.Collections.Dictionary(), 0);
+                new Godot.Collections.Array<Godot.Collections.Array>(),
+                new Godot.Collections.Dictionary(), 0);
             return mesh;
         }
+
+        /// <summary>
+        /// Godot 的"空值"Variant。Variant 在 C# 绑定里是不可为 null 的值类型,
+        /// 而 <c>ArrayMesh.AddSurfaceFromArrays</c> 要求缺项槽位存在且为 nil, 因此用它填充。
+        /// </summary>
+        private static readonly Variant NilVariant = Variant.From<GodotObject>((GodotObject?)null);
 
         /// <summary>把顶点/法线/UV 列表逐项装箱成 Godot 的 <see cref="Godot.Collections.Array"/>。</summary>
         private static Godot.Collections.Array PackArray<T>(System.Collections.Generic.IList<T> list)
         {
             var a = new Godot.Collections.Array();
-            for (int i = 0; i < list.Count; i++) a.Add(list[i]);   // 隐式转 Variant
+            // 逐项装箱: T (Vector2/Vector3) 经 Variant.From 泛型重载转成 Variant,
+            // 不依赖某个具体类型的隐式转换, 任何绑定版本都能编译。
+            for (int i = 0; i < list.Count; i++) a.Add(Variant.From(list[i]));
             return a;
         }
 
@@ -536,7 +546,7 @@ namespace IronFlow.World
             // 水平方向取较大的那条边, 竖直方向取高度; 两者都不小于半个贴图周期, 防止退化。
             float su = System.MathF.Max(w, d) / tile;
             float sv = System.MathF.Max(h, tile * 0.5f) / tile;
-            mi.MaterialOverride = ScaleUv(mi.MaterialOverride, su, sv);
+            mi.MaterialOverride = ScaleUv(mi.MaterialOverride as StandardMaterial3D, su, sv);
         }
 
         /// <summary>
@@ -546,7 +556,7 @@ namespace IronFlow.World
         {
             if (string.IsNullOrEmpty(def.TextureName)) return;
             float tile = System.MathF.Max(def.TileMeters, 0.5f);
-            mi.MaterialOverride = ScaleUv(mi.MaterialOverride, w / tile, d / tile);
+            mi.MaterialOverride = ScaleUv(mi.MaterialOverride as StandardMaterial3D, w / tile, d / tile);
         }
 
         /// <summary>

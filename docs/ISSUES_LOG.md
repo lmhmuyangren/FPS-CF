@@ -329,3 +329,158 @@
 3. **凭证一律从文件读取**，不从对话取，不推测补全。
 4. **网络诊断优先于重试**：curl 通而 git 不通 → 先查系统代理。
 5. **不修改系统代理**，只在单条 git 命令用 `-c http.proxy=` 临时指定。
+
+---
+
+## G. 子智能体效率问题（2026-12-18）
+
+### G1. 子智能体任务太粗，单个跑 1.5 小时还没完
+- **现象**：有子智能体运行 90 分钟仍未完成，速度慢、效率低。
+- **根因**：任务给得太粗 —— 让子智能体"自己读文件、自己设计接口、自己写多个模块"，
+  决策成本全压在它身上。
+- **正确做法（已写入 PROJECT_MEMORY §20）**：
+  1. **任务要细，不要长** —— 一个子智能体一个明确小目标，10-20 分钟内完成。
+  2. **把文件路径直接列给它**，不让它自己翻目录。
+  3. **把接口签名/字段名/命名规范写死在指令里**，不让它自己设计。
+  4. **禁止**"顺便优化/重构/检查"这类附加要求。
+  5. 单个任务目标 **≤ 20 分钟**；预计超 30 分钟必须拆成多个并行。
+  6. 超时先判断是"任务太大"还是"卡住"，分别处理（拆小重派 / 收回自己做）。
+- **状态**：规则已确立，后续派单照 §20.4 模板执行
+
+### G2. 上下文占用过高，缺少自动压缩
+- **现象**：长时间运行后上下文被大量中间过程占满。
+- **正确做法（已写入 PROJECT_MEMORY §20.3）**：
+  **每完成一个大阶段自动压缩一次** —— 里程碑完成 / 模块全部落地 /
+  大编译修复完成 / 连续 3-4 个子智能体返回后。
+  压缩方式：结论写进 `docs/PROJECT_MEMORY.md`，坑写进 `docs/ISSUES_LOG.md`，
+  契约写进 `docs/BUILD_CONTRACT.md`，**靠文件恢复上下文而非对话记忆**。
+- **状态**：规则已确立
+
+---
+
+## H. GitHub 上传（成功后的经验固化）
+
+### H1. SHA 算法不匹配 —— 曾误判为"需要用户重建仓库"
+- **现象**：`git push` / `git fetch` 报 `mismatched algorithms: client sha1; server sha256`。
+- **我的错误判断**：以为是远端仓库配置问题，**让用户去删除重建仓库**。
+  用户明确反对，且确实没必要。
+- **真实根因**：**本地**仓库用 `git init` 默认初始化成了 SHA-1（40 位），
+  而远端 `FPS-CF` 是 SHA-256（64 位）。
+- **正确做法**：**改本地，不动远端** ——
+  `git init --object-format=sha256`，重新 add/commit，再 fetch/merge/push。
+  项目只有 1 个提交，成本极低。
+- **诊断方法**：比对哈希长度即可 ——
+  `git ls-remote --heads origin | cut -f1 | wc -c`，
+  64=SHA-256，40=SHA-1；本地 `git rev-parse HEAD | wc -c` 同理。
+- **预防措施**：
+  1. **遇到算法不匹配，第一反应是"改本地"，不是"让用户重建远端"。**
+  2. 不要把自己的假设强加给用户去承担成本。
+- **状态**：已修复并推送成功
+
+### H2. 备份目录被误提交
+- **现象**：为安全把旧 `.git` 改名成 `.git_sha1_backup`，结果 `git add -A`
+  把它整个纳入版本库，文件数从 96 涨到 242。
+- **修复**：`.gitignore` 增加 `.git_sha1_backup/` / `*_backup/` / `*.backup/`，
+  `git rm -r --cached` 后 amend。
+- **预防措施**：
+  1. **备份不要放在工作区内**，或备份后立即写进 `.gitignore`。
+  2. `git add -A` 后**必须** `git ls-files | wc -l` 核对文件数是否符合预期。
+- **状态**：已修复
+
+### H3. 上传成功的最终验证（可作为标准流程复用）
+推送后做了四重独立校验，全部通过：
+1. `git ls-remote --heads origin` 远端 HEAD == 本地 HEAD（`edf4c84`）
+2. GitHub API `GET /contents/` 根目录 16 个条目全部到位
+3. `git ls-tree -r --name-only origin/main` 远端 97 == 本地 97
+4. 两侧文件列表 `diff` **零差异**
+
+**这套四步校验应作为每次推送后的标准动作**（见 PROJECT_MEMORY §19.3）。
+
+### I1. 把 "MathF.Clamp 不存在" 错误推广成 "Math.Ceil 不存在"
+- **现象**：修完 `MathF.Clamp` 后，我把 `MathF.Ceil` / `MathF.Floor` 也替换成
+  `Math.Ceil` / `Math.Floor`，结果 .NET 10 报 `CS0117 "Math"未包含"Ceil"的定义`。
+- **根因**：**方法名本身就错了** —— .NET 里叫 `Math.Ceiling`，没有 `Math.Ceil`。
+  我把"某个名字不存在"处理成了"换个命名空间再试同名"，而不是去核实正确的方法名。
+- **正确做法**：用**独立探针工程**验证 API 是否真的存在，而不是凭记忆改：
+  ```
+  # 建一个最小 csproj, 只写待验证的那一行, build 看报不报错
+  ```
+  实测结论（.NET 10）：
+  | 方法 | 存在? |
+  |---|---|
+  | `Math.Clamp` | ✅ |
+  | `Math.Ceiling` | ✅ |
+  | `Math.Floor` | ✅ |
+  | `Math.Ceil` | ❌ 不存在（正确名是 Ceiling） |
+  | `MathF.Clamp` | ❌ 不存在 |
+  | `MathF.Ceil` | ❌ 不存在 |
+- **预防措施**：
+  1. **不确定的 .NET API 一律用探针工程验证**，不要凭记忆替换。
+  2. 修 A 问题时不要把结论推广到 B —— 逐个验证。
+- **状态**：已修复
+
+### I2. 批量正则替换伤及字符串字面量操作
+- **现象**：为修 `Dictionary.Contains` → `ContainsKey`，跑了全局正则，
+  结果把 `string outS; while (outS.Contains("  "))` 也改成了 `ContainsKey`，
+  而 `string` 上只有 `Contains`。
+- **根因**：正则无法区分 `Godot.Collections.Dictionary` 与 `string`。
+- **预防措施**：
+  1. 这类"同名方法在不同类型上语义不同"的替换，**必须按类型逐个确认**，
+     或改用更窄的匹配（如只匹配已知字典变量名）。
+  2. 批量替换后**必须完整编译一遍**，不能只看目标文件的错误数。
+- **状态**：已修复
+
+### I3. Godot 4 的 `Mathf.RadToDeg` / `Mathf.DegToRad` 是方法，不是常量
+- **现象**：13 处写成 `x * Mathf.RadToDeg`，报 `CS0019 运算符"*"无法应用于"float"和"方法组"`。
+- **根因**：Godot 4 里这两个是**方法** `Mathf.RadToDeg(float)`，
+  不是 Godot 3 时代的常量。写 `* Mathf.RadToDeg` 等于把方法组当值用。
+- **正确写法**：`Mathf.RadToDeg(x)`。
+- **验证方法**：查 `tools/godot/GodotSharp/Api/Release/GodotSharp.xml`，
+  成员名以 `M:` 开头 = 方法，以 `P:` 开头 = 属性/字段。
+  `M:Godot.Mathf.RadToDeg(System.Single)` 明确是方法。
+- **预防措施**：
+  1. 用 Godot API 前**先查 XML 文档确认是方法还是属性**（看 `M:` / `P:` 前缀）。
+  2. "方法组"类型的错误（CS0019/CS0119）几乎都是把方法当值用了。
+- **状态**：已修复
+
+### I4. `MathF` 到底哪些成员存在 —— 用探针工程实测确定
+- **背景**：我先修了 `MathF.Clamp`，又把 `MathF.Ceil` 改成 `Math.Ceil`（结果 `Math.Ceil` 也不存在，
+  正确名是 `Math.Ceiling`）。两次都是**凭记忆猜**，两次都错。
+- **这次的做法**：建一个最小探针 csproj，只写待验证的行，编译看报不报错。
+- **实测结论（.NET 10 / `System.MathF`）**：
+
+  | 成员 | 存在? | 说明 |
+  |---|---|---|
+  | `MathF.Min` / `MathF.Max` / `MathF.Abs` | ✅ | 存在，AI 模块用是对的 |
+  | `MathF.Sqrt` / `Sin` / `Cos` / `Pow` | ✅ | 存在 |
+  | `MathF.PI` / `MathF.Tau` | ✅ | 存在 |
+  | `MathF.Lerp` | ❌ | 不存在 |
+  | `MathF.Clamp` | ❌ | 不存在 → 用 `Math.Clamp` |
+  | `MathF.Ceil` | ❌ | 不存在 |
+  | `MathF.Floor` | ❌ | 不存在 |
+
+  `System.Math` 侧：`Math.Clamp` ✅、`Math.Ceiling` ✅、`Math.Floor` ✅、
+  **`Math.Ceil` ❌**（没有这个短名）。
+
+- **顺带纠正**：`MathF.Min(int, int)` 不行 —— `MathF` 只处理 `float`。
+  int 运算要用 `Math.Min`。`WeaponInstance` 里的弹匣字段是 `int`，
+  写成 `MathF.Min(MagAmmo, def.Mag)` 会报 `CS0266`。
+- **预防措施**：
+  1. **不确定的 .NET API 一律用探针工程验证**（10 秒的事），不要凭记忆替换。
+  2. 修 A 问题时**不要把结论推广到 B**。`MathF.Clamp` 不存在 ≠ `MathF` 全体不可用。
+  3. 类型要对上：`float` 参数用 `MathF`，`int` 参数用 `Math`。
+- **状态**：已确认并修复
+
+### I5. `GD.RandRange` 返回 `double`，传给 `Vector3` 构造函数报错
+- **现象**：`new Vector3(GD.RandRange(-6f, 6f), ...)` 报 `CS1503` 无法从 double 转 float。
+- **根因**：`GD.RandRange` 只有 `Double,Double` 和 `Int32,Int32` 两个重载，
+  传 `float` 字面量会被提升成 `double`。
+- **修复**：显式 `(float)GD.RandRange(-6.0, 6.0)`。
+- **预防措施**：Godot 的 `GD.Rand*` 系列返回 `double`，进 `Vector3`/`Vector2` 前必须转 `float`。
+- **状态**：已修复
+
+### I6. `Vector3.Dot` 在 Godot 4 是实例方法；`Engine.GetMainLoop()` 返回 `MainLoop` 不是 `Node`
+- `Vector3.Dot(a, b)` ❌ → `a.Dot(b)` ✅（`LagCompensation` 里踩到）
+- `Engine.GetMainLoop()` 返回 `MainLoop`，**不能**当 `Node` 用，也不能对它用 `??`
+  （`HitscanResolver.SpaceFor` 里踩到）。没有 context 时直接返回 null 更安全。
+- **状态**：已修复

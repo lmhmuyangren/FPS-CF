@@ -115,7 +115,14 @@ namespace IronFlow.UI
         /// 画一行文本。<c>pos</c> 是**文字块左上角** (内部换算基线)。
         /// 走 Godot 默认字体, 不加载任何外部字体资源 —— 原型阶段保证零素材依赖。
         /// </summary>
-        public static void Text(CanvasItem ci, string s, Vector2 pos, Color color, int size = FontBody)
+        /// <summary>
+        /// 重载: 分开的 x / y 坐标。表格类 UI (计分板) 按列推进坐标时用这个更顺手,
+        /// 避免每格都构造一个 Vector2。
+        /// </summary>
+        public static void DrawText(CanvasItem ci, string s, float x, float y, Color color, int size = FontBody)
+            => DrawText(ci, s, new Vector2(x, y), color, size);
+
+        public static void DrawText(CanvasItem ci, string s, Vector2 pos, Color color, int size = FontBody)
         {
             if (ci == null || string.IsNullOrEmpty(s)) return;
             Font? font = ThemeDB.FallbackFont;
@@ -131,7 +138,7 @@ namespace IronFlow.UI
         {
             if (ci == null || string.IsNullOrEmpty(s)) return;
             Vector2 sz = Measure(ci, s, size);
-            Text(ci, s, center - sz * 0.5f, color, size);
+            DrawText(ci, s, center - sz * 0.5f, color, size);
         }
 
         /// <summary>右对齐文本 (pos.x 是右边界)。</summary>
@@ -139,7 +146,7 @@ namespace IronFlow.UI
         {
             if (ci == null || string.IsNullOrEmpty(s)) return;
             Vector2 sz = Measure(ci, s, size);
-            Text(ci, s, right - new Vector2(sz.X, 0f), color, size);
+            DrawText(ci, s, right - new Vector2(sz.X, 0f), color, size);
         }
 
         /// <summary>量一行文本的像素尺寸。</summary>
@@ -259,7 +266,10 @@ namespace IronFlow.UI
         {
             // 铺满父节点 (通常是全屏 HudRoot)
             SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
-            Grow(Control.GrowDirection.Both, false);
+            // Godot 4.8 的 Control **没有** Grow(GrowDirection, bool) 方法 (已查 GodotSharp.xml),
+            // 只有 GrowHorizontal / GrowVertical 两个属性。
+            GrowHorizontal = Control.GrowDirection.Both;
+            GrowVertical = Control.GrowDirection.Both;
             // HUD 一律不吃鼠标 —— 否则点击会落到 HUD 上而不是游戏里
             MouseFilter = Control.MouseFilterEnum.Ignore;
         }

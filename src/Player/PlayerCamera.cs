@@ -101,8 +101,8 @@ namespace IronFlow.Player
             if (r != null)
             {
                 var off = r.CurrentOffsetRad;
-                _recoilPitch = off.X * Mathf.RadToDeg;
-                _recoilYaw = off.Y * Mathf.RadToDeg;
+                _recoilPitch = Mathf.RadToDeg(off.X);
+                _recoilYaw = Mathf.RadToDeg(off.Y);
             }
             else
             {
@@ -222,8 +222,8 @@ namespace IronFlow.Player
         /// <summary>处理鼠标移动。由 PlayerController._UnhandledInput 转发。</summary>
         public void ApplyMouseMotion(Vector2 relative)
         {
-            YawDeg -= relative.X * MouseSensitivity * Mathf.RadToDeg;
-            PitchDeg -= relative.Y * MouseSensitivity * Mathf.RadToDeg;
+            YawDeg -= relative.X * Mathf.RadToDeg(MouseSensitivity);
+            PitchDeg -= relative.Y * Mathf.RadToDeg(MouseSensitivity);
 
             // 归一化 yaw 到 [-180, 180), 避免长时间游玩后浮点精度下降
             if (YawDeg >= 180f) YawDeg -= 360f;

@@ -223,7 +223,7 @@ namespace IronFlow.UI
             if (string.IsNullOrEmpty(line.WeaponId) && string.IsNullOrEmpty(line.Victim))
             {
                 var c = line.InvolvesLocal ? HudTokens.Text : HudTokens.TextDim;
-                HudTokens.Text(this, line.Attacker, origin, new Color(c, alpha * 0.92f),
+                HudTokens.DrawText(this, line.Attacker, origin, new Color(c, alpha * 0.92f),
                     (int)HudTokens.FontSmall);
                 return;
             }
@@ -248,7 +248,7 @@ namespace IronFlow.UI
             var vName = line.Victim;
             Vector2 vSize = HudTokens.Measure(this, vName, (int)HudTokens.FontSmall);
             var vCol = new Color(HudTokens.TeamColor(line.VictimTeam), alpha);
-            HudTokens.Text(this, vName, new Vector2(xRight - vSize.X, origin.Y + 4f), vCol,
+            HudTokens.DrawText(this, vName, new Vector2(xRight - vSize.X, origin.Y + 4f), vCol,
                 (int)HudTokens.FontSmall);
             xRight -= vSize.X + 8f;
 
@@ -264,7 +264,7 @@ namespace IronFlow.UI
             var aCol = line.TeamKill
                 ? new Color(HudTokens.HealthCritical, alpha)
                 : new Color(HudTokens.TeamColor(line.AttackerTeam), alpha);
-            HudTokens.Text(this, aName, new Vector2(xRight - aSize.X, origin.Y + 4f), aCol,
+            HudTokens.DrawText(this, aName, new Vector2(xRight - aSize.X, origin.Y + 4f), aCol,
                 (int)HudTokens.FontSmall);
             xRight -= aSize.X;
 

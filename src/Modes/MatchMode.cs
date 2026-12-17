@@ -308,7 +308,7 @@ namespace IronFlow.Modes
             var tree = GetTree();
             if (tree == null) return;
 
-            Godot.Collections.Array nodes = tree.GetNodesInGroup(UnitsGroupName);
+            Godot.Collections.Array<Node> nodes = tree.GetNodesInGroup(UnitsGroupName);
             if (nodes == null) return;
 
             foreach (Node n in nodes)
@@ -338,10 +338,10 @@ namespace IronFlow.Modes
             {
                 int id = State.LocalUnitId;
                 if (id >= 0 && _byId.TryGetValue(id, out var u)) return u;
-                foreach (var u in _units)
-                    if (u.IsLocalController) return u;
+                foreach (var cand in _units)
+                    if (cand.IsLocalController) return cand;
                 return null;
-                }
+            }
         }
 
         /// <summary>某队存活人数。</summary>

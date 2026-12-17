@@ -687,7 +687,7 @@ namespace IronFlow.Player
             if (cam == null) return;
 
             // 身体只跟 Yaw 转 (俯仰由相机处理)
-            body.GlobalRotation = new Vector3(0f, cam.YawDeg * Mathf.DegToRad, 0f);
+            body.GlobalRotation = new Vector3(0f, Mathf.DegToRad(cam.YawDeg), 0f);
 
             // 视线高度: 蹲下平滑过渡
             float targetEye = body.IsCrouching ? EyeHeightCrouch : EyeHeight;
@@ -709,8 +709,8 @@ namespace IronFlow.Player
             var cam = Camera;
             if (cam != null)
             {
-                intel.Yaw = cam.YawDeg * Mathf.DegToRad;
-                intel.Pitch = cam.PitchDeg * Mathf.DegToRad;
+                intel.Yaw = Mathf.DegToRad(cam.YawDeg);
+                intel.Pitch = Mathf.DegToRad(cam.PitchDeg);
             }
 
             var cur = Current;
@@ -741,7 +741,7 @@ namespace IronFlow.Player
         public void Respawn(Vector3 worldPos, float yaw)
         {
             Body?.Respawn(worldPos, yaw);
-            Camera?.ResetView(yaw * Mathf.RadToDeg);
+            Camera?.ResetView(Mathf.RadToDeg(yaw));
             foreach (var s in new[] { SlotPrimary, SlotSecondary, SlotMelee, SlotThrowable })
                 s?.ResetForRespawn();
             PerformingObjective = false;

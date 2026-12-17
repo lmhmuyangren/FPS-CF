@@ -183,7 +183,6 @@ namespace IronFlow.UI
         {
             Vector2 c = Size * 0.5f;
 
-            DrawVignette();
             DrawCrosshair(c);
             DrawHitmarker(c);
             DrawHealthArmor();
@@ -479,10 +478,10 @@ namespace IronFlow.UI
             DrawBar(new Rect2(x, y, w, 13f), hp, hudBg(), hpCol);
             HudTokens.TextOutlined(this, $"{(int)Math.Ceiling(_health)}",
                 new Vector2(x, y - 26f), hpCol, HudTokens.FontLarge, 3);
-            HudTokens.Text(this, $"/ {(int)_maxHealth}",
+            HudTokens.DrawText(this, $"/ {(int)_maxHealth}",
                 new Vector2(x + HudTokens.Measure(this, $"{(int)Math.Ceiling(_health)}",
                     HudTokens.FontLarge).X + 4f, y - 18f), HudTokens.TextDim, HudTokens.FontBody);
-            HudTokens.Text(this, "生命", new Vector2(x + w - 24f, y - 18f),
+            HudTokens.DrawText(this, "生命", new Vector2(x + w - 24f, y - 18f),
                 new Color(HudTokens.TextFaint, 0.8f), HudTokens.FontSmall);
 
             // ---- 护甲 ----
@@ -491,7 +490,7 @@ namespace IronFlow.UI
                 float ay = y + 18f;
                 float ap = Math.Clamp(_armor / _maxArmor, 0f, 1f);
                 DrawBar(new Rect2(x, ay, w * 0.72f, 8f), ap, hudBg(), HudTokens.ArmorColor);
-                HudTokens.Text(this, $"护甲 {(int)Math.Ceiling(_armor)}",
+                HudTokens.DrawText(this, $"护甲 {(int)Math.Ceiling(_armor)}",
                     new Vector2(x, ay + 11f), HudTokens.TextDim, HudTokens.FontSmall);
             }
         }
@@ -520,7 +519,7 @@ namespace IronFlow.UI
             if (!string.IsNullOrEmpty(resText))
             {
                 Vector2 rs = HudTokens.Measure(this, resText, HudTokens.FontLarge);
-                HudTokens.Text(this, resText,
+                HudTokens.DrawText(this, resText,
                     new Vector2(right - rs.X, y + 16f), HudTokens.TextDim, HudTokens.FontLarge);
             }
 
@@ -573,12 +572,12 @@ namespace IronFlow.UI
                     DrawRect(new Rect2(r.Position, new Vector2(r.Size.X, 1f)), HudTokens.PanelEdge);
 
                 // 槽位号
-                HudTokens.Text(this, s.Slot.ToString(), r.Position + new Vector2(7f, 4f),
+                HudTokens.DrawText(this, s.Slot.ToString(), r.Position + new Vector2(7f, 4f),
                     s.Active ? HudTokens.Text : HudTokens.TextFaint, HudTokens.FontBody);
 
                 // 名称 (截断到能放下)
                 string label = Truncate(s.Label, slotW - 46f);
-                HudTokens.Text(this, label, r.Position + new Vector2(20f, 4f),
+                HudTokens.DrawText(this, label, r.Position + new Vector2(20f, 4f),
                     s.Active ? HudTokens.Text : HudTokens.TextDim, HudTokens.FontBody);
 
                 // 换弹中: 右下角一个小标记
@@ -654,7 +653,7 @@ namespace IronFlow.UI
 
             // ---- 左上角模式标签 ----
             if (!string.IsNullOrEmpty(_modeLabel))
-                HudTokens.Text(this, _modeLabel,
+                HudTokens.DrawText(this, _modeLabel,
                     new Vector2(HudTokens.Margin, HudTokens.Margin * 0.5f),
                     HudTokens.TextFaint, (int)HudTokens.FontSmall);
         }
@@ -723,7 +722,7 @@ namespace IronFlow.UI
             // "按 M 看大地图" —— 只在没展开时显示, 展开了就没必要提示了
             if (!_mapExpanded)
             {
-                HudTokens.Text(this, "M 战术地图   TAB 计分板",
+                HudTokens.DrawText(this, "M 战术地图   TAB 计分板",
                     new Vector2(HudTokens.Margin, Size.Y - HudTokens.Margin - 12f),
                     new Color(HudTokens.TextFaint, 0.55f), (int)HudTokens.FontSmall);
             }
@@ -759,41 +758,6 @@ namespace IronFlow.UI
             {
                 HudTokens.TextCentered(this, "等待重新部署…", c + new Vector2(0f, 16f),
                     HudTokens.TextDim, (int)HudTokens.FontBody);
-            }
-        }
-
-        // ==================================================================
-        //  绘制: 低血 vignette (屏幕边缘泛红)
-        // ==================================================================
-
-        private void DrawVignette()
-        {
-            if (_maxHealth <= 0f) return;
-            float hp = Math.Clamp(_health / _maxHealth, 0f, 1f);
-            // 阈值 0.35: 再高就开始泛红会干扰正常交战
-            if (hp > 0.35f) return;
-
-            float intensity = (0.35f - hp) / 0.35f;          // 0..1
-            float pulse = 0.72f + 0.28f * (float)Math.Sin(_now * 5.0);
-            float alpha = intensity * 0.42f * pulse;
-            if (alpha <= 0.01f) return;
-
-            // 用四圈由内向外的半透明矩形近似 vignette —— 比 shader 便宜, 原型够用
-            int rings = 7;
-            for (int i = 0; i < rings; i++)
-            {
-                float t = (float)i / rings;
-                float inset = t * Math.Min(Size.X, Size.Y) * 0.16f;
-                float a = alpha * (1f - t) * 0.55f;
-                if (a <= 0.005f) continue;
-
-                var col = new Color(HudTokens.LowHealthVignette, a);
-                float w = 3f + t * 26f;
-                DrawRect(new Rect2(Vector2.Zero, new Vector2(Size.X, w)), col);                    // 上
-                DrawRect(new Rect2(new Vector2(0f, Size.Y - w), new Vector2(Size.X, w)), col);     // 下
-                DrawRect(new Rect2(Vector2.Zero, new Vector2(w, Size.Y)), col);                    // 左
-                DrawRect(new Rect2(new Vector2(Size.X - w, 0f), new Vector2(w, Size.Y)), col);     // 右
-                inset += w;
             }
         }
 
