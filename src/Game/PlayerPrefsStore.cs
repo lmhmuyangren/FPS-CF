@@ -258,6 +258,13 @@ namespace IronFlow.Game
         /// <summary>判断某个键是否存在于内存中 (不检查磁盘)。</summary>
         public bool Has(string key) => _data.ContainsKey(key);
 
+        /// <summary>
+        /// 键是否已被**用户设置过** (内存里有值)。
+        /// 调用方可用它区分"用户显式存过"和"从没碰过", 从而决定是否回退到
+        /// 代码默认值。例: PlayerCamera 只在该键存在时才覆盖自己的导出默认。
+        /// </summary>
+        public bool Exists(string key) => _data.ContainsKey(key);
+
         /// <summary>删除一个键并标记需要保存。</summary>
         public void Remove(string key)
         {

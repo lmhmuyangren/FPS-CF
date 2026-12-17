@@ -268,16 +268,36 @@ namespace IronFlow.Modes
         }
 
         /// <summary>单位死亡。派生类用它做"全歼判定"与爆破回合判定。</summary>
-        protected virtual void OnUnitDied(UnitBody u)
+        protected virtual void OnUnitDied(UnitBody u, int byUnitId, bool headshot)
         {
             var intel = State.GetOrCreate(u.UnitId);
             if (intel.DiedAt < 0f) intel.DiedAt = SimTime;
             ClearObjectiveFlags(intel);
+
+            // 先接击杀计分, 再走派生类钩子 —— 计分要在回合判定之前完成,
+            // 否则"最后一杀同时达成胜利条件"时会漏判。
+            OnKilled(u, byUnitId, headshot);
+
             OnDeath(u);
         }
 
         /// <summary>派生类钩子: 单位死亡。</summary>
         protected virtual void OnDeath(UnitBody u) { }
+
+        /// <summary>
+        /// 死亡总线: 由 <c>UnitBody.Died</c> 触发, 负责把击杀**接到计分上**。
+        /// <para>为什么需要这一层: 各模式的计分规则不同 (团队竞技看人头, 爆破只在下包/拆包/
+        /// 回合胜负上给分), 所以击杀加分做成虚方法由派生类决定。</para>
+        /// <para>历史教训: 之前 <c>TeamDeathmatch.ScoreKill()</c> 实现完整却没有任何调用方 ——
+        /// 杀人不加分, 整局永远打不完。"实现了但没接线"是这类断链的典型形态。</para>
+        /// </summary>
+        /// <param name="byUnitId">击杀者 id; -1 表示环境死亡/自杀, 不计分。</param>
+        /// <param name="headshot">是否爆头击杀。</param>
+        protected virtual void OnKilled(UnitBody victim, int byUnitId, bool headshot)
+        {
+            // 基类默认不计分。团队竞技在派生类里覆盖它。
+            _ = victim; _ = byUnitId; _ = headshot;
+        }
 
         /// <summary>清掉 intel 上的目标物标记 (死亡/复活都要清)。</summary>
         protected static void ClearObjectiveFlags(UnitIntel intel)

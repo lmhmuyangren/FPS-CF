@@ -585,3 +585,53 @@
 - **状态**：方法已纠正。`Player.FovDeg` 是**真 bug**，等 Audio 智能体完工后修
   （修法：改成 `cfg.Player.Fov`，语义上也更对 —— 雷达视锥该跟玩家视野 78° 走，
    而不是机器人的 130°）。
+
+---
+
+## L. 【系统性问题】"实现了但没接线"的断链
+
+> 这是本项目**最危险的一类缺陷**：代码写得很完整、看起来能跑、
+> 编译也不报错，但**没有任何调用方** —— 功能实际上是死的。
+> 本轮连续挖出多个。
+
+### L1. 击杀不计分（已修复）
+- **现象**：`TeamDeathmatch.ScoreKill()` 实现完整（友军伤害惩罚、爆头加分、播报），
+  但 `grep` 全项目**零调用方** —— 杀人永不加分，整局永远打不完。
+- **根因**：`UnitBody.Died` 事件只传 `(UnitBody)`，**不带击杀者 id**，
+  模式层拿不到"谁杀的"，自然没法计分。
+- **修复链**：
+  1. `UnitBody.Died` 签名扩展为 `(UnitBody, int byUnitId, bool headshot)`
+  2. `MatchMode` 新增 `OnKilled(victim, byUnitId, headshot)` 虚方法并接线
+  3. `TeamDeathmatch` 覆盖 `OnKilled` → 调用已有的 `ScoreKill()`
+- **状态**：已修复，四段链路已逐段验证
+
+### L2. 受击方向指示器永不触发（已修复，见上一轮）
+- `DamageIndicator` 订阅 `EventBus.Damage`，但全项目无人发布 `DamageEvent`。
+
+### L3. 【待修】一批 HUD / 手感接口定义了但没人调
+用脚本扫描"public 方法定义存在但全项目无调用方"，聚焦影响玩家体验的：
+
+| 方法 | 所在文件 | 后果 |
+|---|---|---|
+| `ApplyHitFlinch()` | PlayerController | `hit_flinch_multiplier: 0.45` 配了但**从不生效** —— 中弹没有减速反馈 |
+| `ShowHitmarker(...)` | HudRoot | **命中敌人没有命中标记** —— 不确定自己有没有打中 |
+| `SetSpread(float)` | HudRoot | 准星**不会随散布张开** —— 失去压枪/移动惩罚的视觉反馈 |
+| `SetRespawnCountdown(float)` | HudRoot | 死亡后**没有复活倒计时** —— 只能干等 |
+| `AttachCamera(...)` | PlayerCamera | 相机未接线 |
+| `AttachMapViews(...)` | HudRoot | 雷达/大地图未挂进 HUD |
+| `AssignRole(...)` | BotBrain | 机器人角色分配未接线 |
+| `FindPathWorld(...)` | BotNavigator | 寻路结果未接入执行 |
+
+**这些必须在装配层（MatchRunner）统一接线** —— 它们大多是
+"模块之间需要有人搭桥"的地方，而装配层正是做这件事的。
+
+### 预防措施（重要）
+1. **"编译通过 + 代码完整" 不等于 "功能可用"**。
+   新功能必须验证**端到端链路**，不能只看"方法存在"。
+2. 每轮跑一次死代码扫描（脚本见下），重点看**影响玩家体验**的方法。
+3. 装配层（`MatchRunner`）要有一份**接线清单**，逐项打勾确认。
+
+扫描脚本要点：提取 public 方法定义 → 统计非定义行引用 → 差值 ≤0 即疑似死代码。
+注意：第一版扫描器（纯 grep）**漏掉了 ScoreKill**，
+因为它把文档注释里的 `<see cref="ScoreKill"/>` 也算成了引用。
+**扫描必须跳过注释行。**

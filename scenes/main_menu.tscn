@@ -135,6 +135,11 @@ custom_minimum_size = Vector2(0, 48)
 theme_override_font_sizes/font_size = 20
 text = "开始对局"
 
+[node name="SettingsBtn" type="Button" parent="Layout/BtnRow"]
+layout_mode = 2
+custom_minimum_size = Vector2(120, 48)
+text = "设置"
+
 [node name="QuitBtn" type="Button" parent="Layout/BtnRow"]
 layout_mode = 2
 custom_minimum_size = Vector2(120, 48)

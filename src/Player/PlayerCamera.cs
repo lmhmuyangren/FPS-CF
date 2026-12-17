@@ -1,5 +1,6 @@
 using Godot;
 using IronFlow.Combat;
+using IronFlow.Game;
 
 namespace IronFlow.Player
 {
@@ -13,12 +14,23 @@ namespace IronFlow.Player
     /// </summary>
     public partial class PlayerCamera : Node3D
     {
+        /// <summary>
+        /// 加入该组以便设置面板等模块能找到"当前玩家相机"做实时调节
+        /// (GetTree().GetFirstNodeInGroup(PlayerCamera.GroupName))。
+        /// </summary>
+        public const string GroupName = "player_camera";
+
         // ---- 配置 (由 PlayerController 从 GameConfig 灌入; 这里给的是 config_global.yaml 的当前值兜底) ----
         [Export] public float FovDefault = 78f;
         [Export] public float FovAds = 58f;
         [Export] public float MouseSensitivity = 0.0022f;
         [Export] public float EyeHeightStand = 1.60f;
         [Export] public float EyeHeightCrouch = 1.02f;
+
+        /// <summary>
+        /// 反转 Y 轴 (鼠标上推 = 视角向下)。由设置面板写入, 每帧生效。
+        /// </summary>
+        public bool InvertYAxis { get; set; }
 
         /// <summary>俯仰限制 (度)。留一点余量给 90 度垂直看不了的情况, 避免画面翻转。</summary>
         [Export] public float PitchMinDeg = -89f;
@@ -57,6 +69,80 @@ namespace IronFlow.Player
         {
             get => _viewModel;
             set => _viewModel = value;
+        }
+
+        // ================================================================== 偏好设置接入
+
+        /// <summary>
+        /// 入组 + 从用户偏好载入灵敏度/FOV/反转Y。
+        ///
+        /// 时序说明: PlayerCamera 由 PlayerController._Ready 里 AddChild 创建,
+        /// 而 PlayerController 在创建它**之前**已经用 GameConfig 灌过一次
+        /// FovDefault / MouseSensitivity (见 PlayerController.ApplyGameConfig 之后的
+        /// "把配置灌给相机" 段), 因此本方法里的偏好值天然覆盖配置默认值 ——
+        /// 顺序正好是 配置默认 < 用户偏好。
+        /// 偏好文件不存在/键缺失时 GetFloat/GetBool 直接回退到传入的默认值, 即
+        /// GameConfig 的值, 所以"没设置过"的玩家体验与之前完全一致。
+        /// </summary>
+        public override void _Ready()
+        {
+            AddToGroup(GroupName);
+            LoadFromUserPrefs();
+        }
+
+        private void LoadFromUserPrefs()
+        {
+            var prefs = PlayerPrefsStore.InstanceOrNull;
+            if (prefs == null) return;   // 理论上进不到 (Instance 是 null-safe 的), 防御一下
+
+            MouseSensitivity = prefs.GetFloat(PrefKeys.MouseSensitivity, MouseSensitivity);
+            FovDefault = prefs.GetFloat(PrefKeys.Fov, FovDefault);
+            InvertYAxis = prefs.GetBool(PrefKeys.InvertY, false);
+
+            // ADS FOV 与腰射 FOV 保持 yaml 里的相对比例, 避免玩家调大腰射 FOV 后开镜反而更宽
+            float cfgFov = GameConfig.Current?.Player.Fov ?? FovDefault;
+            float cfgAdsFov = GameConfig.Current?.Player.AdsFov ?? FovAds;
+            if (cfgFov > 1f && FovDefault > 1f)
+            {
+                FovAds = System.Math.Clamp(cfgAdsFov * (FovDefault / cfgFov), 10f, FovDefault);
+            }
+
+            if (_camera != null) _camera.Fov = CurrentFov;
+
+            GD.Print($"[Cam] 视角偏好: 灵敏度 {MouseSensitivity:F4}, FOV {FovDefault:F0}, 反转Y {InvertYAxis}");
+        }
+
+        /// <summary>
+        /// 实时应用鼠标灵敏度 (设置面板拖动滑块时调用)。
+        /// 同时写入偏好存储, 保证下次进游戏仍然生效。
+        /// </summary>
+        public void ApplyMouseSensitivity(float sensitivity)
+        {
+            MouseSensitivity = System.Math.Clamp(sensitivity, 1e-5f, 1f);
+            PlayerPrefsStore.Instance.SetFloat(PrefKeys.MouseSensitivity, MouseSensitivity);
+            PlayerPrefsStore.Instance.Save();
+        }
+
+        /// <summary>
+        /// 实时应用视野 FOV (设置面板拖动滑块时调用)。
+        /// ADS FOV 按比例跟随, 与 <see cref="LoadFromUserPrefs"/> 同一策略。
+        /// </summary>
+        public void ApplyFov(float fov)
+        {
+            fov = System.Math.Clamp(fov, 30f, 150f);
+            FovDefault = fov;
+
+            float cfgFov = GameConfig.Current?.Player.Fov ?? FovDefault;
+            float cfgAdsFov = GameConfig.Current?.Player.AdsFov ?? FovAds;
+            if (cfgFov > 1f && FovDefault > 1f)
+            {
+                FovAds = System.Math.Clamp(cfgAdsFov * (FovDefault / cfgFov), 10f, FovDefault);
+            }
+
+            if (_camera != null) _camera.Fov = CurrentFov;
+
+            PlayerPrefsStore.Instance.SetFloat(PrefKeys.Fov, FovDefault);
+            PlayerPrefsStore.Instance.Save();
         }
 
         /// <summary>绑定相机节点 (可选; 不绑定则本节点只维护朝向数学)。</summary>
@@ -222,8 +308,9 @@ namespace IronFlow.Player
         /// <summary>处理鼠标移动。由 PlayerController._UnhandledInput 转发。</summary>
         public void ApplyMouseMotion(Vector2 relative)
         {
+            float pitchScale = InvertYAxis ? 1f : -1f;   // 反转 Y: 鼠标上推 = 视角向下
             YawDeg -= relative.X * Mathf.RadToDeg(MouseSensitivity);
-            PitchDeg -= relative.Y * Mathf.RadToDeg(MouseSensitivity);
+            PitchDeg += relative.Y * Mathf.RadToDeg(MouseSensitivity) * pitchScale;
 
             // 归一化 yaw 到 [-180, 180), 避免长时间游玩后浮点精度下降
             if (YawDeg >= 180f) YawDeg -= 360f;

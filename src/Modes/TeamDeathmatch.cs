@@ -269,6 +269,26 @@ namespace IronFlow.Modes
         /// <para>注意 <c>UnitBody.Died</c> 不带"凶手"信息, 所以**击杀计分由战斗模块显式调
         /// <see cref="ScoreKill"/>**; 这里只负责复活与"是否全歼"的兜底检查。</para>
         /// </summary>
+        /// <summary>
+        /// 团队竞技: 击杀直接加分。
+        /// <para>这里接的就是 <see cref="MatchMode.OnKilled"/> —— 之前这个钩子没人实现,
+        /// 导致 <see cref="ScoreKill"/> 成了"实现了但没人调"的死代码, 杀人不加分。</para>
+        /// </summary>
+        protected override void OnKilled(UnitBody victim, int byUnitId, bool headshot)
+        {
+            base.OnKilled(victim, byUnitId, headshot);
+
+            if (byUnitId < 0) return;          // 环境死亡/自杀, 不计分
+
+            bool teamKill = victim != null && victim.Team != Team.None
+                            && UnitById(byUnitId) != null
+                            && UnitById(byUnitId)!.Team == victim.Team;
+
+            int gained = ScoreKill(byUnitId, victim.UnitId, headshot, teamKill);
+            if (gained > 0)
+                PublishFeed($"击杀 +{gained}");
+        }
+
         protected override void OnDeath(UnitBody u)
         {
             base.OnDeath(u);

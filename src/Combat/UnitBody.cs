@@ -149,8 +149,15 @@ namespace IronFlow.Combat
         /// </summary>
         public event Action<float, bool, Vector3, int>? Damaged;
 
-        /// <summary>死亡事件。</summary>
-        public event Action<UnitBody>? Died;
+        /// <summary>
+        /// 死亡事件。
+        /// <para>参数: (死亡单位, **击杀者 id**, 是否爆头)。</para>
+        /// <para>为什么必须带击杀者: 模式层要靠它算击杀加分。之前 Died 只传受害者,
+        /// 导致 TeamDeathmatch.ScoreKill() 虽然实现完整却**没有任何调用方** ——
+        /// 杀人不加分, 整局永远打不完。这是"实现了但没接线"的典型断链。</para>
+        /// <para>击杀者 id 为 -1 表示环境死亡/自杀, 不计分。</para>
+        /// </summary>
+        public event Action<UnitBody, int, bool>? Died;
 
         // ---- 移动状态 (给脚步声/散布/雷达速度提示用) ----
         public float Speed01 { get; private set; }
@@ -261,7 +268,7 @@ namespace IronFlow.Combat
                 Intel.DiedAt = (float)Time.GetTicksMsec() / 1000f;
             }
 
-            Died?.Invoke(this);
+            Died?.Invoke(this, byUnitId, headshot);
         }
 
         public virtual void Respawn(Vector3 worldPos, float yaw)

@@ -17,6 +17,12 @@ namespace IronFlow.UI
         private Label _desc = null!;
         private Label _title = null!;
 
+        /// <summary>
+        /// 设置面板。UI 用代码构建 (SettingsPanel 自己拼控件), 没有对应的 .tscn;
+        /// "设置"按钮在 main_menu.tscn 的 BtnRow 里声明, 这里只负责连线。
+        /// </summary>
+        private SettingsPanel _settings = null!;
+
         private static readonly (string Id, string Label)[] Maps =
         {
             ("railyard_cut", "断轨货场 RAILYARD CUT"),
@@ -60,6 +66,13 @@ namespace IronFlow.UI
 
             GetNode<Button>("Layout/Panel/StartBtn").Pressed += StartMatch;
             GetNode<Button>("Layout/Panel/QuitBtn").Pressed += () => GetTree().Quit();
+
+            // ---- 设置面板 ----
+            // 面板控件全部由 SettingsPanel 代码构建 (没有独立 .tscn);
+            // "设置"按钮在 main_menu.tscn 的 BtnRow 里声明, 这里连线切换显隐。
+            _settings = new SettingsPanel { Name = "SettingsPanel", Visible = false };
+            AddChild(_settings);
+            GetNode<Button>("Layout/BtnRow/SettingsBtn").Pressed += _ => _settings.Toggle();
 
             UpdateDesc();
             GD.Print("[Menu] 主菜单就绪");
