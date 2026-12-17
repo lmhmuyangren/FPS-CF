@@ -504,7 +504,7 @@ namespace IronFlow.Modes
             {
                 float nearest = NearestEnemyDistanceTopDown(team, p);
                 // 离敌人越远越好; 再用"离地图中心适中"做次级偏好, 避免大家都挤在角落
-                float centerBias = -Vector2.Distance(p, map.Bounds.GetCenter()) * 0.05f;
+                float centerBias = -TopDownDistance(p, map.Bounds.GetCenter()) * 0.05f;
                 float score = nearest * 1f + centerBias;
 
                 if (avoidNear.HasValue)

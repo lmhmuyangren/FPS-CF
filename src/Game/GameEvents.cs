@@ -86,44 +86,44 @@ namespace IronFlow.Game
         public readonly float Uncertainty;
     }
 
-    public readonly struct PlantEvent
+    public struct PlantEvent
     {
-        public readonly int UnitId;
-        public readonly Team Team;
-        public readonly string SiteId;
-        public readonly Vector3 Position;
+        public int UnitId;
+        public Team Team;
+        public string SiteId;
+        public Vector3 Position;
     }
 
-    public readonly struct DefuseEvent
+    public struct DefuseEvent
     {
-        public readonly int UnitId;
-        public readonly Team Team;
-        public readonly bool Completed;
-        public readonly bool HasKit;
+        public int UnitId;
+        public Team Team;
+        public bool Completed;
+        public bool HasKit;
     }
 
-    public readonly struct BombExplodedEvent
+    public struct BombExplodedEvent
     {
-        public readonly string SiteId;
-        public readonly Vector3 Position;
-        public readonly int KilledCount;
+        public string SiteId;
+        public Vector3 Position;
+        public int KilledCount;
     }
 
-    public readonly struct RoundEndEvent
+    public struct RoundEndEvent
     {
-        public readonly Team Winner;
-        public readonly string Reason;
-        public readonly int RedScore;
-        public readonly int BlueScore;
-        public readonly int RoundIndex;
+        public Team Winner;
+        public string Reason;
+        public int RedScore;
+        public int BlueScore;
+        public int RoundIndex;
     }
 
-    public readonly struct MatchEndEvent
+    public struct MatchEndEvent
     {
-        public readonly Team Winner;
-        public readonly string Reason;
-        public readonly int RedScore;
-        public readonly int BlueScore;
+        public Team Winner;
+        public string Reason;
+        public int RedScore;
+        public int BlueScore;
     }
 
     /// <summary>

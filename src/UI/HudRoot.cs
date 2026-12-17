@@ -169,10 +169,10 @@ namespace IronFlow.UI
             bool dirty = false;
 
             // 命中标记自动消失
-            if (_hitmarkerTimer > 0d)
+            if (_hitmarkerTimer > 0f)
             {
-                _hitmarkerTimer -= delta;
-                if (_hitmarkerTimer <= 0d) { _hitmarkerTimer = 0d; dirty = true; }
+                _hitmarkerTimer -= (float)delta;
+                if (_hitmarkerTimer <= 0f) { _hitmarkerTimer = 0f; dirty = true; }
                 else dirty = true;
             }
 
@@ -226,7 +226,7 @@ namespace IronFlow.UI
             _hitmarkerHeadshot = headshot;
             _hitmarkerKill = kill;
             // 存活时间: 命中 0.18s, 爆头 0.26s, 击杀 0.45s —— 越长越"值得看一眼"
-            _hitmarkerTimer = kill ? 0.45d : (headshot ? 0.26d : 0.18d);
+            _hitmarkerTimer = kill ? 0.45f : (headshot ? 0.26f : 0.18f);
             QueueRedraw();
         }
 
@@ -372,8 +372,10 @@ namespace IronFlow.UI
 
         private void ApplyMapVisibility()
         {
-            if (_tacticalMapView != null) _tacticalMapView.Visible = _mapExpanded;
-            if (_radarView != null) _radarView.Visible = !_mapExpanded;
+            // 雷达/大地图都是 Control (即 CanvasItem), 但引用以 Node 保存 ——
+            // Visible 挂在 CanvasItem 上, 因此这里做安全转换。
+            if (_tacticalMapView is CanvasItem tm) tm.Visible = _mapExpanded;
+            if (_radarView is CanvasItem rv) rv.Visible = !_mapExpanded;
         }
 
         // ==================================================================
@@ -410,10 +412,10 @@ namespace IronFlow.UI
 
         private void DrawHitmarker(Vector2 c)
         {
-            if (_hitmarkerTimer <= 0d) return;
+            if (_hitmarkerTimer <= 0f) return;
 
-            float life = (float)(_hitmarkerKill ? 0.45d : (_hitmarkerHeadshot ? 0.26d : 0.18d));
-            float t = Math.Clamp((float)_hitmarkerTimer / life, 0f, 1f);
+            float life = _hitmarkerKill ? 0.45f : (_hitmarkerHeadshot ? 0.26f : 0.18f);
+            float t = Math.Clamp(_hitmarkerTimer / life, 0f, 1f);
             Color col = _hitmarkerKill ? HudTokens.KillColor
                        : (_hitmarkerHeadshot ? HudTokens.HeadshotColor
                        : HudTokens.HitmarkerColor);
@@ -441,13 +443,15 @@ namespace IronFlow.UI
         private void DrawDiagonalTick(Vector2 c, float inner, float outer, float thick,
             Color col, float sx, float sy)
         {
-            Vector2 dir = new(sx, sy).Normalized();
+            // 注意: 目标类型 new 不会穿过 .Normalized() / 运算符传给构造器,
+            // 因此这里必须显式写 Vector2。
+            Vector2 dir = new Vector2(sx, sy).Normalized();
             Vector2 a = c + dir * inner;
             Vector2 b = c + dir * outer;
             // 用两条平行细线模拟"有厚度的斜线", 避免单条 DrawLine 在细线上发虚。
             // 法向量 = 方向旋转 90 度 (x,y) -> (-y,x); 不用 Vector2.Cross/Orthogonal,
             // 因为它们是静态方法, 直接写分量最不容易出错。
-            Vector2 n = new(-dir.Y, dir.X) * (thick * 0.5f);
+            Vector2 n = new Vector2(-dir.Y, dir.X) * (thick * 0.5f);
             DrawLineRaw(a + n, b + n, col, thick);
             DrawLineRaw(a - n, b - n, col, thick);
             DrawLineRaw(a, b, col, thick);

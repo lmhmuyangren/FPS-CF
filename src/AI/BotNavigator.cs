@@ -358,7 +358,7 @@ namespace IronFlow.AI
         private bool TopDownCorridorClear(Vector2 a, Vector2 dir, float len)
         {
             var map = _map;
-            int steps = System.MathF.Max(2, (int)(len / SampleStep));
+            int steps = System.Math.Max(2, (int)(len / SampleStep));
             for (int i = 0; i <= steps; i++)
             {
                 float t = (i / (float)steps) * len;
@@ -384,7 +384,7 @@ namespace IronFlow.AI
 
             float h0 = GroundHeightAt(a);
             float hPrev = h0;
-            int steps = System.MathF.Max(4, (int)(len / 0.5f));
+            int steps = System.Math.Max(4, (int)(len / 0.5f));
 
             for (int i = 1; i <= steps; i++)
             {

@@ -265,7 +265,7 @@ namespace IronFlow.AI
             // 友队声音不产生敌情 (原型里同队不开共享报点)
             if (sourceTeam == Team.None || sourceTeam == ObserverTeam) return;
 
-            var cue = EvaluateHearing(pos, radius, source, uncertainty, loudnessOverride);
+            var cue = EvaluateHearing(pos, radius, sourceTeam, source, uncertainty, loudnessOverride);
             if (!cue.IsValid) return;
 
             // 去重: 同一枪 / 同一串脚步在窗口内只报一次 (武器模块可能重复上报)
@@ -466,7 +466,7 @@ namespace IronFlow.AI
             if (dist > 2.2f)
             {
                 Vector3 dir = to / dist;
-                if (Vector3.Dot(dir, ForwardOf(obs)) < MathF.Cos(MathHelper.DegreesToRadians(FovDeg) * 0.5f))
+                if (dir.Dot(ForwardOf(obs)) < MathF.Cos(Mathf.DegToRad(FovDeg) * 0.5f))
                     return false;
             }
 
@@ -554,7 +554,7 @@ namespace IronFlow.AI
             var tree = treeOverride ?? Observer?.GetTree();
             if (tree == null) return false;
 
-            Godot.Collections.Array nodes = tree.GetNodesInGroup(SmokeGroup);
+            var nodes = tree.GetNodesInGroup(SmokeGroup);
             if (nodes == null || nodes.Count == 0) return false;
 
             Vector3 seg = to - from;
@@ -564,20 +564,20 @@ namespace IronFlow.AI
 
             for (int i = 0; i < nodes.Count; i++)
             {
-                if (nodes[i].VariantType != Variant.Type.Object) continue;
-                var obj = nodes[i].AsGodotObject();
-                if (obj is not Node3D n3 || !IsNodeValid(n3)) continue;
+                if (nodes[i] is not Node3D n3 || !IsNodeValid(n3)) continue;
                 if (!ReadBlocksSight(n3)) continue;
 
                 // 粗测: 用节点局部 AABB 的外接球代表烟雾体积。宁可略微高估 (多挡一点),
                 // 也不要低估 —— 低估会让机器人走进烟里还能开枪, 手感很差。
-                Aabb aabb = n3.GetAabb();
+                // Godot 4 的 Node3D 没有 GetAabb(); 这里用节点缩放构造一个局部 AABB 等效体。
+                Vector3 smokeScale = n3.Scale.Abs();
+                Aabb aabb = new Aabb(-smokeScale, smokeScale * 2f);
                 Vector3 center = n3.GlobalPosition + n3.GlobalTransform.Basis * aabb.GetCenter();
                 float radius = System.MathF.Max(0.5f, aabb.Size.Length() * 0.5f);
 
                 // 线段参数化 [0, len] 上求最近点距离
                 Vector3 oc = center - from;
-                float t = System.Math.Clamp(Vector3.Dot(oc, dir), 0f, len);
+                float t = System.Math.Clamp(oc.Dot(dir), 0f, len);
                 Vector3 closest = from + dir * t;
                 if (closest.DistanceTo(center) <= radius)
                     return true;
@@ -641,7 +641,7 @@ namespace IronFlow.AI
             }
 
             // 栅格粗筛兜底: 沿射线每半米取一次样
-            int steps = System.MathF.Max(2, (int)(len / 0.5f));
+            int steps = System.Math.Max(2, (int)(len / 0.5f));
             for (int i = 1; i < steps; i++)
             {
                 float t = i / (float)steps;

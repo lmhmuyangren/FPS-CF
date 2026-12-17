@@ -234,6 +234,10 @@ namespace IronFlow.Combat
             _shotsFired++;
             _nextFireTime = now + d.Interval;
 
+            // 开火即解除出生保护 —— 否则"复活后无敌"会变成赖皮机制。
+            // 见 UnitBody 的 spawn protection 说明。
+            Body?.ConsumeSpawnProtection();
+
             // ---- 弹道 ----
             Vector3 origin = Cam != null ? Cam.GetAimOrigin() : Body.GlobalPosition + Vector3.Up * 1.5f;
             Vector3 dir = Cam != null ? Cam.GetAimRay() : -Body.GlobalTransform.Basis.Z;

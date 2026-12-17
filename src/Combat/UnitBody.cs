@@ -167,9 +167,68 @@ namespace IronFlow.Combat
             SyncIntel();
         }
 
+        // ------------------------------------------------------------------
+        //  出生保护 (spawn protection)
+        //
+        //  为什么需要: 固定复活点的图里, 防守方蹲在复活口是常见打法。
+        //  没有短暂无敌的话, 玩家一复活就被秒, 连续死亡几次就直接想退游戏了 ——
+        //  这对"快节奏对抗"的体验是硬伤。
+        //
+        //  设计取舍: 无敌时间要给得**短** (默认 1.5s), 且**主动开火即解除**。
+        //  否则会变成"复活后站着让人打也死不了"的赖皮机制。
+        // ------------------------------------------------------------------
+
+        /// <summary>出生保护时长 (秒)。0 = 关闭该机制。</summary>
+        [Export] public float SpawnProtectionDuration = 1.5f;
+
+        private float _spawnProtectUntil;
+
+        /// <summary>当前是否处于出生保护中。HUD 可以据此显示护盾图标。</summary>
+        public bool IsSpawnProtected
+        {
+            get
+            {
+                if (SpawnProtectionDuration <= 0f) return false;
+                float now = (float)Time.GetTicksMsec() / 1000f;
+                return now < _spawnProtectUntil;
+            }
+        }
+
+        /// <summary>出生保护剩余秒数 (给 HUD 画进度用)。</summary>
+        public float SpawnProtectionRemaining
+        {
+            get
+            {
+                if (!IsSpawnProtected) return 0f;
+                float now = (float)Time.GetTicksMsec() / 1000f;
+                return _spawnProtectUntil - now;
+            }
+        }
+
+        /// <summary>
+        /// 进入出生保护。由模式层在 Respawn 时调用。
+        /// </summary>
+        public void GrantSpawnProtection(float durationOverride = -1f)
+        {
+            float d = durationOverride >= 0f ? durationOverride : SpawnProtectionDuration;
+            if (d <= 0f) return;
+            _spawnProtectUntil = (float)Time.GetTicksMsec() / 1000f + d;
+        }
+
+        /// <summary>
+        /// 主动解除出生保护。**开火必须调用它** —— 否则无敌就变成赖皮机制。
+        /// </summary>
+        public void ConsumeSpawnProtection()
+        {
+            _spawnProtectUntil = 0f;
+        }
+
         public virtual void ApplyDamage(float amount, bool headshot, int attackerId, Vector3 fromPos)
         {
             if (State != UnitState.Alive) return;
+
+            // 出生保护期内免伤。注意: 这里只免伤, 不改变任何其它状态。
+            if (IsSpawnProtected) return;
 
             Health = MathF.Max(0f, Health - amount);
             Damaged?.Invoke(amount, headshot);
@@ -200,6 +259,9 @@ namespace IronFlow.Combat
             Armor = MaxArmor;
             State = UnitState.Alive;
             Velocity = Vector3.Zero;
+
+            // 复活即进入短暂无敌 (见上方 spawn protection 说明)
+            GrantSpawnProtection();
 
             if (Intel != null)
             {

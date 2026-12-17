@@ -150,7 +150,7 @@ namespace IronFlow.AI
         private float _preferredRange = 12.0f;
         private float _hearRange = 34.0f;
         private float _sightRange = 90.0f;
-        private float _fovRad = MathHelper.DegreesToRadians(130.0f);
+        private float _fovRad = Godot.Mathf.DegToRad(130.0f);
         private float _strafeMin = 0.5f;
         private float _strafeMax = 1.4f;
         private float _headshotChance = 0.18f;
@@ -224,7 +224,7 @@ namespace IronFlow.AI
             else Perception.Bind(map, runtime);
             Perception.SetObserver(Body);
             Perception.SightRange = _sightRange;
-            Perception.FovDeg = MathHelper.RadiansToDegrees(_fovRad);
+            Perception.FovDeg = Godot.Mathf.RadToDeg(_fovRad);
             Perception.HearRange = _hearRange;
             Perception.PeerUnits = PeerUnits;
             Perception.SoundHeard += OnSoundHeard;
@@ -245,7 +245,7 @@ namespace IronFlow.AI
                 _reactionMin = Num(bot, "reaction_time_min", _reactionMin);
                 _reactionMax = Num(bot, "reaction_time_max", _reactionMax);
                 _aimTurnSpeed = Num(bot, "aim_turn_speed", _aimTurnSpeed);
-                _aimErrorRad = MathHelper.DegreesToRadians(Num(bot, "aim_error_deg", 2.4f));
+                _aimErrorRad = Godot.Mathf.DegToRad(Num(bot, "aim_error_deg", 2.4f));
                 _burstPauseMin = Num(bot, "burst_pause_min", _burstPauseMin);
                 _burstPauseMax = Num(bot, "burst_pause_max", _burstPauseMax);
                 _preferredRange = Num(bot, "preferred_range", _preferredRange);
@@ -254,13 +254,17 @@ namespace IronFlow.AI
                 _headshotChance = Num(bot, "headshot_chance", _headshotChance);
 
                 // strafe_change_interval 是个 [min, max] 数组
-                if (bot.Contains("strafe_change_interval"))
+                if (bot.ContainsKey("strafe_change_interval"))
                 {
-                    var arr = bot["strafe_change_interval"] as Godot.Collections.Array;
-                    if (arr != null && arr.Count >= 2)
+                    Variant vArr = bot["strafe_change_interval"];
+                    if (vArr.VariantType == Variant.Type.Array)
                     {
-                        _strafeMin = (float)arr[0].AsDouble();
-                        _strafeMax = (float)arr[1].AsDouble();
+                        var arr = (Godot.Collections.Array)vArr;
+                        if (arr.Count >= 2)
+                        {
+                            _strafeMin = (float)arr[0].AsDouble();
+                            _strafeMax = (float)arr[1].AsDouble();
+                        }
                     }
                 }
             }
@@ -275,11 +279,11 @@ namespace IronFlow.AI
 
         private static float Num(Godot.Collections.Dictionary d, string key, float def)
         {
-            if (!d.Contains(key)) return def;
+            if (!d.ContainsKey(key)) return def;
             Variant v = d[key];
             return v.VariantType switch
             {
-                Variant.Type.Int => v.AsDouble(),
+                Variant.Type.Int => (float)v.AsDouble(),
                 Variant.Type.Float => (float)v.AsDouble(),
                 _ => def,
             };
@@ -1061,11 +1065,14 @@ namespace IronFlow.AI
             Vector3 accel = (desired - body.Velocity) * System.MathF.Min(1f, dt * 10f);
             body.Velocity = new Vector3(body.Velocity.X + accel.X, body.Velocity.Y, body.Velocity.Z + accel.Z);
 
-            // 重力: CharacterBody3D 自己不会加重力, 需要 AI 侧补
+            // 重力: CharacterBody3D 自己不会加重力, 需要 AI 侧补。
+            // Vector3 是值类型且 Velocity 是属性 —— 必须先读进局部变量改完再整体写回。
+            Vector3 vel = body.Velocity;
             if (!body.IsOnFloor())
-                body.Velocity += Vector3.Down * 9.8f * dt;
-            else if (body.Velocity.Y < 0f)
-                body.Velocity.Y = -0.5f;   // 贴地, 防止下坡时飘
+                vel += Vector3.Down * 9.8f * dt;
+            else if (vel.Y < 0f)
+                vel.Y = -0.5f;   // 贴地, 防止下坡时飘
+            body.Velocity = vel;
 
             body.MoveAndSlide();
 
