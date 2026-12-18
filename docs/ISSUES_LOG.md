@@ -4623,3 +4623,92 @@ HUD 侧 _deploying 也变真过     : True
   `deploy_time` 现在真的生效了，0.80 秒对于冲锋枪可能偏长。
 - `VerboseWeaponInput` 仍然全仓库零写入者（审计报的 P9 后半），
   本轮没动 —— 它只影响排查便利性，不影响玩家。
+
+---
+
+## §AZ 受击减速配了但完全没生效（2026-12-18）
+
+审计报了 `hit_flinch_multiplier: 0.45`（中一枪掉速到 45%）偏狠。
+探针一查，根因是**这个参数根本没用** —— 掉速从来没发生过。
+
+### 根因：Quake 式加速永远只加不减
+
+```csharp
+float addSpeed = speed * wishLen - currentSpeed;
+if (addSpeed > 0f)
+{
+    float accelStep = MathF.Min(AccelGround * dt * speed, addSpeed);
+    flat += wish.Normalized() * accelStep;
+}
+```
+
+受击把 `speed` 乘上 0.45 之后：
+
+```
+已经跑到 5.40 m/s → addSpeed = 2.43 - 5.40 = 负数 → 分支不进
+⇒ 速度一点不掉
+```
+
+**Quake 式投影加速的设计意图就是"只允许加速"**（避免原地螺旋加速），
+所以"压低上限"这个做法在这个模型里**天然无效**。
+
+`hit_flinch_multiplier` / `hit_flinch_time` 两个配置：
+读得到、算得出、`ApplyHitFlinch` 也调了、`_flinchScale` 也存了 ——
+就是**没生效**。
+
+### 探针实测
+
+| | 修前 | 修后 |
+|---|---|---|
+| 自由奔跑 | 5.40 m/s | 5.40 m/s |
+| 被连续击中 12 次 | **5.40 m/s (100%)** | **2.43 m/s (45.0%)** |
+| 停手 0.6 秒后 | 5.40 m/s | 5.40 m/s |
+
+### 修法：超出新上限的部分要**真的削掉**
+
+```csharp
+float cap = speed * wishLen;
+if (flinch < 1f)
+{
+    float over = flat.Length() - cap;
+    if (over > 0f)
+    {
+        float flinchStep = MathF.Min(AccelGround * dt * speed, over);
+        flat -= wish.Normalized() * flinchStep;
+    }
+}
+```
+
+用 `AccelGround` 同一个速率往下削 —— 手感与加速对称。
+只在 `flinch < 1` 时进入，正常跑动零开销、零影响。
+
+### 顺带确认：受击期间减速**不会到期**
+
+`_flinchUntil` 每中被一发就重置，而步枪 640 rpm = 每 90ms 一发
+远短于 `hit_flinch_time` 0.28s。所以**持续被扫射时减速一直生效**，
+直到停止被击中后 0.28 秒才恢复（探针实测：停手后 +259ms 仍在生效，
++308ms 已恢复）。
+
+这是**设计如此**还是缺陷，取决于手感 —— 竞技射击里
+"被扫到就走不动"是常见设定（CS 的 hit flinch 也这样），
+但它和"掉速 45%"叠加起来是否过狠，只有真机能判断。
+
+### 这是 §AY 的第二次出现
+
+§AY：`deploy_time` 配了、`WeaponDef` 读了、`Load` 里用了 ——
+但切枪路径没调 `Load`，所以那个窗口不存在。
+本轮：`hit_flinch_multiplier` 配了、`GameConfig` 读了、
+`ApplyHitFlinch` 调了 —— 但加速模型天然不接受"压低上限"，所以没生效。
+
+> **"参数一路传到底"仍然不等于"参数生效"。**
+> 前一次是"最后一步没调"，这一次是"最后一步的模型不接受这个输入"。
+> 两次的共同点是：**链路上每一环看起来都对**。
+>
+> 判据只能是探针量出来的**物理量**：
+> "被击中时速度是多少 m/s" —— 一个数字，藏不住。
+> 读代码读这个读了两轮都没读出来。
+
+### 遗留
+
+- 45% / 0.28 秒这两个值现在**真的生效了**，但是否合适需要真机试。
+  如果太狠，改 `data/config_global.yaml` 即可（不必改代码）。

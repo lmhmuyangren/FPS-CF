@@ -709,6 +709,34 @@ namespace IronFlow.Player
                         float accelStep = System.MathF.Min(AccelGround * dt * speed, addSpeed);
                         flat += wish.Normalized() * accelStep;
                     }
+                    // 【受击减速必须在这里**真的减速度**, 光压低上限没用】
+                    //
+                    // 原来只有上面那个 `if (addSpeed > 0f)` 分支, 而
+                    // `addSpeed = speed - currentSpeed`。受击把 `speed` 乘上
+                    // hit_flinch_multiplier (0.45) 之后:
+                    //   已经跑到 5.40 m/s → addSpeed = 2.43 - 5.40 = **负数** → 分支不进
+                    //   ⇒ 速度一点不掉, 受击减速**完全无效**。
+                    //
+                    // 探针实测: 自由奔跑 5.40 m/s, 被连续击中 12 次后仍是 **5.40 m/s
+                    // (100%)** —— hit_flinch_multiplier / hit_flinch_time 这两个配置
+                    // 读得到、算得出、传得进去, 就是**没生效**。
+                    //
+                    // 这是 §AY 那个形态的第二次出现: "配了参数"不等于"参数生效"。
+                    //
+                    // 修法: 受击期间把**超出新上限的部分**按减速率削掉。
+                    // 只在 `flinch < 1` 时进入, 正常跑动零开销、零影响。
+                    float cap = speed * wishLen;
+                    if (flinch < 1f)
+                    {
+                        float over = flat.Length() - cap;
+                        if (over > 0f)
+                        {
+                            // 用 AccelGround 同一个速率往下削 —— 手感与加速对称,
+                            // 不会出现"跑得快慢一个脾气, 减速另一个脾气"。
+                            float flinchStep = System.MathF.Min(AccelGround * dt * speed, over);
+                            flat -= wish.Normalized() * flinchStep;
+                        }
+                    }
                 }
             }
             else if (wishLen > 0.01f && wish.LengthSquared() > 1e-6f)
