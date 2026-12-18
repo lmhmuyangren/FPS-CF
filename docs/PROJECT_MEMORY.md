@@ -1059,6 +1059,57 @@ public bool CanFireNow => State == WeaponState.Idle || State == WeaponState.Firi
 
 ---
 
+---
+
+### 8.29 不要把随机事件当判据（第二十五轮，见 ISSUES_LOG §AK4）
+
+我上一轮（§AJ）写的 `test:playerhit` 把"站 60 秒没被打中"判成失败。
+全套回归时它**红了**：
+
+```
+[PlayerHit] 站 60 秒一次都没被打中 —— 玩家免疫?
+```
+
+**那是测试本身有问题** —— 战斗是随机的，实测 6 次运行的命中次数：
+**6 / 0 / 0 / 0 / 1 / 2**。
+
+> **把随机事件判成失败 = 给测试引入偶发红灯。**
+> 那**比没有测试更糟**：它会让人对"通过"失去信任，也会掩盖真回归。
+
+断言应该钉**确定性的东西**：结构、链路、不变量。
+"这一局碰巧发生的事"不是判据。
+
+改法：`test:playerhit` 的"0 次命中"不判失败，改成打印说明。
+真正该钉住链路的是那三个确定性的检查：
+命中盒有形状（`HitboxProbe` 每局验）、伤害能落地（`test:tdmwin` 比分在动）、
+机器人互相打（`test:bomb`）。
+
+改完连跑 6 次全过，日志如实显示命中数波动（0~6）。
+
+### 8.30 `GetTree().Root.GetChildren(true)` 不递归 —— 第二次踩（§AK3）
+
+§Z1 的暂停闸门就是栽在它身上（只返回 3 个节点，找不到 `PlayerController`）。
+这轮做地图自检时又用它找 `RadarView` / `TacticalMapView`，
+**同样失败**，报"雷达=无 大地图=无"。
+
+> **这个 API 不要再用了。** 需要找节点时优先：
+> 1. **让装配层注入引用**（它手上本来就有）—— 最可靠
+> 2. 场景组（`GetNodesInGroup`）—— 装配层自己维护的权威列表
+> 3. 从已知节点往下找（`GetParent()` / 具体子节点）
+
+### 8.31 `RuntimeState` 相关的断言只能写在 C#（§8.7 第二次）
+
+这轮想写成 GDScript 测试，连续踩：
+`gs.get("State")` → null，`u.get("Intel")` → 0。
+
+`UnitIntel` / `RuntimeState` 是纯 C# 类，`MapMarkerStore` **甚至不是 Node**。
+
+> GDScript 只能验 **Godot 对象**（节点、Godot 属性、场景组）。
+> 纯 C# 数据的断言写在 `MatchRunner` 的自检探针里
+> （`HitboxProbe` / `WallHackProbe` 是范例）。
+
+---
+
 ## 9. 常用命令
 
 > **铁律（2026-12-18 实测，见 ISSUES_LOG §M1）**：
