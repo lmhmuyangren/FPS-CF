@@ -502,12 +502,41 @@ namespace IronFlow.Player
 
             ReadMovementInput(alive);
             UpdateCrouch(dt, alive);
+
+            // 【朝向必须先于移动更新】
+            //
+            // 原来 UpdateCamera 排在 UpdateMovement **后面**, 而
+            // UpdateMovement 用的是 `body.GlobalRotation.Y` 把按键方向转到世界 XZ ——
+            // 那个值此刻还是**上一帧** UpdateCamera 写的。
+            //
+            // 玩家感受: 甩枪之后角色会往**老方向**跑一下才跟上,
+            // 快速转身时尤其明显 (竞技射击里这是硬伤 —— 转身和移动必须同一帧)。
+            //
+            // 修法不是把整个 UpdateCamera 提前 (它还要算眼高/后坐/相机内插),
+            // 而是只把"身体跟 Yaw 转"这一件事提到最前面。
+            SyncBodyYaw();
+
             UpdateMovement(dt, body, alive);
             UpdateFootsteps(dt, body);
             HandleWeaponInput(dt, alive);
             HandleObjective(alive);
             UpdateCamera(dt, body);
             SyncIntel(body);
+        }
+
+        /// <summary>
+        /// 把身体朝向同步到相机 Yaw (俯仰由相机自己处理)。
+        ///
+        /// <para>必须在 <see cref="UpdateMovement"/> 之前调 —— 移动要把按键方向
+        /// 转到世界 XZ, 用的就是这个 Y。晚一帧 = 玩家甩枪后角色往老方向跑一下。</para>
+        /// </summary>
+        private void SyncBodyYaw()
+        {
+            var cam = Camera;
+            if (cam == null) return;
+            var b = Body;
+            if (b == null) return;
+            b.GlobalRotation = new Vector3(0f, Mathf.DegToRad(cam.YawDeg), 0f);
         }
 
         /// <summary>暂停时统一取消进行中的目标物操作。</summary>
@@ -674,9 +703,31 @@ namespace IronFlow.Player
             }
             else if (wishLen > 0.01f && wish.LengthSquared() > 1e-6f)
             {
-                // 空中控制: 只能小幅修正方向 (speed_air_control)
-                Vector3 desired = wish.Normalized() * (speed * wishLen * AirControl);
-                flat = flat.MoveToward(desired, AccelAir * dt * speed);
+                // 空中控制: 只能小幅**修正方向**, 不应该改变速率量级。
+                //
+                // 【原来这里用 MoveToward, 是个手感硬伤】
+                //     Vector3 desired = wish.Normalized() * (speed * wishLen * AirControl);
+                //     flat = flat.MoveToward(desired, AccelAir * dt * speed);
+                //
+                // MoveToward 是向量插值 —— 它把当前速度**朝 desired 拉**。
+                // 而 desired 的长度只有 speed × AirControl = 5.4 × 0.30 = 1.62 m/s。
+                // 于是:
+                //   · 从跑动 (5.4 m/s) 起跳 → 空中被**主动拽慢**到 1.62;
+                //   · 从高处跳下 (重力已经攒了几 m/s) → 空中掉速更明显;
+                //   · 玩家感受: "跳下高台会莫名减速"、"跳跃时手感发黏"。
+                //
+                // 竞技射击的正确模型 (Quake / CS 系): 空中**只能加**, 不能减 ——
+                // 只允许把速度往wish方向**投影增量**补一点, 且投影为负时不动。
+                // 这与下面地面分支用的是同一套模型, 两个分支也就一致了。
+                Vector3 wishN = wish.Normalized();
+                Vector3 addDir = wishN * (speed * wishLen);
+                float projected = flat.Dot(addDir.Normalized());
+                // 已经在往那个方向跑了 (投影 >= 当前速度的 AirControl 倍) → 不再加
+                if (projected < flat.Length() * AirControl)
+                {
+                    Vector3 add = addDir.Normalized() * (AccelAir * dt * speed);
+                    flat += add;
+                }
             }
 
             // 跳跃
@@ -964,7 +1015,14 @@ namespace IronFlow.Player
             var cam = Camera;
             if (cam == null) return;
 
-            // 身体只跟 Yaw 转 (俯仰由相机处理)
+            // 身体只跟 Yaw 转 (俯仰由相机处理)。
+            //
+            // 【这一行现在是冗余的, 但故意留着】
+            // 真正起作用的是 _Process 里提前调的 SyncBodyYaw() ——
+            // 移动必须拿到"本帧"的 Yaw, 所以那件事提到了 UpdateMovement 前面。
+            // 这里再写一次是幂等的 (同一个 cam.YawDeg), 保留它的好处是
+            // UpdateCamera 单独看仍然自洽 —— 万一以后有别的调用路径直接用
+            // UpdateCamera, 朝向不会漏更新。
             body.GlobalRotation = new Vector3(0f, Mathf.DegToRad(cam.YawDeg), 0f);
 
             // 视线高度: 蹲下平滑过渡

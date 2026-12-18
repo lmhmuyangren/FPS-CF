@@ -4313,3 +4313,89 @@ swapIn.LookAtFromPosition(origin, origin + aimDirection, Vector3.Up);
 - 提交信息里如实写明**哪些验过、哪些没验**；
 - 推送后仍做四步校验；
 - **不放宽**"改完必须运行时验证"的纪律 —— 那是代码质量问题，与上传周期无关。
+
+---
+
+## §AV 两处手感硬伤：甩枪后往老方向跑、起跳后莫名掉速（2026-12-18）
+
+子智能体报了 `PlayerController` 的手感问题，**两条我都用探针实测确认了**。
+这两条不改"功能对不对"，只改"操作跟不跟手"，
+而用户的要求是"更适合人操作、体验" —— 所以这类问题优先级不低。
+
+### AV1. 移动读的是上一帧的朝向
+
+`_Process` 里的顺序原来是：
+
+```csharp
+UpdateMovement(dt, body, alive);   // ← 用 body.GlobalRotation.Y 把按键转到世界 XZ
+...
+UpdateCamera(dt, body);            // ← 这一行才写 body.GlobalRotation.Y
+```
+
+于是移动用的 yaw 是**上一帧** `UpdateCamera` 写的值。
+
+**玩家感受**：甩枪之后角色会往**老方向**跑一下才跟上，快速转身时尤其明显。
+竞技射击里转身和移动必须同一帧。
+
+**修法**：不是把整个 `UpdateCamera` 提前（它还要算眼高、后坐、相机内插），
+而是只把"身体跟 Yaw 转"这一件事抽成 `SyncBodyYaw()` 提到最前面。
+`UpdateCamera` 里那行**故意留着**（幂等），让它单独看仍然自洽。
+
+### AV2. 空中控制会把玩家**主动拽慢**
+
+原来：
+
+```csharp
+Vector3 desired = wish.Normalized() * (speed * wishLen * AirControl);
+flat = flat.MoveToward(desired, AccelAir * dt * speed);
+```
+
+`MoveToward` 是**向量插值**，把当前速度朝 `desired` 拉。
+而 `desired` 的长度只有 `speed × AirControl` = 5.4 × 0.30 = **1.62 m/s**。
+
+于是从跑动（5.4 m/s）起跳，空中会被主动拽向 1.62 —— 从高处跳下更明显。
+
+**探针实测（按住 W 起跳，采 4 次水平速度）**：
+
+| | 起跳前 | +100ms | +200ms | +300ms | +400ms |
+|---|---|---|---|---|---|
+| **旧代码** | 5.40 | 4.73 | 4.21 | 3.69 | **3.16**（−41%）|
+| **新代码** | 5.40 | 5.40 | 5.40 | 5.40 | **5.40**（不变）|
+
+**修法**：改成 Quake / CS 系的模型 —— 空中**只能加，不能减**，
+且与地面分支用同一套投影加速模型（两个分支终于一致了）：
+
+```csharp
+Vector3 wishN = wish.Normalized();
+Vector3 addDir = wishN * (speed * wishLen);
+float projected = flat.Dot(addDir.Normalized());
+if (projected < flat.Length() * AirControl)      // 已经在往那边跑了就不再加
+    flat += addDir.Normalized() * (AccelAir * dt * speed);
+```
+
+### 教训
+
+> **手感问题不会让测试变红。** 15 项操作断言全过，
+> 而"跳跃掉速 41%"这件事一条断言都没碰到 ——
+> 因为断言问的是"有没有发生"，不是"发生的量对不对"。
+>
+> 这与 §AS 是同一条教训的第二次出现：
+> **"功能在"和"体验对"是两件事。**
+> 判据要看**量**：速度掉了多少、击杀有几个、比分多少。
+
+### 写探针时的低效（记下来）
+
+为量这个速度我改了**五轮**编译才跑通，全是在猜 GodotSharp 的 API 形态：
+`Resource.GetScript()` 的返回类型、`GodotObject.ResourcePath`、
+`InputEventKey.Keycode` 要不要强转 `Key`。
+
+> **临时探针不要碰 GodotSharp 的包装类型。** 判类型用 `c.GetType().Name.Contains(...)`
+> 一行就够了，比试五种 Script 包装形态快得多。
+> 探针的价值在"量到一个数"，不在"写出一份优雅的反射代码"。
+
+### 未做
+
+- 空中模型改成投影加速后，**空中转向能力变强了**（原来会被拽慢所以显得"稳"）。
+  这是否符合 CF 手感需要真机试 —— 无头环境量不出"手感"。
+- 审计还报了 P15 (`hit_flinch_multiplier: 0.45` 中一枪掉速到 2.43 m/s)，
+  那是改配置就能调的，本轮没动（需要真机确认手感）。
