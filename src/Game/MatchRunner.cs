@@ -1390,7 +1390,7 @@ namespace IronFlow.Game
 
                 if (cam == null)
                 {
-                    // 机器人没有相机: 临时造一个并挂到身体上, 把弹道方向灌进去。
+                    // 机器人没有相机: 临时造一个并挂到身体上, 把弹道灌进去。
                     swapIn = new Player.PlayerCamera { Name = "BotAimCamera" };
                     savedParent = _w.GetParent();
                     // 注意父节点可能是 Node2D/Node (UnitRoot 就是 Node), 所以只当 Node 用;
@@ -1398,9 +1398,29 @@ namespace IronFlow.Game
                     savedParent?.AddChild(swapIn);
                     _w.Cam = swapIn;
 
-                    swapIn.GlobalPosition = worldTargetPoint;
-                    swapIn.LookAtFromPosition(worldTargetPoint,
-                        worldTargetPoint + aimDirection, Vector3.Up);
+                    // 【弹道起点必须是**射手的眼睛**, 不是目标身上】
+                    //
+                    // 这里原来写的是:
+                    //     swapIn.GlobalPosition = worldTargetPoint;
+                    //     swapIn.LookAtFromPosition(worldTargetPoint,
+                    //         worldTargetPoint + aimDirection, Vector3.Up);
+                    //
+                    // 而 WeaponInstance 用 `Cam.GetAimOrigin()` 当射线**起点**,
+                    // 用 `Cam.GetAimRay()` 当方向。于是子弹从**敌人身上**出发,
+                    // 沿 aimDirection (它是由射手 EyeHeightOf 指向目标的向量) 飞 ——
+                    // 也就是**朝远离那个敌人的方向**飞出去。
+                    //
+                    // 后果 (实测): 团队竞技 10 个单位打了 60 秒,
+                    // **只有 1 个击杀事件**, 血量几乎一直是满的 1000/1000。
+                    // 两个机器人贴到 4.7m 内持续 25 秒也几乎不掉血。
+                    // 不是"打得不准", 是**枪口根本不在身上**。
+                    var body = _w.Body;
+                    Vector3 origin = body != null
+                        ? AI.BotPerception.EyeHeightOf(body)
+                        : _w.GlobalPosition + Vector3.Up * 1.60f;
+
+                    swapIn.GlobalPosition = origin;
+                    swapIn.LookAtFromPosition(origin, origin + aimDirection, Vector3.Up);
                 }
 
                 try
