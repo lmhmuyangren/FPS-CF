@@ -210,6 +210,9 @@ namespace IronFlow.MapUI
             _matOrderSeen.Clear();
             _legendCache = null;
             _loaded = false;
+            // 每次载入都重置降级标志 —— 它是上一次载入的结论, 不能带过来。
+            UsingFallbackMaterials = false;
+            UsingFallbackPoiKinds = false;
 
             string path = materialsPath ?? ProjectSettings.GlobalizePath("res://data/materials.yaml");
             if (File.Exists(path))
@@ -243,10 +246,28 @@ namespace IronFlow.MapUI
                 }
             }
 
-            if (_materials.Count == 0) SeedFallbackMaterials();
-            if (_poiKinds.Count == 0) SeedFallbackPoiKinds();
+            if (_materials.Count == 0) { SeedFallbackMaterials(); UsingFallbackMaterials = true; }
+            if (_poiKinds.Count == 0) { SeedFallbackPoiKinds(); UsingFallbackPoiKinds = true; }
             _loaded = true;
         }
+
+        /// <summary>
+        /// 材质配色是否来自**内置兜底表**（而不是 materials.yaml）。
+        ///
+        /// <para><b>为什么必须有这个标志</b>（§BF）：
+        /// 原来 <c>WallHackProbe</c> 靠"图例里有没有出现兜底灰
+        /// <c>(0.35,0.36,0.40)</c>"来判断材质表有没有读进来。
+        /// 而 <c>SeedFallbackMaterials</c> 里 11 个颜色**没有一个等于那个值**
+        /// （最接近的是 <c>(0.34,0.36,0.42)</c>）。
+        /// 于是材质表整个挂了，自检仍然打"配色全部来自数据表（无兜底灰）" ——
+        /// 一个**永远不会失败**的检查。</para>
+        ///
+        /// <para>判"有没有降级"的正解不是猜颜色，而是**在降级发生的地方记一笔**。</para>
+        /// </summary>
+        public static bool UsingFallbackMaterials { get; private set; }
+
+        /// <summary>POI 种类配色是否来自内置兜底表。同上。</summary>
+        public static bool UsingFallbackPoiKinds { get; private set; }
 
         /// <summary>幂等的懒加载入口, 两个视图每帧调用无副作用。</summary>
         public static void EnsureLoaded()

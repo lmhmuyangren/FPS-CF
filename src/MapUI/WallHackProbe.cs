@@ -233,7 +233,15 @@ namespace IronFlow.MapUI
                 items++;
             }
 
-            // 统计"兜底灰"占比: 填充色等于兜底默认值就算降级
+            // 【判"降级"要看权威标志, 不能猜颜色 (§BF)】
+            //
+            // 原来这里数"填充色等于 (0.35,0.36,0.40) 的条目有几个"。
+            // 而 SeedFallbackMaterials 的 11 个颜色**没有一个等于那个值**
+            // (最接近的是 (0.34,0.36,0.42)) —— 于是材质表整个挂了也报"无兜底灰"。
+            // 一个永远不会失败的检查, 比没有检查更糟: 它会让人以为验过了。
+            //
+            // 现在直接读 MapTheme 在**降级发生的地方**记下的标志。
+            // 颜色统计仍然保留, 但只当辅助信息打出来, 不再当判据。
             var fallbackFill = new Color(0.35f, 0.36f, 0.40f, 1f);
             int degraded = 0;
             foreach (var e in legend)
@@ -242,12 +250,21 @@ namespace IronFlow.MapUI
                 if (e.Color.IsEqualApprox(fallbackFill)) degraded++;
             }
 
+            if (MapTheme.UsingFallbackMaterials || MapTheme.UsingFallbackPoiKinds)
+            {
+                GD.PrintErr($"[Match][自检] 图例: 材质配色**来自内置兜底表** " +
+                            $"(材质表降级={MapTheme.UsingFallbackMaterials}, " +
+                            $"POI 降级={MapTheme.UsingFallbackPoiKinds}) —— " +
+                            $"图例与 3D 世界的配色不同源");
+                return;
+            }
+
             if (degraded > 0)
-                GD.PrintErr($"[Match][自检] 图例: {degraded}/{items} 条用的是**兜底灰** " +
-                            $"—— 材质表没读进来, 图例与 3D 配色不同源");
+                GD.PrintErr($"[Match][自检] 图例: {degraded}/{items} 条用的是硬编码灰 " +
+                            $"(辅助信息, 判据是上面那个降级标志)");
             else
                 GD.Print($"[Match][自检] 图例: {items} 条 (+{headers} 个分类标题), " +
-                        $"配色全部来自数据表 (无兜底灰)");
+                        $"配色全部来自数据表 (降级标志 = false)");
         }
 
         // ------------------------------------------------------------------

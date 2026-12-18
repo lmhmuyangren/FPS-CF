@@ -215,6 +215,17 @@ namespace IronFlow.Modes
             u.Damaged += regenNote;
             _regenNotes[u.UnitId] = regenNote;
 
+            // 【受害者 id 的闭包 (§BG)】
+            //
+            // 上面那个 OnUnitDamagedEvent 拿不到"谁在挨打" (签名里没有 sender),
+            // 所以它只能靠距离反推 —— 而 fromPos 是**射手**的眼睛, 反推必然错。
+            // 这个闭包把 victim 的 id 直接带上, 走 PublishDamageEvent 的确定路径。
+            Action<float, bool, Vector3, int> damageNote =
+                (amount, headshot, fromPos, attackerId) =>
+                    PublishDamageEvent(amount, headshot, fromPos, attackerId, uid);
+            u.Damaged += damageNote;
+            _damageNotes[u.UnitId] = damageNote;
+
             OnUnitRegistered(u);
         }
 
@@ -231,6 +242,11 @@ namespace IronFlow.Modes
             {
                 u.Damaged -= note;
                 _regenNotes.Remove(u.UnitId);
+            }
+            if (_damageNotes.TryGetValue(u.UnitId, out var dmgNote))
+            {
+                u.Damaged -= dmgNote;
+                _damageNotes.Remove(u.UnitId);
             }
 
             _units.Remove(u);
@@ -256,40 +272,70 @@ namespace IronFlow.Modes
         /// </summary>
         protected virtual void OnUnitDamagedEvent(float amount, bool headshot, Vector3 fromPos, int attackerId)
         {
+            // 【这里**不再**广播 DamageEvent (§BG)】
+            //
+            // 原来这行是 `PublishDamageEvent(amount, headshot, fromPos, attackerId);`
+            // 而注册时又挂了一个带 victim id 的闭包 (RegisterUnit 里) ——
+            // 于是**一次受伤发两个 DamageEvent**: 一个受害者正确、一个走距离反推
+            // 猜错人。探针实测一次受伤触发 145 次反推兜底告警。
+            //
+            // 广播统一由那个闭包做, 它手上才有确定的 victim id。
+            // 这个虚方法保留为"派生类钩子" (爆破模式用它打断下包/拆包), 只发一次派生。
             _ = amount; _ = headshot; _ = fromPos; _ = attackerId;
-
-            PublishDamageEvent(amount, headshot, fromPos, attackerId);
         }
 
         /// <summary>
         /// 把一次受伤广播到事件总线。
+        ///
         /// <para>为什么需要这一步: <see cref="IronFlow.UI.DamageIndicator"/> 订阅的是
         /// <c>EventBus.Damage</c>, 而 <c>UnitBody.Damaged</c> 是节点级事件 ——
         /// 两者之间必须有人搭桥, 否则受击方向指示器永远不会亮。</para>
+        ///
+        /// <para><paramref name="victimId"/> >= 0 时用**已知**的受害者 id;
+        /// 小于 0 时才退回到"按距离反推"的老路 (保留只为兼容, 走它会打 ERROR)。</para>
         /// </summary>
-        private void PublishDamageEvent(float amount, bool headshot, Vector3 fromPos, int attackerId)
+        private void PublishDamageEvent(float amount, bool headshot, Vector3 fromPos,
+            int attackerId, int victimId = -1)
         {
             var bus = GameSession.Instance?.Bus;
             if (bus == null) return;
 
-            // 本回调只知道攻击者 id, 受害者要从来源位置反推:
-            // 受击瞬间"离伤害来源最近的那个不是攻击者的单位"就是被打的人。
-            // 这比给 ApplyDamage 再加一个 victimId 参数更省事, 也够准 ——
-            // 因为弹道命中时来源点必然贴着受害者。
-            UnitBody? victim = null;
-            float bestDist = float.MaxValue;
-            foreach (var cand in _units)
+            // 【受害者 id 由注册时的闭包给出, 不再靠距离反推 (§BG)】
+            //
+            // 原来这段是"离 fromPos 最近的那个不是攻击者的活人"。注释写着
+            // "弹道命中时来源点必然贴着受害者" —— **而这是错的**:
+            // fromPos 是 `Cam.GetAimOrigin()`, 也就是**射手的眼睛**
+            // (WeaponInstance.cs:376)。射手是受害者的敌人, 他身边最近的多半是
+            // **自己的队友**。于是反推出来的受害者经常是错的人。
+            //
+            // 玩家看到: 挨打时屏幕上的红色方向弧**指向错的方向或干脆不亮**
+            // (受击方向指示器订阅的正是这个 DamageEvent)。
+            //
+            // 修法与 §BD 同一个手法: 注册时用闭包把 victim 的 id 捕进去,
+            // 那是**唯一确定的**答案, 不需要猜。
+            int resolved = victimId;
+            if (resolved < 0)
             {
-                if (cand == null || cand.UnitId == attackerId) continue;
-                if (cand.State != Core.UnitState.Alive) continue;
-                float d = cand.GlobalPosition.DistanceTo(fromPos);
-                if (d < bestDist) { bestDist = d; victim = cand; }
+                // 兜底路径: 没有已知 id 时才走老路。**保留但必须留痕** (§AL3) ——
+                // 静默降级比报错危险。
+                GD.PrintErr("[Mode] 受伤事件没有已知受害者 id, 退回按距离反推 —— " +
+                            "方向指示器可能指错 (fromPos 是射手的眼睛, 不是受害者)");
+                UnitBody? v = null;
+                float bestDist = float.MaxValue;
+                foreach (var cand in _units)
+                {
+                    if (cand == null || cand.UnitId == attackerId) continue;
+                    if (cand.State != Core.UnitState.Alive) continue;
+                    float d = cand.GlobalPosition.DistanceTo(fromPos);
+                    if (d < bestDist) { bestDist = d; v = cand; }
+                }
+                if (v == null) return;
+                resolved = v.UnitId;
             }
-            if (victim == null) return;
 
             bus.Publish(new IronFlow.Game.DamageEvent
             {
-                VictimUnitId = victim.UnitId,
+                VictimUnitId = resolved,
                 AttackerUnitId = attackerId,
                 Amount = amount,
                 Headshot = headshot,
@@ -424,6 +470,12 @@ namespace IronFlow.Modes
         /// 匿名 lambda 直接 += 之后没法 -= (委托实例不同)。
         /// </summary>
         private readonly Dictionary<int, Action<float, bool, Vector3, int>> _regenNotes = new();
+
+        /// <summary>
+        /// 每个单位的"受伤广播"闭包 (带上了确定的 victim id, 见 §BG)。
+        /// 存起来是为了能在 UnregisterUnit 里退订。
+        /// </summary>
+        private readonly Dictionary<int, Action<float, bool, Vector3, int>> _damageNotes = new();
 
         /// <summary>
         /// 记录一次受伤时刻。由于 <c>UnitBody.Damaged</c> 不带 sender,
