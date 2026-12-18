@@ -1169,6 +1169,8 @@ namespace IronFlow.Game
                 // 教训: 判断"功能缺失"之前, 先把**整条调用链**走一遍 ——
                 // 看到某个 if 从不成立就去找它的条件从哪来, 而不是急着下结论说没实现。
                 ShouldPlant = ModeNode is Modes.Demolition,
+                // 拆包意图同理 (防守方去 C4 旁边)。见 BotBrain.ShouldDefuse 的说明。
+                ShouldDefuse = ModeNode is Modes.Demolition,
             };
             body.AddChild(brain);
 

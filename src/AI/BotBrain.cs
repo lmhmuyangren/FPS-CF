@@ -121,6 +121,16 @@ namespace IronFlow.AI
         /// <summary>爆破模式: 是否应该去下包。由 Demolition 模式每帧/每 tick 设置。</summary>
         [Export] public bool ShouldPlant { get; set; }
 
+        /// <summary>
+        /// 是否启用"去拆包"意图。爆破模式由装配层置真 (与 <see cref="ShouldPlant"/> 同一套机制)。
+        ///
+        /// <para>为什么单独一个开关而不复用 ShouldPlant: 语义不同 ——
+        /// ShouldPlant 是"我这队要下包", ShouldDefuse 是"我这队要拆包"。
+        /// 装配层目前对两个都置真 (机器人两件事都可能做), 但**分开命名**
+        /// 便于以后按队伍/角色差异化, 也让"谁开的这个开关"在读代码时一目了然。</para>
+        /// </summary>
+        [Export] public bool ShouldDefuse { get; set; }
+
         /// <summary>当前模式 id ("team_deathmatch" / "demolition")。影响复活延迟与角色分配。</summary>
         [Export] public string ModeId { get; set; } = "team_deathmatch";
 
@@ -680,7 +690,56 @@ namespace IronFlow.AI
 
             // 下包意图优先级最高 (爆破模式)
             if (ShouldPlant) TickPlantIntent(body);
+
+            // 拆包意图: 和"走到包点"是同一类问题 ——
+            // Demolition.TickBotAutoDefuse 只在"防守方已经站在 C4 旁边"时才动作,
+            // **"走过去"这一步没人负责**。不补的话防守方永远不会拆包,
+            // 实测进攻方 4:0 单方面碾压 (ISSUES_LOG §AE4)。
+            if (ShouldDefuse) TickDefuseIntent(body);
         }
+
+        /// <summary>
+        /// 拆包意图: C4 已放下时, 防守方赶路去它旁边。
+        ///
+        /// <para><b>为什么需要</b>: <c>Demolition.TickBotAutoDefuse</c> 的判据是
+        /// <c>WithinDefuseReachFrom(u, bombPos)</c> —— 人已经到跟前了才成立。
+        /// 而机器人对 C4 的位置**一无所知** (全文件搜不到 PlantX/PlantZ),
+        /// 巡逻路线也不会特意绕到包点。于是"走过去"永远不会发生。</para>
+        ///
+        /// <para>和 <see cref="TickPlantIntent"/> 里补的那段是**同一个模式**:
+        /// 状态机负责战斗, 目标物意图负责赶路, 两者都在 Tick 末尾追加。</para>
+        /// </summary>
+        private void TickDefuseIntent(UnitBody body)
+        {
+            // 注意属性名是 **Runtime** 不是 State (BotBrain 里叫 Runtime)。
+            var st = Runtime;
+            if (st == null) return;
+
+            var bomb = st.Bomb;
+            if (bomb == null || !bomb.Planted) return;
+
+            // C4 的世界坐标: BombIntel 存的是俯视 (PlantX, PlantZ),
+            // 而 MapData.TopDownToWorld 是 (x, h, -y) —— 所以 z 取负。
+            Vector3 bombPos = new(bomb.PlantX, 0f, -bomb.PlantZ);
+
+            // 已经在拆了 / 已经够近了 → 交给状态机与 TickBotAutoDefuse
+            float dist = body.GlobalPosition.DistanceTo(bombPos);
+            if (dist <= DefuseApproachStopMeters) return;
+
+            // 交火/撤退中不打断战斗 —— 顶着枪声去拆包等于白给
+            if (CurrentState == BotState.Engage || CurrentState == BotState.Retreat) return;
+
+            Navigator?.ClearGoal();
+            Navigator?.SetGoal(bombPos);
+            if (CurrentState != BotState.Reposition) SetState(BotState.Reposition);
+        }
+
+        /// <summary>
+        /// 离 C4 多近就算"到了", 不再赶路 (米)。
+        /// 拆包判定半径是 2.2m (<c>Demolition.DefuseReachMeters</c>),
+        /// 这里留一点余量, 免得在边界上反复"到/没到"抖动。
+        /// </summary>
+        private const float DefuseApproachStopMeters = 3.0f;
 
         /// <summary>刷新/校验当前锁定目标。</summary>
         private void UpdateTarget()
