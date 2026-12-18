@@ -170,9 +170,25 @@ namespace IronFlow.UI
             Font? font = ThemeDB.FallbackFont;
             if (font == null) return;
             float baseline = font.GetAscent(size);
+
+            // 【第 8 个实参是 modulate (乘算), 不是描边色 (§BR)】
+            //
+            // 原来这里传的是 `new Color(0f, 0f, 0f, 0.85f)`, 本意是"描边用深黑"。
+            // 而 GodotSharp.xml 对该重载的原文是:
+            //     "The text will have its color **multiplied by** modulate."
+            // 也就是说这个参数会把**已经传进来的 color 乘上去**。
+            //
+            // 乘 (0,0,0,0.85) 的效果 = 所有文字变成 **85% 黑**:
+            // 顶部红蓝比分、最后 10 秒红字倒计时、"已阵亡"、弹药/血量数字
+            // 全部看不清 (黑字配暗场景, 对比度比不加描边还差)。
+            // 而 `color` 实参被整个丢弃 —— 传对了也没用。
+            //
+            // Godot 4 的 DrawStringOutline 没有"描边颜色"参数:
+            // 它用 modulate 乘算整体色, 描边颜色由主题的 outline_color 决定。
+            // 所以这里传 null (= 用默认白色, 即不改变 color)。
             ci.DrawStringOutline(font, pos + new Vector2(0f, baseline), s,
                 HorizontalAlignment.Left, -1f, size, outline,
-                new Color(0f, 0f, 0f, 0.85f));
+                null);
         }
 
         /// <summary>带描边的居中文本。</summary>

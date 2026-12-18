@@ -108,6 +108,41 @@ func _ready() -> void:
 	# HUD 数值断言改由 C# 侧 MatchRunner 自己做 (见 VerifyHudFeed) ——
 	# GDScript 在 change_scene_to_file 之后 await 会挂住, 走不到这里。
 
+	# ------------------------------------------------------------------
+	#  装配自检的结论要**真的判** (§BP)
+	#
+	#  C# 侧 VerifyAssembly 早就逐项数了"该到位的东西"并打日志,
+	#  而注释里写着"无头冒烟测试可以直接读这段输出做断言" ——
+	#  **那句承诺做不到**: GDScript 读不到 C# 局部变量, 也读不到日志。
+	#  于是自检"打印了结论但没人判它对不对"。
+	#
+	#  现在结论存成了公开属性 SelfCheckProblems / SelfCheckRan。
+	#
+	#  注意区分三种状态:
+	#    没跑过  -> 未验证 (不能当通过)
+	#    跑过且空 -> 通过
+	#    跑过且有缺项 -> 失败
+	# ------------------------------------------------------------------
+	var runner: Node = get_tree().root.find_child("Match", true, false)
+	if runner == null:
+		_failures += 1
+		push_error("[Smoke] 找不到 Match 节点 —— 装配自检无法验证")
+	else:
+		var ran: bool = bool(runner.get("SelfCheckRan"))
+		var raw: Variant = runner.get("SelfCheckProblems")
+		var n: int = -1
+		if raw != null and raw is Array:
+			n = (raw as Array).size()
+
+		if not ran:
+			_failures += 1
+			push_error("[Smoke] 装配自检**还没跑** —— 未验证不等于通过")
+		elif n > 0:
+			_failures += 1
+			push_error("[Smoke] 装配自检有 %d 项未到位: %s" % [n, str(raw)])
+		else:
+			print("[Smoke] ✓ 装配自检全部到位")
+
 	# 汇总: 有断言失败就 nonzero 退出, 别把失败吞成"跑完了"
 	if _failures > 0:
 		push_error("[Smoke] 冒烟失败 %d 项" % _failures)

@@ -17,6 +17,10 @@ extends Node
 const MENU_SCENE := "res://scenes/main_menu.tscn"
 const MATCH_SCENE := "res://scenes/match.tscn"
 
+# 失败计数。原来这个脚本**一条断言都没有**且 quit() 不带参数 ——
+# 于是无论帧率多烂都退出 0 (§BO)。
+var _failures := 0
+
 func _ready() -> void:
 	await get_tree().process_frame
 
@@ -67,4 +71,47 @@ func _ready() -> void:
 
 	# 分项耗时报告由 FrameRateSampler.PrintSummary 顺带打出 ——
 	# PerfTimer 是静态类, GDScript 直接调不到。
-	get_tree().quit()
+
+	# ------------------------------------------------------------------
+	#  断言: 帧率必须达标 (§BO)
+	#
+	#  【为什么这里原来一条断言都没有】
+	#  这个脚本从头到尾只有 print, `quit()` 不带参数 => **永远退出 0**。
+	#  于是"普通笔记本稳定 45 FPS, 最低 30"这条**硬需求**
+	#  在测试层面完全没有保护: 帧率掉到 5 也是绿的。
+	#  它能发现的问题类型是"人肉去读那串数字" —— 而那正是最容易漏的。
+	#
+	#  【阈值为什么这么定 —— 不要照抄数字, 要看环境】
+	#  无头环境不渲染, 帧率反映的是**CPU 侧逻辑开销**, 不是真实画面帧率。
+	#  实测无头能跑到 140+, 所以这里断言的是"逻辑开销没有爆炸",
+	#  **不是**"真机达标"。真机验收要人开窗口看 `[Perf]` 输出。
+	#  阈值取 30 (需求的底线) 而不是 45: 无头与真机的量级不同,
+	#  拿真机的 45 来卡无头会得到一条必失败的假断言。
+	# ------------------------------------------------------------------
+	if sampler == null:
+		_failures += 1
+		push_error("[Perf] 找不到采样器 —— 帧率未被测量, 本项判失败")
+	else:
+		var avg: float = sampler.AvgFps
+		var worst: float = sampler.WorstFps
+		var frames: int = sampler.TotalFrames
+
+		# 样本太少 = 没测到, 不能当成"达标"
+		if frames < 60:
+			_failures += 1
+			push_error("[Perf] 采样帧数太少 (", frames, ") —— 帧率未被有效测量")
+		elif avg < 30.0:
+			_failures += 1
+			push_error("[Perf] **平均帧率 ", snappedf(avg, 0.1),
+			           " 低于底线 30** —— 逻辑开销过大 (真机只会更差)")
+		else:
+			print("[Perf] ✓ 平均帧率达标: ", snappedf(avg, 0.1), " FPS")
+
+		# 最低帧只**警告不失败**: 单帧卡顿受 GC/IO 影响, 无头环境下抖动大。
+		# 判失败会得到一条 flaky 断言 (§AW 的教训)。
+		if worst > 0.0 and worst < 15.0:
+			push_warning("[Perf] 存在单帧 ", snappedf(worst, 0.1),
+			             " FPS 的极端卡顿 —— 无头环境下可能只是 GC, 真机需复测")
+
+	print("[Perf] 结果: ", _failures, " 项失败")
+	get_tree().quit(1 if _failures > 0 else 0)

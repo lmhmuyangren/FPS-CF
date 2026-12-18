@@ -213,11 +213,19 @@ namespace IronFlow.Combat
             public readonly Node? HitNode;
             public readonly Node? BodyRoot;
 
+            /// <summary>
+            /// **射线真正打到的那个节点** (最底层 collider), 通常是
+            /// "HeadHitbox" / "BodyHitbox"。骨骼判定要靠它的名字 (§BQ) ——
+            /// <see cref="HitNode"/> 是往上找到的 UnitBody, 名字里没有骨骼信息。
+            /// </summary>
+            public readonly Node? HitBoneNode;
+
             public Cast(CastKind kind, float distance, Vector3 point, Vector3 normal,
-                        UnitBody? unit, Node? hitNode, Node? bodyRoot)
+                        UnitBody? unit, Node? hitNode, Node? bodyRoot, Node? hitBoneNode = null)
             {
                 Kind = kind; Distance = distance; Point = point; Normal = normal;
                 Unit = unit; HitNode = hitNode; BodyRoot = bodyRoot;
+                HitBoneNode = hitBoneNode ?? hitNode;
             }
 
             public static readonly Cast Empty =
@@ -390,7 +398,23 @@ namespace IronFlow.Combat
                 From = from,
                 To = from + dir * maxDist,
                 CollisionMask = (uint)QueryMask,
-                CollideWithAreas = false,
+                // 【必须查 Area —— 命中盒就是 Area3D, 查 Body 永远打不中头 (§BQ)】
+                //
+                // 原来这里是 `CollideWithAreas = false, CollideWithBodies = true`。
+                // 而两个命中盒都是 **Area3D** (MatchRunner 里 new Area3D 造的
+                // BodyHitbox / HeadHitbox, CollisionLayer = 8)。
+                //
+                // 于是射线**根本不看命中盒**:
+                //   · 躯干之所以还能命中, 是打到了**重叠的碰撞胶囊**;
+                //   · 而 BoneFor 从胶囊名字里读不出 "head" —— 一律返回 Body;
+                //   · 所以 **HitBone.Head 永远不可能被报出来**。
+                //
+                // 探针实测 (4 局共 440 个命中): **爆头占比恒 0.00%**,
+                // 而配置 headshot_chance 是 0.18。瞄头动作真的在发生
+                // (1157 发里 610 发方向指向活人头部), 只是射线看不见那个盒。
+                //
+                // 后果: §BA 修好的 3.40 倍爆头倍率, 在真实战斗里**一次都没触发过**。
+                CollideWithAreas = true,
                 CollideWithBodies = true,
                 HitBackFaces = false,
                 HitFromInside = false,
@@ -412,7 +436,9 @@ namespace IronFlow.Combat
             {
                 UnitBody? ub = ResolveUnit(probe);
                 if (ub != null)
-                    return new Cast(CastKind.Unit, dist, point, normal, ub, probe, null);
+                    // hitBoneNode 传**原始的 collider** (那个叫 HeadHitbox/BodyHitbox 的),
+                    // 不是往上找到的 probe (§BQ)。
+                    return new Cast(CastKind.Unit, dist, point, normal, ub, probe, null, collider);
                 probe = probe.GetParent();
             }
 
@@ -470,6 +496,20 @@ namespace IronFlow.Combat
         /// <summary>骨骼判定: 命中盒名形如 head/body/limb/armor, 由单位构建方保证。</summary>
         private static HitBone BoneFor(Cast c)
         {
+            // 【必须用**命中的那个盒子**的名字, 不是它往上找到的 UnitBody (§BQ)】
+            //
+            // 原来写的是 `BoneFromName(c.HitNode.Name)`, 而 `HitNode` 在
+            // CastRay 里被赋成了 **probe** —— 那是"从 collider 往上走、
+            // 走到第一个能解析出 UnitBody 的节点"。也就是说 HitNode 往往是
+            // **UnitBody 本身**, 名字里当然没有 "head" —— 于是**一律返回 Body**。
+            //
+            // 而真正带骨骼信息的是最底层那个 collider:
+            // "HeadHitbox" / "BodyHitbox"。所以要把 collider 原名一起带出来。
+            if (c.HitBoneNode != null)
+            {
+                var b = Ballistics.BoneFromName(c.HitBoneNode.Name.ToString());
+                if (b != HitBone.Body) return b;      // 命中盒说了是头/甲/肢, 就采信它
+            }
             if (c.HitNode != null) return Ballistics.BoneFromName(c.HitNode.Name.ToString());
             return HitBone.Body;
         }

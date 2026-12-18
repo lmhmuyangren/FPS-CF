@@ -299,10 +299,42 @@ namespace IronFlow.Game
         ///
         /// <para>所以这里把"应当到位的东西"逐项数一遍并打印, 缺项用 PrintErr 标出。
         /// 无头冒烟测试可以直接读这段输出做断言。</para>
+        ///
+        /// <para><b>结果必须对外暴露</b> (§BP): 原来这个结论**只进日志**,
+        /// 而没有任何测试脚本去读它 —— 于是"打印了结论但没人判它对不对"。
+        /// 上面那句"无头冒烟测试可以直接读这段输出"是一句**做不到的承诺**:
+        /// GDScript 读不到 C# 的局部变量, 也读不到日志。
+        /// 所以这里把缺项列表存成公开属性, 测试才能真的判它。</para>
         /// </summary>
+        /// <summary>装配自检的缺项列表。空 = 全部到位。测试断言用 (§BP)。</summary>
+        public IReadOnlyList<string> SelfCheckProblems => _selfCheckProblems;
+
+        /// <summary>
+        /// 装配自检的缺项**条数**。测试断言用这个而不是列表 (§BP)。
+        ///
+        /// <para><b>为什么要单独一个 int</b>: <see cref="SelfCheckProblems"/> 是
+        /// <c>IReadOnlyList&lt;string&gt;</c>, 而 GDScript 的
+        /// <c>obj.get("SelfCheckProblems")</c> 拿到的是 **Variant**,
+        /// `raw is Array` 判定**不成立** —— 于是测试侧读到 -1, 断言永远通过。
+        /// 这是 PROJECT_MEMORY §8.7 / §8.31 的第三次:
+        /// **GDScript 读不到 C# 的集合/自动属性**, 只能读它认得的标量。</para>
+        /// </summary>
+        public int SelfCheckProblemCount => _selfCheckProblems.Count;
+
+        /// <summary>缺项列表的分号拼接串 (给日志/断言消息用, 标量所以 GDScript 读得到)。</summary>
+        public string SelfCheckProblemText => string.Join("; ", _selfCheckProblems);
+
+        private readonly List<string> _selfCheckProblems = new();
+        private bool _selfCheckRan;
+
+        /// <summary>自检跑过了吗。没跑过 ≠ 全部通过。</summary>
+        public bool SelfCheckRan => _selfCheckRan;
+
         private void VerifyAssembly()
         {
             var problems = new List<string>();
+            _selfCheckProblems.Clear();
+            _selfCheckRan = true;
 
             if (_localUnit == null) problems.Add("本地单位缺失");
             if (_playerCtrl == null) problems.Add("PlayerController 缺失 (玩家不能操作)");
@@ -357,6 +389,9 @@ namespace IronFlow.Game
                 GD.PrintErr($"[Match][自检] {problems.Count} 项未到位: " +
                             string.Join("; ", problems));
             }
+
+            // 把结论交给测试判 (§BP)。打印只是给人看的, 判据要能被读到。
+            _selfCheckProblems.AddRange(problems);
 
             // 事件链路统计: 这几个事件之前**全仓库零发布**, 一批功能因此断链
             // (枪声情报 / 命中标记 / 雷达声音波纹 / 方位音频)。

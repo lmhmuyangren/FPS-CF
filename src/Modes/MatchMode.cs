@@ -718,6 +718,10 @@ namespace IronFlow.Modes
         /// <para>已占用 = 所有存活单位 (**不分敌友** —— 挤在一起对谁都糟) 加上
         /// 本轮已经挑过的 <c>avoidNear</c> 链。
         /// 敌人判据仍只统计存活单位, 不做"是否被我方发现"过滤 (出生点选择不是绘制行为)。</para>
+        ///
+        /// <para><b>实测依据</b> (探针 rsprobe, 6 单位同帧死亡后同时复活):
+        /// 打分法 (旧版) 最小两两距离 0.00m、15 对里 4 对重叠;
+        /// 硬淘汰 (本版) 最小两两距离 2.69m、0 对重叠。</para>
         /// </summary>
         protected Vector3 ChooseSpawn(Team team, Vector3? avoidNear = null)
         {

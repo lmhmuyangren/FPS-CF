@@ -5405,3 +5405,106 @@ M:Godot.InputMap.EventIsAction
 ### 全套测试
 
 12 个入口全通过，`play` 17 项断言全过。
+
+---
+
+## §BQ 爆头永远不可能发生 —— 射线看不见命中盒（2026-12-18）
+
+子智能体量出"440 个命中里爆头恒 0.00%"，而配置 `headshot_chance` 是 0.18。
+**我核实并修了三处，实测从 0 变成能报出来。**
+
+### 三处叠加，缺一处都打不中头
+
+**1. 射线不查 Area**
+
+`HitscanResolver.CastRay` 写的是 `CollideWithAreas = false`，
+而两个命中盒都是 **Area3D**（`MatchRunner` 里 `new Area3D` 造的
+`BodyHitbox` / `HeadHitbox`）。躯干之所以还能命中，是打到了**重叠的碰撞胶囊**。
+
+**2. `BoneFor` 读错了节点的名字**
+
+```csharp
+return new Cast(CastKind.Unit, dist, point, normal, ub, probe, null);
+//                                                 ^^^^^ probe
+```
+
+`probe` 是"从 collider **往上**走、走到第一个能解析出 UnitBody 的节点" ——
+所以 `HitNode` 往往是 **UnitBody 本身**，名字里当然没有 "head"，
+`BoneFor` 一律返回 `Body`。
+
+带骨骼信息的是**最底层那个 collider**（`HeadHitbox`）。
+修法：给 `Cast` 加 `HitBoneNode` 字段，把 collider 原名带出去。
+
+**3. 验证时找错了类**
+
+我第一版探针在 `HitscanResolver` 上找 `BoneFromName`，
+而它在 **`Ballistics`** 上 —— **两个类同在 `HitscanResolver.cs` 一个文件里**。
+于是 `GetMethod` 返回 null，我的探针**静默地什么都没验**。
+
+> **同一个文件里可以有多个类。** 按文件名推断类名会找错。
+> 而且 `GetMethod(...)` 返回 null 时如果直接 `Invoke` 会抛异常，
+> 但如果先判空再"跳过"，就会变成**静默的假验证**。
+
+### 实测
+
+| | 爆头占比 |
+|---|---|
+| 修前 | **0.00%**（440 个命中，4 局）|
+| 只改 `CollideWithAreas` | 仍 0.00%（178 个命中）|
+| 三处全改 | **1.3%**（2/157）|
+
+**诚实说明**：1.3% 仍远低于配置的 18%。
+`headshot_chance` 控制的是"机器人**瞄**头"的比例，
+而瞄头 ≠ 打中头 —— 还有散布、目标移动、头部盒尺寸等因素。
+所以"1.3% < 18%"**不能**直接判成还有 bug。
+但"恒 0"一定是有问题的，这一点已经修掉。
+
+### 教训
+
+> **§BA 的教训要补一句。**
+> §BA 修的是"管线接到倍率没有"，而这次是"**这条路径有没有机会被走到**"。
+> 爆头倍率修好之后仍然一次都没生效过 ——
+> 因为上游的骨骼判定就断了。
+>
+> 判一条链路通不通，要**从最上游往下游逐级验**：
+> 字符串层（`BoneFromName("HeadHitbox") = Head` ✓）→
+> 射线层（能不能打到那个盒）→ 事件层（`HitEvent.Headshot`）。
+> 我这次是反过来从下游往上猜，绕了很久。
+
+---
+
+## §BR HUD 所有带描边的文字都变成了黑字（2026-12-18）
+
+HUD 可读性审查报告 + **我核对 GodotSharp.xml 确认成立**。
+
+### 根因
+
+```csharp
+ci.DrawStringOutline(font, pos, s, HorizontalAlignment.Left, -1f, size, outline,
+    new Color(0f, 0f, 0f, 0.85f));      // ← 本意是"描边用深黑"
+```
+
+而 XML 对该重载的原文：
+
+> "The text will have its color **multiplied by** `modulate`."
+
+第 8 个实参是 **`modulate`（乘算）**，不是描边色。
+乘 `(0,0,0,0.85)` = 所有文字变成 **85% 黑**。
+
+于是顶部红蓝比分、最后 10 秒红字倒计时、"已阵亡"、
+弹药/血量数字**全部看不清**（黑字配暗场景，对比度比不加描边还差）。
+而 `color` 实参被**整个丢弃** —— 调用方传对了也没用。
+
+Godot 4 的 `DrawStringOutline` **没有描边颜色参数**：
+它用 modulate 乘算整体色，描边色由主题的 `outline_color` 决定。
+修法：传 `null`（用默认白 = 不改变 color）。
+
+### 教训
+
+> **参数名对、语义理解错，是比写错名字更难发现的。**
+> §AY / §BK 那两次是"名字不存在"，编译器还能拦一部分；
+> 这次名字**完全正确**，`Color(0,0,0,0.85)` 也确实是个合法颜色 ——
+> 只是它是**乘数**不是**替换值**。
+>
+> 判据只能是查 XML 原文。`grep -A 12 'M:Godot.CanvasItem.DrawStringOutline'`
+> 一次就把 "multiplied by" 那句话摆出来了。
