@@ -44,6 +44,22 @@ func _ready() -> void:
 	print("[TDMWin] 初始: MatchOver=", mode.get("MatchOver"),
 	      " 比分=", mode.call("ScoreOf", 0), "/", mode.call("ScoreOf", 1))
 
+	# 队伍人数必须相等 (红队 = 1 玩家 + 4 机器人 = 5, 蓝队 = 5 机器人)
+	# 原来蓝队写的是 PlayersPerTeam + BotPerTeam = 9, 凭空多 4 个人 (§AH 遗留)
+	var redN := 0
+	var blueN := 0
+	for u in get_tree().get_nodes_in_group("units"):
+		# Team 枚举: None=0, Red=1, Blue=2  —— **不是 0/1**, 别搞错
+		var t: int = int(u.get("Team"))
+		if t == 1: redN += 1
+		elif t == 2: blueN += 1
+	print("[TDMWin] 队伍人数: 红=", redN, " 蓝=", blueN)
+	if redN != blueN:
+		_failures += 1
+		push_error("[TDMWin] 两队人数不等: 红=", redN, " 蓝=", blueN)
+	else:
+		print("[TDMWin] ✓ 两队人数相等")
+
 	# 加速跑, 观察 90 秒真实时间
 	Engine.time_scale = 12.0
 	var t0 := Time.get_ticks_msec()
@@ -99,3 +115,19 @@ func _ready() -> void:
 	else:
 		print("[TDMWin] 团队竞技完整对局验收通过")
 	get_tree().quit(1 if _failures > 0 else 0)
+
+
+# ---------------------------------------------------------------------------
+#  本测试钉住的两条不变量
+#
+#  1. **两队人数必须相等** (§AI1)
+#     原来蓝队写的是 PlayersPerTeam + BotPerTeam = 9, 红队只有 5,
+#     比分 0:7 单方面碾压。这条断言当场抓住了我自己的 off-by-one
+#     (第一版修复写成 BotPerTeam, 变成 5v4)。
+#
+#  2. **对局必须会收尾** (MatchOver 变 true)
+#     加速 12 倍跑 90 秒真实时间 = 1080 秒游戏时间, 远超 480 秒上限。
+#
+#  不断言比分 —— 比分受命中率/走位/随机性影响, 每局都不同。
+#  要验"战斗真的在发生", 看 test:feedback 与 C# 侧的战斗采样。
+# ---------------------------------------------------------------------------

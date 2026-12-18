@@ -996,8 +996,30 @@ namespace IronFlow.Game
                 if (b != null) AttachBot(b, session, table);
             }
 
-            // 敌方机器人 (人数 = PlayersPerTeam + BotPerTeam, 与主菜单选的人数一致)
-            for (int i = 0; i < req.PlayersPerTeam + req.BotPerTeam; i++)
+            // 敌方机器人 —— **数量必须和红队总人数一致**
+            //
+            // 原来写的是 `req.PlayersPerTeam + req.BotPerTeam`, 那是**双重计数**:
+            //
+            //   红队 = 1 个本地玩家 + BotPerTeam 个机器人 = 1 + 4 = **5 人**
+            //   蓝队 = PlayersPerTeam + BotPerTeam       = 5 + 4 = **9 人**
+            //
+            // 蓝队凭空多 4 个人。而 `PerTeam` 的语义是"**每队总人数**"
+            // (主菜单的 "5v5" / "8v8" / "16v16" 就是这个意思),
+            // 红队用"1 玩家 + (PerTeam-1) 机器人"正好凑满 PerTeam,
+            // 所以蓝队也应该是 **PerTeam 个**机器人。
+            //
+            // 实测后果: 团队竞技比分 **0:7**, 蓝队单方面碾压。
+            // 当时我把它记成"队伍不均, 可能是出生点分布" (§AH7), **猜错了** ——
+            // 真因就是这个多算的加数。
+            //
+            // 【为什么是 PerTeam 而不是 BotPerTeam】
+            // 第一版我写成了 BotPerTeam, 实测断言立刻报"红=5 蓝=4" ——
+            // 因为蓝队没有本地玩家, 它的全部成员都是机器人,
+            // 而红队那边**本地玩家替掉了一个机器人的位置**。
+            // 所以蓝队要 PerTeam 个才凑得满。
+            //
+            // `tests/SmokeTest/tdmwin.gd` 里有"两队人数必须相等"的断言钉住这件事。
+            for (int i = 0; i < req.PlayersPerTeam; i++)
             {
                 var b = CreateUnit(id++, Team.Blue, isLocal: false, name: $"苍{i + 1}");
                 if (b != null) AttachBot(b, session, table);

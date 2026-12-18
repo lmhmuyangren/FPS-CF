@@ -58,7 +58,27 @@ namespace IronFlow.Combat
         public WeaponState State { get; private set; } = WeaponState.Idle;
         public bool IsReloading => State == WeaponState.Reloading;
         public bool IsDeploying => State == WeaponState.Deploying;
-        public bool CanFireNow => State == WeaponState.Idle || State == WeaponState.Firing;
+        /// <summary>
+        /// 此刻能否开火: 状态允许 (Idle / Firing) **并且弹匣里还有子弹**。
+        ///
+        /// <para><b>原来只判状态, 不判弹药 —— 这是个契约不符的 bug。</b></para>
+        ///
+        /// <para><c>AI.IBotWeapon.CanFireNow</c> 的注释写的是
+        /// "true = 此刻可以开火 (**弹匣非空**、不在换弹、冷却结束)"。
+        /// 而实现是 <c>State == Idle || State == Firing</c>, **完全没看弹药**。</para>
+        ///
+        /// <para>后果: 机器人把弹匣打空后 <c>CanFireNow</c> 仍然返回 true,
+        /// 于是 <c>BotBrain.TickCombat</c> 里那个
+        /// <c>if (!wpn.CanFireNow) { wpn.Reload(); }</c> **永远不会走到** ——
+        /// 机器人打空一梭子后就再也开不了枪, 也不换弹。
+        /// 实测团队竞技: 弹匣总剩余 30 秒内从 254 掉到 **0**, 之后全场无人受伤。</para>
+        ///
+        /// <para>修法: 把"弹匣非空"补进判据, 让实现和契约一致。
+        /// 没有 <c>Def</c> 时视为可开火 (和原来一致, 避免空引用)。</para>
+        /// </summary>
+        public bool CanFireNow =>
+            (State == WeaponState.Idle || State == WeaponState.Firing) &&
+            (Def == null || MagAmmo > 0);
 
         /// <summary>当前散布角 (度), PlayerCamera/HUD 读取。</summary>
         public float CurrentSpreadDeg { get; private set; }
