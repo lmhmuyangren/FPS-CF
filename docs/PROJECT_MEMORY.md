@@ -701,10 +701,23 @@ ls -l .godot/mono/temp/bin/Debug/IronFlow.dll
 ls -l .godot/mono/temp/bin/Debug/GodotSharp.dll   # 缺了它所有 C# 类型都解析不了
 
 # 2. headless 冒烟测试 (无头跑, 验证端到端装配)
-DOTNET_ROOT="$PWD/tools/dotnet10" \
-  tools/godot/Godot_v4.8-stable_mono_win64.exe --headless
-#    要验证"进对局"链路: 把 project.godot 的 run/main_scene 临时指向
-#    res://tests/SmokeTest/smoke.tscn, 跑完**必须改回** res://scenes/main_menu.tscn
+export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
+GODOT=tools/godot/Godot_v4.8-stable_mono_win64.exe
+
+$GODOT --headless --path .                                        # 主菜单 + 装配自检
+$GODOT --headless --path . --scene tests/SmokeTest/smoke.tscn     # 进对局链路
+$GODOT --headless --path . --scene tests/SmokeTest/play.tscn      # 14 项真实操作断言
+$GODOT --headless --path . --scene tests/SmokeTest/map2.tscn      # 第二张图
+$GODOT --headless --path . --scene tests/SmokeTest/mode2.tscn     # 爆破模式
+$GODOT --headless --path . --scene tests/SmokeTest/bomb.tscn      # 爆破阶段推进 + C4
+$GODOT --headless --path . --scene tests/SmokeTest/pausegate.tscn # 暂停闸门
+$GODOT --headless --path . --scene tests/SmokeTest/netmode.tscn   # 网络回环
+$GODOT --headless --path . --scene tests/SmokeTest/perf.tscn      # 帧率采样
+
+# 【不要再改 project.godot 了】--scene 会覆盖 run/main_scene, 实测生效。
+# 以前"改配置跑测试再改回来"的流程整条取消 —— 配置文件被改坏过太多次
+# (radar_zoom_out 的双大括号、main_scene 忘还原), 这些风险一次性没了。
+# 也可以用 npm run smoke / npm run test:play 等 (见 package.json)。
 
 # 3. 打开编辑器 (注意: 无头环境下 --editor 会段错误, 只在有显示器时用)
 tools/godot/Godot_v4.8-stable_mono_win64.exe --editor --path .
@@ -722,7 +735,17 @@ python -I scripts/fetch_textures.py
 mono 版 Godot 找不到运行时会直接报
 `You must install or update .NET ... Framework: 'Microsoft.NETCore.App', version '10.0.0'`。
 
-**解决**：`DOTNET_ROOT="$PWD/tools/dotnet10"`（**只在这个命令里设，不改系统环境变量**）。
+**解决**：`export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"`
+（**只在这个命令里设，不改系统环境变量**）。
+
+> **用绝对路径，不要用 `$PWD`** —— 相对路径在某些调用链（`npm run`、
+> 子 shell、后台任务）里会丢，表现就是 Godot 静默降级去找系统 .NET 8。
+> 报 `hostfxr_initialize_for_runtime_config failed` 时先查这个（见 §8.5）。
+
+> **必须用 `_mono_` 那个二进制。** `Godot_v4.8-stable_win64.exe`（非 mono）
+> 加载不了 C#，报的是
+> `Failed to instantiate an autoload ... does not inherit from Node` ——
+> 看起来像代码 bug，其实是**用错了可执行文件**（见 ISSUES_LOG §AB1）。
 
 ## 10. 操作键位（`project.godot` 已定义）
 
@@ -1306,3 +1329,56 @@ Windows 错误报告指认责任模块 **`ClawNet.sys`**（第三方内核驱动
 | `tests/SmokeTest/netmode.gd` | 勾选网络同步后回环握手真的发生 |
 
 用法同其他测试：临时把 `run/main_scene` 指过去，跑完**改回** `res://scenes/main_menu.tscn`。
+
+### 9.2 跑测试**不要**再改 `project.godot`（第十六轮，见 ISSUES_LOG §AB）
+
+Godot 支持 `--scene <path>` 覆盖 `run/main_scene`，**实测生效**：
+
+```bash
+$GODOT --headless --path . --scene tests/SmokeTest/map2.tscn
+# [Map2] 地图: 盐厂回廊 (saltworks_arcade) — 本次按请求载入
+# 而 project.godot 里写的仍是 main_menu.tscn, 一个字节都没改
+```
+
+以前"改配置跑测试再改回来"的流程**整条取消**。
+配置文件被改坏过太多次（`radar_zoom_out` 的双大括号、`main_scene` 忘还原），
+这些风险一次性没了。
+
+`package.json` 已补齐全部入口：
+`npm run smoke` / `test:play` / `test:map2` / `test:mode2` /
+`test:bomb` / `test:pausegate` / `test:netmode` / `test:perf`
+（仍需先 `export DOTNET_ROOT=...`）。
+
+> **"文档里写的命令"必须真跑一次。**
+> `package.json` 里的脚本从项目建立起没人执行过，三个全是坏的
+> （裸 `dotnet` 命令、非 mono 的 Godot、不存在的场景文件）；
+> 而 §9 记的命令是手工敲的，一直是对的。
+> **两套命令并存时，坏的那套不会自己暴露**，直到有人照着它做。
+>
+> `--help` 值得多读一遍：`--scene` 一直在那里，
+> 我们却手工改配置文件改了好多轮。
+
+### 9.3 `npm run` 在 Windows 上要 `.npmrc`（第十六轮，见 ISSUES_LOG §AB6）
+
+`npm run` 在 Windows 上**默认走 cmd.exe**，它既跑不了 `./tools/...`，
+也把 `--path .` 里的 `.` 当成命令名：
+
+```
+'.' 不是内部或外部命令，也不是可运行的程序
+```
+
+**解法**：项目内新增 `.npmrc`（**不碰任何系统/用户级 npm 配置**）：
+```
+script-shell=bash
+```
+
+试过的三条路：
+| 尝试 | 结果 |
+|---|---|
+| 路径加 `./` | ✗ cmd 仍认不出 `--path .` 的 `.` |
+| 全改绝对路径 | ✓ 但写死本机路径，换机器就废 |
+| **`.npmrc` 写 `script-shell=bash`** | ✓ 两条都没问题且可移植 |
+
+> **批量改配置后用正则时要整份读一遍。**
+> 我替换 `package.json` 时把可执行文件名写重了两遍，
+> 只看 diff 的一行没看出来。

@@ -2475,3 +2475,143 @@ Role = parity == 0 ? BotRole.Attacker : BotRole.Defender;
 > **"装配通过"离"能玩"还差一整层。**
 > 爆破模式的装配、阶段机、C4 发放全对了，但机器人不会玩 ——
 > 只有真跑一局看日志才知道。
+
+---
+
+## AB. 【第十六轮】`package.json` 的脚本全是坏的 —— 以及一个能省掉大量风险的工具
+
+### AB1. 三个脚本指向不存在的东西
+
+按验收清单 §8.3 逐条查工程验收项，发现 `package.json` 里的脚本**跑一个坏一个**：
+
+| 脚本 | 问题 |
+|---|---|
+| `build` / `release` | 写的是 `dotnet build`（裸命令），但 .NET SDK 在项目里的 `tools/dotnet10/`，**系统没装** |
+| `smoke` | 用的是 `Godot_v4.8-stable_win64.exe`（**非 mono** 版），加载不了 C# |
+| `smoke` | 场景写的是 `scenes/smoke_test.tscn`，**这个文件不存在** |
+| 其余测试 | **一个都没有** —— `play` / `map2` / `mode2` / `bomb` / `pausegate` / `netmode` 全靠手工改 `project.godot` |
+
+实测非 mono 版的报错：
+```
+ERROR: No loader found for resource: res://src/Game/GameSession.cs (expected type: unknown)
+ERROR: Failed to instantiate an autoload, can't load from path: res://src/Game/GameSession.cs.
+ERROR: Cannot open file 'res://scenes/smoke_test.tscn'.
+```
+
+**这正是 §M8/§U4 记过的那个坑**：`Failed to instantiate an autoload ... does not inherit from Node`
+看起来像代码 bug，实际是**用错了 Godot 二进制**。本项目必须用 `_mono_` 那一个。
+
+### AB2. 更有价值的发现：`--scene` 可以覆盖主场景
+
+跑测试一直的做法是"改 `project.godot` 的 `run/main_scene`，跑完改回来"。
+这个流程**每一轮都要做，而且经常忘**（本轮之前就还原过好几次）。
+
+查 `--help` 发现 Godot 本来就支持：
+```
+--scene <path>    Path or UID of a scene in the project that should be started.
+```
+
+实测确认**覆盖真的生效**：
+```
+$ godot --headless --path . --scene tests/SmokeTest/map2.tscn
+[Map2] 已选第 2 张: 盐厂回廊 SALTWORKS ARCADE
+[Match] 地图: 盐厂回廊 (saltworks_arcade) — 本次按请求载入
+```
+而 `project.godot` 里写的仍是 `main_menu.tscn`，**一个字节都没改**。
+
+> **这把"跑测试要改配置文件再改回来"整个流程消掉了。**
+> 配置文件被改坏过太多次（`radar_zoom_out` 的双大括号、`main_scene` 忘还原），
+> 现在这些风险一次性没了。
+
+### AB3. 修法
+
+`package.json` 补齐全部测试入口，`build` 改用项目内的 SDK：
+
+```json
+"build":   "tools/dotnet10/dotnet.exe build IronFlow.csproj -c Debug",
+"smoke":   "... --headless --path . --scene tests/SmokeTest/smoke.tscn",
+"test:play":      "... --scene tests/SmokeTest/play.tscn",
+"test:map2":      "... --scene tests/SmokeTest/map2.tscn",
+"test:mode2":     "... --scene tests/SmokeTest/mode2.tscn",
+"test:bomb":      "... --scene tests/SmokeTest/bomb.tscn",
+"test:pausegate": "... --scene tests/SmokeTest/pausegate.tscn",
+"test:netmode":   "... --scene tests/SmokeTest/netmode.tscn",
+"test:perf":      "... --scene tests/SmokeTest/perf.tscn"
+```
+
+**仍需 `DOTNET_ROOT`**（mono 版 Godot 靠它找运行时），所以完整用法是：
+```bash
+export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
+npm run test:play
+```
+
+### AB4. 顺带核实的验收项
+
+| 验收项 | 结果 |
+|---|---|
+| 无任何单文件超过 2000 行 | ✓ 最大 `MatchRunner.cs` 1847 行 |
+| `tsc --noEmit` 通过 | ✓ `npm run ts:check` 退出码 0 |
+| 所有依赖在项目文件夹内 | ✓ `tools/{godot,dotnet10,node,nuget-packages,tscheck}` |
+| `csproj` 大小写重复 | ✓ 只是 Windows 大小写不敏感（同 inode），`git ls-files` 里只有一份 |
+
+### AB5. 方法论
+
+> **"文档里写的命令"必须真跑一次。**
+> `package.json` 里的脚本从项目建立起就没人执行过，三个全是坏的 ——
+> 而 `PROJECT_MEMORY` §9 记的"常用命令"是**手工敲的**，一直是对的。
+> 两套命令并存时，坏的那套不会自己暴露，直到有人照着它做。
+>
+> `--help` 值得多读一遍：`--scene` 这个能力一直在那里，
+> 我们却手工改配置文件改了好多轮。
+
+### AB6. 修 `npm run` 时踩的两个 Windows 坑（续）
+
+第一版改完以为好了，实测**还是坏的**：
+
+```
+> ./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene ...
+'.' 不是内部或外部命令，也不是可运行的程序
+```
+
+**坑 1：`npm run` 在 Windows 上默认走 `cmd.exe`**，不是 bash。
+cmd 既跑不了 `./tools/...`（要 `.\` 或裸名字），
+也把 `--path .` 里的 `.` 当成命令名。
+
+试过三条路：
+| 尝试 | 结果 |
+|---|---|
+| 路径加 `./` 前缀 | ✗ cmd 仍认不出 `--path .` 的 `.` |
+| 全部改绝对路径 | ✓ 能跑，但**写死了本机路径**，换机器就废 |
+| **`.npmrc` 写 `script-shell=bash`** | ✓ **两条都没问题，且保持可移植** |
+
+最终用第三条。新增 `.npmrc`（**项目内**，不碰任何系统/用户级 npm 配置）：
+```
+script-shell=bash
+```
+
+**坑 2：我写 `package.json` 的脚本时用正则批量替换，把可执行文件名写重了两遍**：
+```
+"./tools/godot/Godot_v4.8-stable_mono_win64.exe Godot_v4.8-stable_mono_win64.exe --headless ..."
+```
+正则的替换串里又带了一次捕获组外的内容。**批量改配置后要整份读一遍**，
+不能只看 diff 的一行。
+
+### AB7. 最终验证：九个脚本全部实跑
+
+```
+build        (exit=0) 已成功生成
+ts:check     (exit=0)
+smoke        (exit=0) 冒烟全部通过
+test:play    (exit=0) 结果: 全部通过 (14 项)
+test:map2    (exit=0) 装配通过
+test:mode2   (exit=0) 装配通过
+test:bomb    (exit=0) 阶段推进验证通过
+test:pausegate (exit=0) 暂停闸门验证通过
+test:netmode (exit=0) 装配通过
+```
+
+**用法**（两步，缺一不可）：
+```bash
+export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
+npm run test:play
+```

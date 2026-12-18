@@ -4,13 +4,26 @@
   "private": true,
   "description": "铁流行动 / IRONFLOW PROTOCOL — 原创竞技 FPS 原型 (Godot 4.8 + C#)",
   "scripts": {
-    "build": "dotnet build ironflow.csproj -c Debug",
-    "release": "dotnet build ironflow.csproj -c Release",
-    "play": "tools/godot/Godot_v4.8-stable_mono_win64.exe --path .",
-    "editor": "tools/godot/Godot_v4.8-stable_mono_win64.exe --path --editor .",
-    "ts:check": "tools/node/node_modules/.bin/tsc --noEmit -p tools/tscheck/tsconfig.json",
+    "build": "./tools/dotnet10/dotnet.exe build IronFlow.csproj -c Debug",
+    "release": "./tools/dotnet10/dotnet.exe build IronFlow.csproj -c Release",
+    "play": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --path .",
+    "editor": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --path --editor .",
+    "ts:check": "./tools/node/node_modules/.bin/tsc --noEmit -p tools/tscheck/tsconfig.json",
     "fetch:textures": "python -I scripts/fetch_textures.py",
-    "smoke": "tools/godot/Godot_v4.8-stable_win64.exe --headless --path . --scene scenes/smoke_test.tscn"
+    "smoke": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/smoke.tscn",
+    "test:play": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/play.tscn",
+    "test:map2": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/map2.tscn",
+    "test:mode2": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/mode2.tscn",
+    "test:bomb": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/bomb.tscn",
+    "test:pausegate": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/pausegate.tscn",
+    "test:netmode": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/netmode.tscn",
+    "test:perf": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/perf.tscn"
+  },
+  "comments": {
+    "DOTNET_ROOT": "跑任何 Godot 脚本前必须先 export DOTNET_ROOT=C:/Users/lmh12/Desktop/studio/747/tools/dotnet10 (mono 版靠它找 .NET 10 运行时)。必须绝对路径 —— $PWD 相对路径在某些子 shell 里会丢。",
+    "scene": "--scene 会覆盖 project.godot 的 run/main_scene, 实测生效 —— 所以跑测试**不需要**改配置文件。",
+    "windows_shell": "本项目有 .npmrc 写着 script-shell=bash。npm run 在 Windows 上默认走 cmd.exe, 它跑不了 `./tools/...` 也认不出 `--path .` 里的 `.`; 换成 bash 之后两条都没问题了。",
+    "verify": "改完这里的任何一条都要真跑一次 (npm run test:pausegate 最快)。历史上这些脚本从建立起没人执行过, 三条全是坏的。"
   },
   "engines": {
     "godot": "4.8"
