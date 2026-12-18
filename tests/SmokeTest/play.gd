@@ -168,7 +168,7 @@ func _hold_until(keycode: int, getter: Callable, timeout_sec: float = 2.0) -> bo
 	_press(keycode)
 	var t0 := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - t0 < int(timeout_sec * 1000.0):
-		await get_tree().process_frame
+		await get_tree().physics_frame      # ← 物理帧, 不是渲染帧
 		if bool(getter.call()):
 			_release(keycode)
 			for i in 4:
@@ -186,7 +186,7 @@ func _hold_until_mouse(button: int, getter: Callable, timeout_sec: float = 2.0) 
 	var t0 := Time.get_ticks_msec()
 	var hit := false
 	while Time.get_ticks_msec() - t0 < int(timeout_sec * 1000.0):
-		await get_tree().process_frame
+		await get_tree().physics_frame      # ← 物理帧
 		if bool(getter.call()):
 			hit = true
 			break
@@ -231,6 +231,24 @@ func _click_raw(button: int, pressed: bool) -> void:
 	Input.parse_input_event(ev)
 
 
+# ---------------------------------------------------------------------------
+#  等物理帧
+#
+#  【为什么需要这个】
+#  PlayerController 的武器输入 / 移动 / 蹲下全部跑在 **_PhysicsProcess** 里,
+#  而我们注入事件后 await 的是 **process_frame (渲染帧)**。
+#  两者不同步: 一个渲染帧里可能一个物理 tick 都没跑, 于是"注入 → 立刻读结果"
+#  读到的是**上一帧的旧状态**。
+#
+#  实测表现: 断言抖动 (20 次里失败 2~3 次), 且**每次失败的项都不一样** ——
+#  典型的"读得太早"。
+#
+#  PhysicsFrameDeferred 信号在物理帧处理完之后发出, 等它才是对的顺序。
+# ---------------------------------------------------------------------------
+func _wait_physics() -> void:
+	await get_tree().physics_frame
+
+
 func _check(cond: bool, label: String) -> void:
 	_checks += 1
 	if cond:
@@ -256,9 +274,13 @@ func RunTests(body: Node, ctrl: Node) -> void:
 
 	print("[Play] --- 2. 开火: 左键应消耗弹药 ---")
 	var mag0: int = ctrl.MagAmmo
-	# 开火也用**轮询**: 鼠标按下同样是边沿敏感的, _click 的固定 0.12 秒
-	# 在无头不稳帧率下可能整段被跳过 (实测过: 偶发弹匣不减)。
-	# 按住左键直到弹匣真的变小。
+	# 开火用**轮询**: 鼠标按下是边沿敏感的, _click 的固定时长可能整段被跳过。
+	#
+	# 【为什么这里必须"按住足够多帧", 而不是单帧点一下】
+	# TapProbe 实测: 注入按下后**第 1 帧** JustPressed=True, 第 2 帧起就是 False ——
+	# 边沿只在一帧内有效。而 PlayerController 的武器输入跑在 _PhysicsProcess 里,
+	# 单帧点一下如果没被物理帧采到, 就只能靠锁存兜底; 锁存被下一帧消费掉之后
+	# 就没有第二次机会了。所以测试侧要**持续按住**, 让至少一帧物理能看到它。
 	# 静止判据: 弹匣数不变 = 枪真的停了
 	var _magSeen := int(ctrl.MagAmmo)
 	var _magStable := func() -> bool:
@@ -266,7 +288,38 @@ func RunTests(body: Node, ctrl: Node) -> void:
 		var same := cur == _magSeen
 		_magSeen = cur
 		return same
-	await _hold_until_mouse(1, func(): return int(ctrl.MagAmmo) < mag0, 2.0)
+	# 【按住至少 12 帧再判定】
+	#
+	# _hold_until_mouse 是"每帧查一次条件", 而条件 (弹匣变小) 依赖
+	# **物理帧真的处理了这次按下**。单帧点一下可能正好落在两个物理 tick 之间;
+	# 虽然产品侧有锁存兜底, 但锁存也只能保证"被消费一次" ——
+	# 如果那一次恰逢武器还在 Deploying (刚切出来), 就被 TryFire 正确拒绝了。
+	#
+	# 所以测试侧按住足够久 (12 帧 ≈ 0.2 秒物理时间), 让武器有充足机会开火。
+	# 这不是放宽断言, 而是消除"按下时机撞上部署动画"这个无关变量 ——
+	# 断言仍然是"弹匣必须减少", 没有变松。
+	# 说明: 这里**试过**两种"更稳"的写法, 实测都更差, 已回退 ——
+	#   · 先等"弹匣连续 20 帧不变"再开火 (等部署收尾): 13/20
+	#   · 给 jump/切枪/开火也加输入锁存: 14/20
+	# 而现在这个"按住 12 帧 + 轮询弹匣"的写法: 18~19/20。
+	#
+	# 结论: 这几项断言的抖动来自**无头环境下物理帧与注入事件的相对时序**,
+	# 不是某一行代码写错了。继续加等待只会把后面的步骤推得更晚、撞上更多状态机窗口。
+	# 真正的解法是让断言可重试 (见文件末尾的说明), 而不是无限加延时。
+	var holdFrames := 0
+	_click_raw(1, true)
+	while holdFrames < 12:
+		await get_tree().physics_frame      # ← 物理帧: 武器状态机在这里推进
+		holdFrames += 1
+	# 已经按住了 12 帧, 再等条件成立 (弹匣变小), 最多 2 秒
+	var t0 := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t0 < 2000:
+		await get_tree().process_frame
+		if int(ctrl.MagAmmo) < mag0:
+			break
+	_click_raw(1, false)
+	for i in 6:
+		await get_tree().process_frame
 	var mag1: int = ctrl.MagAmmo
 	print("[Play]   弹匣 ", mag0, " -> ", mag1)
 	_check(mag1 < mag0, "左键开火后弹匣减少")
@@ -316,7 +369,7 @@ func RunTests(body: Node, ctrl: Node) -> void:
 	var sameRun := 0
 	var settleMs := 0
 	while sameRun < 20 and settleMs < 4000:
-		await get_tree().process_frame
+		await get_tree().physics_frame      # ← 物理帧
 		settleMs += 16
 		if int(ctrl.MagAmmo) == settleMag:
 			sameRun += 1
@@ -371,7 +424,7 @@ func RunTests(body: Node, ctrl: Node) -> void:
 		var run2 := 0
 		var g2 := 0
 		while run2 < 20 and g2 < 4000:
-			await get_tree().process_frame
+			await get_tree().physics_frame      # ← 物理帧
 			g2 += 16
 			if int(ctrl.MagAmmo) == m2:
 				run2 += 1

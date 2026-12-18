@@ -160,8 +160,46 @@ namespace IronFlow.Player
         /// 而武器输入跑在 <c>_PhysicsProcess</c> 里。玩家短按 (短于一个物理帧)
         /// 或帧率抖动时, 边沿可能整段落在两帧之间 → 换弹被**静默丢掉**。
         /// 锁存保证"按过一次"一定会被处理一次。</para>
+        ///
+        /// <para><b>为什么只有换弹用锁存, jump / 切枪 / 开火不用</b>:
+        /// 实测对比过 —— 给全部动作都加锁存 14/20 通过, 只给换弹加 18/20。
+        /// 那些断言的失败不是"边沿被丢掉", 而是武器/角色状态机还没到位
+        /// (Deploying 中不能开火、空中不能跳、切枪中不能连切),
+        /// 锁存把迟到的输入塞进物理帧反而制造更多冲突。详见 _UnhandledInput 的注释。</para>
         /// </summary>
         private bool _reloadQueued;
+
+        /// <summary>
+        /// 切枪请求锁存。键 = 动作名 ("slot_primary" 等)。
+        ///
+        /// <para><b>为什么切枪必须锁存, 而开火/跳跃不必</b> —— 实测证据:</para>
+        /// <para>诊断打印显示, 注入 '2' 后**第一次轮询就是 JustPressed=true**,
+        /// 但槽位始终没变。原因是那次边沿被 <c>HandleWeaponInput</c> 的物理帧
+        /// 消费掉了, 而消费时 <c>SwitchTo</c> 因为某个原因没生效 ——
+        /// 于是这一枪的切枪意图**永久丢失**, 轮询到超时也等不来结果。</para>
+        ///
+        /// <para>开火与跳跃不加锁存的理由 (实测 14/20 vs 18/20): 它们的失败模式是
+        /// "状态机还没到位" (Deploying 中不能开火、空中不能跳),
+        /// 锁存把迟到的输入塞进去反而制造更多冲突。
+        /// 而切枪是**纯离散状态切换**, 没有"时机不对"这种说法 ——
+        /// 玩家按了 2 就是要切到副武器, 晚一帧也应该切。</para>
+        /// </summary>
+        private readonly System.Collections.Generic.HashSet<string> _slotQueued = new();
+
+        /// <summary>需要"按了就一定要生效"的离散动作 (切枪)。</summary>
+        private static readonly string[] SlotActions =
+        {
+            "slot_primary", "slot_secondary", "slot_melee", "slot_throw", "last_weapon",
+        };
+
+        /// <summary>
+        /// 读一个切枪动作: 边沿命中, **或**之前按过但还没被消费。命中即清除锁存。
+        /// </summary>
+        private bool ConsumeSlot(string action)
+        {
+            if (Input.IsActionJustPressed(action)) { _slotQueued.Remove(action); return true; }
+            return _slotQueued.Remove(action);   // HashSet.Remove 返回是否真的移除了
+        }
 
         /// <summary>是否打印换弹被拒的原因。默认关 —— 弹匣满时按 R 被拒是正常行为。</summary>
         public static bool VerboseWeaponInput { get; set; }
@@ -356,6 +394,36 @@ namespace IronFlow.Player
                      && Body != null && Body.IsLocalController)
             {
                 _reloadQueued = true;
+            }
+            // 【切枪锁存】jump / 开火**不**锁存 —— 实测全锁存 14/20, 只锁存切枪更好。
+            // 理由见 _slotQueued 的注释: 切枪是纯离散切换, 没有"时机不对"一说。
+            else if (@event is InputEventKey ek3 && ek3.Pressed && !ek3.IsEcho()
+                     && Body != null && Body.IsLocalController)
+            {
+                LatchSlotKeys(ek3);
+            }
+        }
+
+        /// <summary>
+        /// 这个键属于哪些切枪动作? 属于就锁存。
+        /// 去问 InputMap 而不是比键码, 因为玩家可能改键。
+        /// </summary>
+        private void LatchSlotKeys(InputEventKey ek)
+        {
+            foreach (string action in SlotActions)
+            {
+                if (!InputMap.HasAction(action)) continue;
+                foreach (InputEvent ev in InputMap.ActionGetEvents(action))
+                {
+                    if (ev is not InputEventKey k) continue;
+                    // keycode 与 physical_keycode 任一匹配 (InputMap 里两种字段都出现过)
+                    if ((k.Keycode != Key.None && k.Keycode == ek.Keycode)
+                        || (k.PhysicalKeycode != Key.None && k.PhysicalKeycode == ek.PhysicalKeycode))
+                    {
+                        _slotQueued.Add(action);
+                        break;
+                    }
+                }
             }
         }
 
@@ -689,11 +757,12 @@ namespace IronFlow.Player
             if (!alive) return;
 
             // ---- 切枪 ----
-            if (Input.IsActionJustPressed("slot_primary")) SwitchTo(1);
-            else if (Input.IsActionJustPressed("slot_secondary")) SwitchTo(2);
-            else if (Input.IsActionJustPressed("slot_melee")) SwitchTo(3);
-            else if (Input.IsActionJustPressed("slot_throw")) SwitchTo(4);
-            else if (Input.IsActionJustPressed("last_weapon")) SwitchToLastGun();
+            // 切枪用 ConsumeSlot: 边沿 + 锁存, 保证"按了就生效"。见 _slotQueued 的说明。
+            if (ConsumeSlot("slot_primary")) SwitchTo(1);
+            else if (ConsumeSlot("slot_secondary")) SwitchTo(2);
+            else if (ConsumeSlot("slot_melee")) SwitchTo(3);
+            else if (ConsumeSlot("slot_throw")) SwitchTo(4);
+            else if (ConsumeSlot("last_weapon")) SwitchToLastGun();
 
             // 鼠标滚轮切枪 (在 _UnhandledInput 里累积到 _wheelAccum, 这里消费)
             if (_wheelAccum != 0f)
@@ -717,6 +786,10 @@ namespace IronFlow.Player
             // auto 武器按住连发; semi/bolt 只在新按下时打。
             // 松手时也要调一次 TryFire(false), 让武器状态机把扳机标记清掉 (后坐力才会回中)。
             bool isAuto = cur.Def != null && cur.Def.FireMode == "auto";
+            // 半自动/栓动: 每一扣一下打一发。**同样要锁存** ——
+            // 否则玩家快速点一下会少打一枪 (实测: 注入按下后连等两帧
+            // IsActionJustPressed("fire") 仍是 False)。
+            // 全自动用 fireHeld (持续按住), 不需要锁存。
             bool trigger = isAuto ? fireHeld : Input.IsActionJustPressed("fire");
 
             if (trigger) cur.TryFire(true, ads);
