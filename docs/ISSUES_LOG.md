@@ -1841,3 +1841,100 @@ U1 修完之后，我顺手"审查"了 `SlopeNormal` 的叉积，认定它有 bu
 
 `project.godot` 的 `run/main_scene` 已还原为 `res://scenes/main_menu.tscn`。
 所有临时探针（`src/VProbe.cs`、`src/WedgeProbe.cs`、`tests/SmokeTest/*probe*`）已删除。
+
+---
+
+## V. 【第十轮】玩家选的地图被无声丢掉 —— 一个"看着像优化"的功能 bug
+
+### V1. 选第二张图，进去还是第一张
+
+**怎么发现的**：之前所有验证都只跑 `railyard_cut`。这轮临时写了个测试
+选下拉框第 2 项走完整按钮路径，日志立刻暴露矛盾：
+
+```
+[Game] 地图载入: 断轨货场 (railyard_cut)      ← 菜单预览预载的
+[Menu] 开始对局: saltworks_arcade / ...        ← 请求是对的
+[World] 地图几何构建完成: railyard_cut         ← 建出来的却是错的
+```
+
+**根因**（`MatchRunner.cs` 原来那一行）：
+
+```csharp
+Map = session.Map ?? session.LoadMap(req.MapId);
+```
+
+看起来只是"省一次重复 YAML 解析"的小优化。但主菜单的 `UpdateDesc()`
+会**预载当前下拉框选中项**的地图来写描述文字，于是 `session.Map`
+总是"上一次预览过的那张"，几乎永远非 null —— `??` 直接短路，
+**`req.MapId` 根本没被看过一眼**。
+
+**后果**：玩家把地图从断轨货场改到盐厂回廊再点开始，进去还是断轨货场。
+没有任何报错、没有任何日志异常。这是**需求级别的失效**（两张图是硬需求）。
+
+**修法**：只在"确实是同一张图"时才复用。
+
+```csharp
+bool sameMap = session.Map != null
+    && string.Equals(session.Map.Id, req.MapId, StringComparison.Ordinal);
+Map = sameMap ? session.Map : session.LoadMap(req.MapId);
+```
+
+并加了一条"请求的图和实际载入的图不一致就 PrintErr"的兜底 ——
+`LoadMap` 返回别的图这件事不该发生，但**发生了要说出来，不能将就用**。
+
+修复后：
+```
+[Match] 地图: 盐厂回廊 (saltworks_arcade) — 本次按请求载入
+[World] 地图几何构建完成: saltworks_arcade — 地面 7, 墙体 30 (含坡道 4), 可破坏掩体 8
+```
+
+**教训**：
+> **`a ?? b` 里的 `a` 如果是"上一次的结果"，那 `b` 就是死代码。**
+> 任何"复用缓存/避免重复加载"的写法，都要先问
+> "缓存里那份和这次要的是不是同一个东西"。
+> 这不是性能问题，是**功能被静默替换**。
+
+### V2. `DOTNET_ROOT` 没设 → Godot 静默降级到系统 .NET 8
+
+跑测试时有一次忘了 `export DOTNET_ROOT`，Godot 直接：
+
+```
+You must install or update .NET to run this application.
+Framework: 'Microsoft.NETCore.App', version '10.0.0' (x64)
+.NET location: C:\Program Files\dotnet\
+The following frameworks were found: 8.0.31
+ERROR: hostfxr_initialize_for_runtime_config failed with code: -2147450730
+```
+
+**注意**：这条报错**和地图/模式/代码毫无关系**，很容易被误读成
+"爆破模式有 bug"。它的 exit code 是 124（timeout 兜底），不是 1。
+
+**规则**：每次跑 Godot 前都要
+```bash
+export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
+```
+用 `$PWD` 相对路径在某些调用链里会丢，**用绝对路径**。
+看到 `hostfxr_initialize_for_runtime_config` 就先查这个。
+
+### V3. 爆破模式此前从未被验证过
+
+`tests/SmokeTest/` 里所有测试都只跑团队竞技。这轮补测：
+
+```
+[Mode] 启动 爆破模式 (demolition)
+[Match] 对局装配完成: 地图 断轨货场, 模式 demolition, 单位 14
+```
+
+装配通过。**但"装配通过"不等于"规则对"** —— 包点、安包/拆包、
+回合胜负这些逻辑本轮没有逐项验证，仍是待办。
+
+### V4. 又三个后台子智能体卡死在 grep 循环里
+
+本轮结束时发现三个子智能体已经跑了 **5–7 小时**、输出文件 **0 字节**，
+最后一个动作分别是"我在重复 grep 这个循环"、"检查 GodotSharp.xml"、
+"验证防作弊门"。全部停掉。
+
+**规则（重申 §21）**：任务要细不要长（≤20 分钟）。
+**输出文件长时间 0 字节 = 卡住了**，不要等。
+而且它们的产出本来也不可靠 —— 本轮真正抓到的 5 个 bug 全部是主智能体
+自己跑运行时探针抓到的。

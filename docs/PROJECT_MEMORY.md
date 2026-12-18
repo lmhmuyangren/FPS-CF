@@ -222,6 +222,11 @@
 - [x] **冒烟测试查的是等待释放的占位符** + 退出码恒为 0，见 §8.2 / §U3
 - [x] **模型资产加载路径已就位**（`src/World/ModelLibrary.cs` + `assets/models/README.md`
       导出规范）—— 把 `.glb` 丢进目录即自动生效，C# 一行不改
+- [x] **选图被静默丢掉**（`session.Map ?? LoadMap(req.MapId)` 短路）—— 见 §8.4 / §V1
+- [x] **第二张图 (saltworks_arcade) 实测装配通过** —— 地面 7 / 墙体 30 (坡道 4) / 掩体 8
+- [x] **爆破模式 (demolition) 实测装配通过** —— 见 §V3
+- [ ] **爆破模式的规则逐项验证**（包点、安包/拆包、回合胜负）——
+      装配通过 ≠ 规则对，这是下一步
 - [x] 接线: PlayerController / BotBrain / 雷达 / 大地图 / 标点仓库 / HUD 全套
 - [x] 事件发布: WeaponFired / Hit / Gunshot / Footstep / Kill
 - [x] 蹲下 bug（只有胶囊变形，IsCrouching 闭环断裂）
@@ -383,6 +388,52 @@ tool.Commit(mesh);                                       // Commit(ArrayMesh, ui
 
 > **凡是注释里写着"因为编译不过/因为某某原理所以不用 X"，都要能复现。**
 > 这类断言看起来最像深思熟虑，实际上最没人验。
+
+---
+
+---
+
+### 8.4 `a ?? b` 陷阱：选图被静默丢掉（第十轮，见 ISSUES_LOG §V）
+
+`MatchRunner` 原来写的是：
+
+```csharp
+Map = session.Map ?? session.LoadMap(req.MapId);   // ← 错
+```
+
+主菜单的 `UpdateDesc()` 会预载**下拉框选中项**的地图做描述，
+于是 `session.Map` 几乎永远非 null，`??` 直接短路 ——
+**玩家选的图被无声丢掉，永远玩第一张。**
+
+> **`a ?? b` 里的 `a` 如果是"上一次的结果"，那 `b` 就是死代码。**
+> 任何"复用缓存/避免重复加载"的写法，先问
+> "缓存里那份和这次要的是不是同一个东西"。
+> 这不是性能问题，是**功能被静默替换**。
+
+正确写法：
+```csharp
+bool sameMap = session.Map != null
+    && string.Equals(session.Map.Id, req.MapId, StringComparison.Ordinal);
+Map = sameMap ? session.Map : session.LoadMap(req.MapId);
+```
+
+**验证方法**（重要）：写个测试选下拉框**第 2 项**走完整按钮路径。
+之前所有测试都只跑第一张图，所以这个 bug 藏了很久。
+`tests/SmokeTest/map2.gd` / `mode2.gd` 就是干这个的。
+
+### 8.5 跑 Godot 前必须设 `DOTNET_ROOT`（绝对路径）
+
+```bash
+export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
+```
+
+忘了设 → Godot 静默降级找系统 .NET（只有 8.0.31），报：
+```
+hostfxr_initialize_for_runtime_config failed with code: -2147450730
+```
+**这条报错和业务代码毫无关系**，exit code 是 124（timeout）不是 1，
+极易误读成"某个模式有 bug"。看到它就先查 `DOTNET_ROOT`。
+用 `$PWD` 相对路径在某些调用链里会丢，**用绝对路径**。
 
 ---
 

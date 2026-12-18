@@ -130,12 +130,40 @@ namespace IronFlow.Game
             SetupNetwork(session, req);
 
             // 1. 地图
-            Map = session.Map ?? session.LoadMap(req.MapId);
+            //
+            // **必须先比对 req.MapId 与 session.Map.Id, 一致才复用。**
+            //
+            // 原来写的是 `session.Map ?? session.LoadMap(req.MapId)` —— 看起来只是
+            // "省一次重复解析"的小优化, 实际是个**静默失效的功能 bug**:
+            //
+            //   主菜单的 UpdateDesc() 会预载**当前下拉框选中项**的地图做描述,
+            //   于是 session.Map 总是"上一次预览过的那张"。玩家把下拉框从
+            //   断轨货场改到盐厂回廊再点开始, 请求里写的是 saltworks_arcade,
+            //   但 session.Map 非 null (还是 railyard_cut), `??` 直接短路 ——
+            //   **玩家选的图被无声丢掉, 永远玩第一张。**
+            //
+            // 实测日志 (选第 2 张图):
+            //   [Game] 地图载入: 断轨货场 (railyard_cut)   ← 菜单预览预载的
+            //   [Menu] 开始对局: saltworks_arcade / ...     ← 请求是对的
+            //   [World] 地图几何构建完成: railyard_cut      ← 建出来的却是错的
+            //
+            // 复用只在"确实是同一张图"时才安全, 那样才真的省掉一次 YAML 解析。
+            bool sameMap = session.Map != null
+                && string.Equals(session.Map.Id, req.MapId, System.StringComparison.Ordinal);
+
+            Map = sameMap ? session.Map : session.LoadMap(req.MapId);
             if (Map == null)
             {
-                GD.PrintErr("[Match] 地图载入失败, 中止装配");
+                GD.PrintErr($"[Match] 地图载入失败 (请求 {req.MapId}), 中止装配");
                 return;
             }
+            if (!string.Equals(Map.Id, req.MapId, System.StringComparison.Ordinal))
+            {
+                // 走到这里说明 LoadMap 返回了别的图 —— 不该发生, 但要说出来而不是将就用
+                GD.PrintErr($"[Match] 警告: 请求 {req.MapId} 但实际载入 {Map.Id}");
+            }
+            GD.Print($"[Match] 地图: {Map.DisplayName} ({Map.Id}) — " +
+                     (sameMap ? "复用菜单预览" : "本次按请求载入"));
 
             // 2. 世界几何
             BuildWorld(session);
