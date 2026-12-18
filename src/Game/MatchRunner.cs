@@ -43,6 +43,15 @@ namespace IronFlow.Game
         /// <summary>机器人武器适配器池, 与 <see cref="_bots"/> 同索引。</summary>
         private readonly List<BotWeaponAdapter> _botWeapons = new();
 
+        /// <summary>地图侧常驻自检 (防透视 / 数据同源 / 图例 / 视线降级)。</summary>
+        private MapUI.WallHackProbe? _whProbe;
+
+        /// <summary>做过降级计数器自测的机器人数。应等于 _bots.Count。</summary>
+        private int _degradedSelfTested;
+
+        /// <summary>自测**成功**读回计数的机器人数。少于 _degradedSelfTested 就是探针没接上。</summary>
+        private int _degradedSelfTestPassed;
+
         /// <summary>
         /// HUD。HudRoot **不订阅任何事件**, 是纯被动视图 —— 血量/弹药/命中标记/散布/
         /// 复活倒计时全都得由装配层喂。之前这里一直是 null, 于是 16 个喂数据接口
@@ -207,8 +216,34 @@ namespace IronFlow.Game
                 Markers = _markers,
                 Radar = _radarView,
                 TacticalMap = _tacticalView,
+                // 现算, 不存快照: 机器人是中途造的, 建探针这一刻 _bots 还是空的。
+                DegradedCounters = () =>
+                {
+                    var list = new System.Collections.Generic.List<int>(_bots.Count);
+                    foreach (var b in _bots)
+                        if (b.Perception != null) list.Add(b.Perception.DegradedLosCalls);
+                    return list;
+                },
             };
+            _whProbe = whProbe;
             AddChild(whProbe);
+
+            // 降级计数器自测: 逼每个机器人走一次降级判定, 确认探针**读得到**这个计数。
+            //
+            // 为什么值得为"自检的自检"花这一下:
+            // 正常运行下这个计数恒为 0, 于是"0 次降级"这条日志**永远不会区分**
+            // "真的没降级" 和 "探针根本没接上、读的是空集合"。这两种情况打出来
+            // 一模一样 —— 正是 §AL3 说的"降级你以为一切正常"。
+            //
+            // 【为什么必须在这里做, 不能放在 AttachBot 里】
+            // 装配顺序是 SpawnUnits (建机器人) → SetupHud (建探针)。
+            // 放在 AttachBot 里时 _whProbe 还是 null, 自测**一次都没跑成**
+            // —— 这条是被 VerifyAssembly 的"0/9 成功"当场抓出来的, 不是读代码看出来的。
+            foreach (var b in _bots)
+            {
+                _degradedSelfTested++;
+                if (_whProbe.SelfTestDegradedCounter(b.Perception)) _degradedSelfTestPassed++;
+            }
 
         }
 
@@ -232,6 +267,17 @@ namespace IronFlow.Game
             if (_hud == null) problems.Add("HudRoot 未接线 (HUD 全空)");
             if (_bots.Count == 0) problems.Add("机器人 0 个");
             if (Units.Count == 0) problems.Add("单位 0 个");
+
+            // 降级计数器自测: 做过自测的机器人数必须等于机器人数, 且全部成功读回。
+            // 读不到 = "0 次降级" 这条日志是假的 (它分不清"没降级"和"探针没接上")。
+            if (_bots.Count > 0)
+            {
+                if (_whProbe != null) _whProbe.SelfTestBaseline = _degradedSelfTestPassed;
+                if (_degradedSelfTested != _bots.Count)
+                    problems.Add($"降级计数器自测漏了 {_bots.Count - _degradedSelfTested} 个机器人");
+                else if (_degradedSelfTestPassed != _bots.Count)
+                    problems.Add($"降级计数器读不到 ({_degradedSelfTestPassed}/{_bots.Count} 成功)");
+            }
 
             // 三个覆盖层 HUD: 它们之前从未被实例化, 挨打没方向提示、没击杀播报、没计分板
             if (_damageIndicator == null) problems.Add("受击方向指示器缺失");

@@ -46,6 +46,50 @@ namespace IronFlow.MapUI
 
         public TacticalMapView? TacticalMap { get; set; }
 
+        /// <summary>
+        /// 各机器人的降级视线调用计数, 由装配层在单位装配完成后注入。
+        /// null = 没验过 (不等于 0 次降级)。
+        /// </summary>
+        public System.Func<System.Collections.Generic.List<int>>? DegradedCounters { get; set; }
+
+        /// <summary>
+        /// 装配期"计数器自测"贡献的基线增量总数。运行期判定要减掉它,
+        /// 否则每个机器人凭空多 1, 每局都会误报降级。
+        /// </summary>
+        public int SelfTestBaseline { get; set; }
+
+        /// <summary>
+        /// 自测: 逼一个 <paramref name="p"/> 走一次降级判定, 看计数器有没有 +1。
+        ///
+        /// <para>没有这一下, "0 次降级" 这条日志无法区分"真没降级"和"探针没接上"
+        /// —— 两者输出完全相同。</para>
+        ///
+        /// <para><b>副作用是有意保留的</b>: 这一下会被计入 <c>DegradedLosCalls</c>。
+        /// 自检跑在装配阶段, 而"运行期有没有降级"看的是那个数**有没有增长**,
+        /// 多这 1 个基线不影响判断 (日志打的是累计值, 读的人看的是 0 还是非 0 的量级跳变)。
+        /// 反过来, 如果为了"干净"而设计一条不计数的路径, 计数器就永远验不到自己。</para>
+        /// </summary>
+        /// <param name="p">要拿来自测的感知对象; null 返回 false。</param>
+        /// <returns>true = 探针那条路真的读到了非零降级总量。</returns>
+        public bool SelfTestDegradedCounter(AI.BotPerception? p)
+        {
+            if (p == null) return false;
+
+            // 把 Map 置空: 没有几何信息时 MapLosFallback 必定判定完成并计数。
+            // 参数取一个远低于地面的点, 保证即使 map 非空也判不出通视。
+            var saved = p.Map;
+            p.Map = null;
+            try { p.MapLosFallback(new Vector3(0f, -50f, 0f), new Vector3(0f, -50f, 900f)); }
+            finally { p.Map = saved; }
+
+            var now = DegradedCounters?.Invoke();
+            if (now == null || now.Count == 0) return false;
+
+            int total = 0;
+            foreach (var c in now) total += c;
+            return total > 0;
+        }
+
         /// <summary>查过多少个"敌方未察觉"单位。-1 = 还没跑。</summary>
         public int CheckedUnseenEnemies { get; private set; } = -1;
 
@@ -76,6 +120,7 @@ namespace IronFlow.MapUI
             CheckAntiWallHack(state);
             CheckSameState();
             CheckLegendCoverage();
+            CheckLosDegradation();
         }
 
         // ------------------------------------------------------------------
@@ -203,6 +248,53 @@ namespace IronFlow.MapUI
             else
                 GD.Print($"[Match][自检] 图例: {items} 条 (+{headers} 个分类标题), " +
                         $"配色全部来自数据表 (无兜底灰)");
+        }
+
+        // ------------------------------------------------------------------
+        //  §AL3: 视线降级可见性
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 验"机器人有没有在悄悄走降级视线判定"。
+        ///
+        /// <para><c>BotPerception.MapLosFallback</c> 是物理空间未就绪时的退路。
+        /// 它和物理路径**不等价**: 不查烟雾、精度更低。原本这条路完全静默 ——
+        /// 降级期间机器人能隔着烟雾看见人, 而日志里一个字都没有。</para>
+        ///
+        /// <para>为什么用委托现算而不是存快照: 机器人是**中途造出来**的,
+        /// 装配层建探针时 <c>_bots</c> 还是空的; 存快照会永远记成 0, 变成假通过。
+        /// 委托让检查点现场读, 数值才有意义。</para>
+        ///
+        /// <para>没注入 = 没验过, **不能报成通过** (§AL3)。</para>
+        /// </summary>
+        private void CheckLosDegradation()
+        {
+            if (DegradedCounters == null)
+            {
+                GD.Print("[Match][自检] 视线降级: 装配层未注入计数器, 本次未验证 " +
+                         "(降级告警仍由 BotPerception 门槛日志负责)");
+                return;
+            }
+
+            var counters = DegradedCounters();
+            if (counters == null || counters.Count == 0)
+            {
+                GD.Print("[Match][自检] 视线降级: 场上还没有机器人, 本次跳过");
+                return;
+            }
+
+            int total = 0;
+            foreach (var c in counters) total += c;
+
+            // 减掉装配期自测贡献的基线 —— 那是"证明计数器可用"的一下, 不是降级。
+            int real = System.Math.Max(0, total - SelfTestBaseline);
+
+            if (real > 0)
+                GD.PrintErr($"[Match][自检] 视线降级: {counters.Count} 个机器人" +
+                            $"累计 {real} 次降级判定 (不查烟雾、精度更低) —— 物理空间未就绪");
+            else
+                GD.Print($"[Match][自检] 视线降级: {counters.Count} 个机器人" +
+                        $"全部走物理射线 (0 次降级; 装配期自测基线 {SelfTestBaseline})");
         }
     }
 }

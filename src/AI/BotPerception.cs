@@ -168,6 +168,15 @@ namespace IronFlow.AI
         private static readonly Dictionary<Type, PropertyInfo?> BlocksSightPropCache = new();
         private static readonly List<BotPerception> All = new();
 
+        /// <summary>
+        /// 降级视线判定被调用的累计次数。<b>0 才说明物理空间一直可用</b>。
+        /// 由外部自检读取并打印 (ISSUES_LOG §AL3: 兜底路径必须有可见性)。
+        /// </summary>
+        public int DegradedLosCalls { get; private set; }
+
+        /// <summary>已警告过的次数门槛, 避免降级态下每帧刷日志。</summary>
+        private int _degradedWarnLevel;
+
         // ------------------------------------------------------------------
         // 静态声音入口 —— 玩家/战斗模块直接调这里
         // ------------------------------------------------------------------
@@ -615,11 +624,26 @@ namespace IronFlow.AI
         /// <summary>
         /// 降级视线判定: 用 <see cref="MapData.Boxes"/> 做高度感知的盒体遮挡。
         /// 物理空间不可用 (场景还没进树) 时走这条。
+        ///
+        /// <para><b>两条降级路径都必须有可见性</b> (ISSUES_LOG §AL3) ——
+        /// "静默降级"比"直接报错"危险: 报错你会去修, 降级你会以为一切正常。
+        /// 这里统计降级次数, 并在**跨过数量门槛时**打一次日志
+        /// (不是每次调用都打 —— 降级态下每帧都在调, 会刷屏)。</para>
+        ///
+        /// <para><b>烟雾在降级态下不判定</b> (物理路径会查 <c>smoke_volumes</c> 组,
+        /// 这条不会)。所以降级期间机器人**能隔着烟雾看见人**。这是已知降级,
+        /// 由 <see cref="DegradedLosCalls"/> 计数暴露, 不假装它和物理路径等价。</para>
         /// </summary>
         public bool MapLosFallback(Vector3 from, Vector3 to)
         {
+            DegradedLosCalls++;
+            MaybeWarnDegraded();
+
             var map = Map;
-            if (map == null) return true;   // 没有任何几何信息时保守判为不通视
+            // 没有任何几何信息 = **无法判定**。返回 true 等于"看得穿一切",
+            // 是最不保守的取值; 原先注释写"保守判为不通视"但代码返回的恰恰相反。
+            // 改成 false (不通视): 机器人会停在原地等物理空间就绪, 而不是隔着墙开枪。
+            if (map == null) return false;
 
             Vector2 a = MapData.WorldToTopDown(from);
             Vector2 b = MapData.WorldToTopDown(to);
@@ -649,6 +673,27 @@ namespace IronFlow.AI
                 if (map.SolidAtTopDown(p.X, p.Y)) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// 降级态的可见性告警: 在 1 / 50 / 500 / 5000 次时各打一条, 之后静音。
+        ///
+        /// <para>为什么是"跨门槛打一次"而不是每次调用都打: 物理空间一旦没就绪,
+        /// 每个机器人每帧都会走降级, 10 个单位 × 60 帧 = 每秒 600 条, 直接淹没日志。
+        /// 但门槛告警又保证了"发生了降级"这件事**一定会被看见**一次。</para>
+        /// </summary>
+        private void MaybeWarnDegraded()
+        {
+            int n = DegradedLosCalls;
+            int level = n >= 5000 ? 4 : n >= 500 ? 3 : n >= 50 ? 2 : n >= 1 ? 1 : 0;
+            if (level <= _degradedWarnLevel) return;
+            _degradedWarnLevel = level;
+
+            bool noMap = Map == null;
+            GD.PrintErr(
+                $"[AI][降级] 物理视线不可用, 第 {n} 次改用地图几何判定 " +
+                $"(Map={(noMap ? "缺失 —— 一律判为不通视" : "有")} " +
+                $"烟雾不参与判定 => 降级期间机器人能隔烟看见人)");
         }
 
         /// <summary>二维线段 vs 轴对齐矩形 (slab 法)。</summary>
