@@ -82,3 +82,15 @@ venv/
 .git_sha1_backup/
 *_backup/
 *.backup/
+
+# ---------- 临时探针 (子智能体/主智能体验证用, 验完即删, 不入库) ----------
+#
+# 【为什么加这条】本轮**三次**用 `git add -A` 把并发智能体的半成品探针
+# 扫进了提交 (src/Probe*/ 与 tests/SmokeTest/*probe.tscn)。
+# 那些文件当时正在被另一个智能体编辑, 提交进去等于把别人的中间态固化,
+# 而且会让我的提交里混进无法编译的代码 (§BL)。
+#
+# 探针的约定就是"验完删掉", 它们本来就不该进版本库。
+src/Probe*/
+tests/SmokeTest/*probe*.tscn
+tests/SmokeTest/*probe*.gd
