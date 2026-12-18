@@ -3742,3 +3742,74 @@ if (_whProbe != null && _whProbe.SelfTestDegradedCounter(...)) ...
 
 - `MapLosFallback` 不查烟雾（AM2）仍未修，只是变可见了。
 - 降级期间机器人行为（原地不动 vs 乱走）没有实测 —— 需要真机看。
+
+---
+
+## §AN 材质表静默丢条目（2026-12-18）
+
+继续 §AM 的兜底可见性扫描，这一轮扫 `src/World/MapMaterialLibrary.cs`。
+
+### AN1. `if (d == null) continue;` 丢的是玩家的墙
+
+`ReadMaterials` / `ReadPoiKinds` 各有一处：
+
+```csharp
+var d = MapLoader.DictOf(root[key]);
+if (d == null) continue;
+```
+
+材质表里任何一个块写错（缩进错、值写成字符串而不是字典），
+这个材质就**静默消失**：不报错、不计数，
+那个位置照常渲染成兜底灰。
+
+玩家看到的是"墙颜色不对"、"大地图上少一个标点"，
+而日志里一个字都没有。这是 §AL3 的静默降级，只是这次在数据层。
+
+### AN2. 改法：逐条 ERROR + 一行总账
+
+逐条打是因为要知道**是哪一条**；总账是因为逐条 ERROR 会被其它日志冲掉。
+
+```csharp
+_droppedEntries.Add(id);
+GD.PrintErr($"[World] 材质 '{id}' 的条目不是字典, 已丢弃 —— 该材质会渲染成兜底外观");
+...
+if (_droppedEntries.Count > 0)
+    GD.PrintErr($"[World] 材质表载入完成, 但**丢弃了 {n} 条** (...) —— 这些位置是兜底外观");
+```
+
+`DroppedEntries` 暴露成公开只读集合，留给自检汇总用。
+
+### AN3. 两个方向都实测了（这是关键）
+
+只测"好数据不报错"是不够的 —— 那只能证明它**没误报**，
+不能证明它**报得出来**。所以两头都验：
+
+**好数据**（正常表）：
+```
+[World] 材质表载入完成: 材质 12 项, POI 种类 8 项
+```
+没有任何"丢弃"字样 —— 说明新检查不会在正常表上误报。
+
+**坏数据**（临时往 `materials.yaml` 插一条
+`probe_bad_entry: "this is a string not a dict"`）：
+```
+[World] 材质 'probe_bad_entry' 的条目不是字典, 已丢弃 —— 该材质会渲染成兜底外观
+[World] 材质表载入完成, 但**丢弃了 1 条** (probe_bad_entry) —— 这些位置是兜底外观
+```
+之后已把 `materials.yaml` 恢复原样（`git diff` 为空）。
+
+> **新增一条可见性日志后，必须制造一次它该响的场景。**
+> 只跑正常路径 = 只验证了"不会误报"，
+> "该响的时候响不响"完全没验 —— 而后者才是这条日志存在的理由。
+> 本轮的 §AM4 就是反例：降级告警写好了，但"探针没接上"那条路一直没验过。
+
+### AN4. 顺带确认：贴图兜底本来就有可见性
+
+```
+[World] 贴图缺失: tex_concrete_floor (材质 concrete_floor) — 退回纯色 albedo
+```
+8 条，全部有日志。这条路不用改。
+
+### AN5. 本轮验证
+
+`smoke` 通过。改动只有 `MapMaterialLibrary.cs` 一个文件。

@@ -123,6 +123,17 @@ namespace IronFlow.World
         /// <summary>上次加载失败的原因 (供调试打印)。</summary>
         public string LastError { get; private set; } = "";
 
+        private readonly List<string> _droppedEntries = new();
+
+        /// <summary>
+        /// 本次载入中**被丢弃的条目** id (材质是裸 id, POI 带 "poi:" 前缀)。
+        ///
+        /// <para>非空 = 材质表里有条目格式不对, 那些位置会渲染成兜底外观。
+        /// 每条丢弃都已经单独打了 ERROR, 这里留集合是为了让自检能汇总报数
+        /// (ISSUES_LOG §AL3: 兜底路径必须有可见性)。</para>
+        /// </summary>
+        public IReadOnlyList<string> DroppedEntries => _droppedEntries;
+
         /// <summary>材质总数 (含兜底)。</summary>
         public int Count => _order.Count;
 
@@ -149,6 +160,8 @@ namespace IronFlow.World
             _material3D.Clear();
             Loaded = false;
             LastError = "";
+            // 每次载入都重置"被丢弃条目"的计数 —— 它是上一局的结论, 不能带过来。
+            _droppedEntries.Clear();
 
             string resPath = string.IsNullOrEmpty(path) ? DefaultMaterialsPath : path!;
             string absolute = resPath.StartsWith("res://", StringComparison.Ordinal)
@@ -205,7 +218,20 @@ namespace IronFlow.World
             {
                 string id = key.AsString();
                 var d = MapLoader.DictOf(root[key]);
-                if (d == null) continue;
+                // 【被丢弃的条目必须留痕】
+                //
+                // 原先是 `if (d == null) continue;` —— 材质表里写错一个块
+                // (缩进错、值不是字典) 就会**静默丢掉这个材质**:
+                // 不报错、不计数, 世界里那个位置照常渲染成兜底灰。
+                // 玩家看到的是"墙颜色不对", 而日志里一个字都没有。
+                // 这正是 §AL3 说的静默降级。
+                if (d == null)
+                {
+                    _droppedEntries.Add(id);
+                    GD.PrintErr($"[World] 材质 '{id}' 的条目不是字典, 已丢弃 " +
+                                $"—— 该材质会渲染成兜底外观");
+                    continue;
+                }
 
                 var def = new MapMaterialDef
                 {
@@ -233,6 +259,11 @@ namespace IronFlow.World
                 ApplyTextureMapping(def);
                 Add(def);
             }
+
+            // 汇总: 逐条 ERROR 可能被其它日志冲掉, 这一行是"到底丢没丢"的总账。
+            if (_droppedEntries.Count > 0)
+                GD.PrintErr($"[World] 材质表载入完成, 但**丢弃了 {_droppedEntries.Count} 条** " +
+                            $"({string.Join(", ", _droppedEntries)}) —— 这些位置是兜底外观");
         }
 
         private void ReadPoiKinds(Godot.Collections.Dictionary? root)
@@ -242,7 +273,15 @@ namespace IronFlow.World
             {
                 string id = key.AsString();
                 var d = MapLoader.DictOf(root[key]);
-                if (d == null) continue;
+                // 同 ReadMaterials: 丢条目必须留痕 (静默丢弃 = 大地图上少一个图标,
+                // 而玩家只会觉得"这图怎么没标点")。
+                if (d == null)
+                {
+                    _droppedEntries.Add("poi:" + id);
+                    GD.PrintErr($"[World] POI 种类 '{id}' 的条目不是字典, 已丢弃 " +
+                                $"—— 大地图/雷达上不会出现这个点位");
+                    continue;
+                }
                 _poiKinds[id] = new PoiKindDef
                 {
                     Id = id,
