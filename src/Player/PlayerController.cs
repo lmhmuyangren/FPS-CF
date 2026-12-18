@@ -445,6 +445,19 @@ namespace IronFlow.Player
                 _walkHeld = false;
                 _wheelAccum = 0f;
 
+                // 【锁存也要清】暂停/死亡期间按下的键不应该在恢复瞬间"补发"。
+                //
+                // 这里原来只清了"按住"类状态 (_wishDir / _crouchHeld / _walkHeld / _wheelAccum),
+                // 漏掉了后来加的两个锁存:
+                //   · _reloadQueued  —— 暂停时按 R, 恢复瞬间会自动换弹
+                //   · _slotQueued    —— 暂停时按 2, 恢复瞬间会自动切枪
+                // 而 _UnhandledInput 在 !InputEnabled 时是**直接 return** 的,
+                // 所以暂停期间其实压不进锁存 —— 但**死亡时 InputEnabled 仍为 true**,
+                // 那时按的键会进锁存, 而 HandleWeaponInput 有 `if (!alive) return`,
+                // 锁存就一直挂着, 直到复活瞬间被消费掉 → "复活第一帧自动切枪/换弹"。
+                _reloadQueued = false;
+                _slotQueued.Clear();
+
                 // 暂停期间取消进行中的下包/拆包 (松手语义), 否则恢复后会继续读条
                 CancelObjectiveIfHolding();
 
@@ -453,6 +466,17 @@ namespace IronFlow.Player
                 UpdateCamera(dt, body);
                 SyncIntel(body);
                 return;
+            }
+
+            // 【死亡期间不要攒输入】
+            //
+            // HandleWeaponInput 开头有 `if (!alive) return`, 所以死后按的键
+            // 会一直挂在锁存里, 直到复活瞬间被消费 → "复活第一帧自动切枪/换弹"。
+            // 玩家会看到自己明明没按键却动了 —— 明确清掉。
+            if (!alive)
+            {
+                _reloadQueued = false;
+                _slotQueued.Clear();
             }
 
             ReadMovementInput(alive);

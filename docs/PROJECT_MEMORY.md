@@ -579,6 +579,28 @@ await get_tree().physics_frame      # ← 不是 process_frame
 
 ---
 
+---
+
+### 8.11 加"锁存/队列"类状态时，必须同时想清楚它何时被丢弃
+
+第十三轮加换弹/切枪锁存时，我加了两个**只进不出**的字段，
+直到去读 `if (!alive) return` 才意识到它们会在**死亡期间堆积**：
+
+玩家死了乱按几下 → 复活瞬间**自动切枪 / 自动换弹**。
+"我明明没按键却动了"，而且发生在刚复活最没防备的时刻。
+
+修法（`PlayerController._Process`）：
+```csharp
+if (!InputEnabled) { ...; _reloadQueued = false; _slotQueued.Clear(); }
+if (!alive)        { _reloadQueued = false; _slotQueued.Clear(); }
+```
+
+> **加锁存/队列/累积状态时，先问"它什么时候该被丢弃"。**
+> 暂停清理那段注释原本就写明"必须先清掉所有按住状态"——
+> **前人已经想到这一层，我加新状态时没去对齐它。**
+
+---
+
 ## 9. 常用命令
 
 > **铁律（2026-12-18 实测，见 ISSUES_LOG §M1）**：
