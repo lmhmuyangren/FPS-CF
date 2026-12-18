@@ -25,6 +25,16 @@ namespace IronFlow.Combat
         /// <summary>已烹饪时长 (按住投掷键不放累计的时间)。</summary>
         public float CookedTime { get; private set; }
 
+        /// <summary>
+        /// 本次爆炸真正会用的半径 (米) = 武器表 <c>radius</c>, 表里没填时退回
+        /// config_global.yaml 的 <c>throwable.radius_damage</c>。
+        /// <para>原来这里没有这个量, <c>radiusDamage</c> 参数在 <c>Configure</c> 里被
+        /// <c>_ = radiusDamage;</c> 直接丢掉, 兜底半径写死 <c>3.6f</c> ——
+        /// 而那个硬编码数字**恰好等于**配置值, 于是"配了没生效"从未被发现
+        /// (docs/audit_config_keys.md §2.5)。暴露出来也让这个键可以被断言。</para>
+        /// </summary>
+        public float BlastRadius { get; private set; }
+
         public bool HasExploded { get; private set; }
         public bool IsSmoke => Def != null && Def.ClassId == "smoke";
 
@@ -34,6 +44,13 @@ namespace IronFlow.Combat
         private float _fuse;
         private bool _primed;
         private float _restTimer;
+
+        /// <summary>
+        /// 武器表没填 <c>radius</c> 时的兜底半径 (米), 来自 config_global.yaml 的
+        /// <c>throwable.radius_damage</c>, 由 WeaponInstance.Configure 注入。
+        /// 0 表示"没灌进来", 此时退回下面的 <see cref="DefaultRadiusFallback"/>。
+        /// </summary>
+        private float _radiusDamageFallback;
 
         public override void _Ready()
         {
@@ -87,8 +104,38 @@ namespace IronFlow.Combat
             _ = cookMax;        // 烹饪上限由 WeaponInstance 控制蓄力时长, 这里不重复限制
             _ = throwSpeedMin;
             _ = throwSpeedMax;
+
+            // 【throw_up_angle: 机制**故意未实现**, 这不是遗漏】(docs/fix_grenade_cooldown.md §任务B)
+            //
+            // 这个参数一路正确地传到了这里 (GameConfig -> PlayerController -> WeaponInstance
+            // -> Configure), 之前被 `_ = throwUpAngle;` 丢掉。保留它但现在说清楚:
+            // 要让它生效必须在 Throw() 里把方向上抬 0.22 弧度, 那会**直接改变所有投掷物手感**
+            // (同样力度扔得更平/更高), 而 headless 冒烟测试无法验证"手感对不对"。
+            // 按本项目铁律"改动必须可验证", 不塞进一个无法验证的手感机制。
+            // => 结论: 从 data/config_global.yaml 删掉这个键之前, 先由人上手感测试定方案。
             _ = throwUpAngle;
-            _ = radiusDamage;
+
+            _radiusDamageFallback = radiusDamage;
+
+            // 半径优先级: 武器表 radius (每颗手雷各自) > config 的全局 radius_damage > 硬编码兜底。
+            // 原来这里是 `def.Radius > 0f ? def.Radius : 3.6f` —— 硬编码的 3.6f 恰好等于
+            // config 的 radius_damage, 所以"全局那个键完全无效"这件事被掩盖了。
+            BlastRadius = ResolveRadius(def, radiusDamage);
+        }
+
+        /// <summary>武器表 radius 缺失/非法时的硬编码兜底 (仅当 config 也没灌进来时才用到)。</summary>
+        public const float DefaultRadiusFallback = 3.6f;
+
+        /// <summary>
+        /// 解析爆炸半径。三级优先: 武器表 &gt; config 全局 &gt; 硬编码。
+        /// <para>这不是"全局覆盖逐项": 两颗手雷在 weapons.yaml 里的 radius 不同
+        /// (frag 4.6 / smoke 4.2), 全局那个只表达"表里没填时用什么"。</para>
+        /// </summary>
+        internal static float ResolveRadius(WeaponDef? def, float configRadius)
+        {
+            if (def != null && def.Radius > 0f) return def.Radius;
+            if (configRadius > 0f) return configRadius;
+            return DefaultRadiusFallback;
         }
 
         /// <summary>投掷: 施加初速度。direction 为单位向量, speed 由 WeaponInstance 按蓄力算好。</summary>
@@ -222,7 +269,8 @@ namespace IronFlow.Combat
         {
             if (def == null) return;
 
-            float radius = def.Radius > 0f ? def.Radius : 3.6f;
+            // 半径在 Configure 里已经解析好 (武器表 > config 全局 > 硬编码), 不在这里重算。
+            float radius = BlastRadius;
             float dmgMax = System.MathF.Max(0f, def.DamageMax);
             float dmgMin = System.MathF.Max(0f, def.DamageMin);
 

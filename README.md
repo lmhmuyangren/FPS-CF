@@ -11,18 +11,22 @@
 > **两条铁律，先记住能省很多时间：**
 > 1. **Godot 从不自己构建 C#**（缺 `GodotSharpTools`）。改完 C# **必须先手动编译**，
 >    否则看到的是"类找不到 / autoload 不继承 Node"这类**误导性报错**。
-> 2. **必须用 `_mono_` 版 Godot**，且必须设 `DOTNET_ROOT`（绝对路径）。
->    用错二进制或漏设变量，报的都是和业务无关的错。
+> 2. **必须用 `_mono_` 版 Godot**。用错二进制的报错和业务无关。
 
-### 0. 设环境变量（每次开新终端都要）
+### 0. .NET 10 环境
+
+> 2026-12-18 起，项目内的 .NET 10（SDK 10.0.405 / 运行时 10.0.16）已合并安装到
+> 系统默认目录 `C:\Program Files\dotnet`（保留原有 .NET 8.0.31），
+> 因此**不再需要设置 `DOTNET_ROOT`**，双击或任意终端都能直接启动 Godot。
+
+旧文档里的命令仍可兼容使用（显式指向项目内 SDK，绝对路径）：
 
 ```bash
 export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
 ```
 
-漏了会报 `hostfxr_initialize_for_runtime_config failed`，
-因为 mono 版 Godot 找不到 .NET 10 运行时（系统只有 .NET 8）。
-**必须绝对路径** —— `$PWD` 相对路径在某些子 shell 里会丢。
+不设也不会再报 `hostfxr_initialize_for_runtime_config failed`；
+系统目录已同时有 .NET 8 和 .NET 10 运行时。
 
 ### 1. 打开编辑器
 

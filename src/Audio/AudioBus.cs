@@ -39,11 +39,14 @@ namespace IronFlow.Audio
     //      忘了挂也不会崩: 任何模块第一次触碰 AudioBus.Instance 时它会自举挂到
     //      GameSession (autoload, 一定在场景树里) 下面。
     //
-    //  ---- 已知缺口 (由别的任务负责, 见交付报告的 "接口请求") ----
-    //      本文件订阅了 WeaponFired / Hit / Kill / Footstep / Gunshot, 但目前**没有任何模块
-    //      发布**这些事件 (全仓 grep: 只有 DamageEvent / RoundEndEvent / PlantEvent /
-    //      BombExplodedEvent / MatchEndEvent / Feed 有人发)。所以现阶段实际出声的是:
-    //      受伤音、爆炸音、下包音、回合结束音。补齐缺口后本文件无需改动即可全部生效。
+    //  ---- 事件覆盖 (2026-12-18 更新) ----
+    //      本文件订阅: WeaponFired / Hit / Damage / Kill / Footstep / Gunshot /
+    //      BombExploded / Plant / RoundEnd / **MatchEnd** (对局结束音, 本轮补上)。
+    //      发布方情况: DamageEvent / RoundEndEvent / PlantEvent / BombExplodedEvent /
+    //      MatchEndEvent / Feed / WeaponFired / Hit / Kill / Footstep / Gunshot 均有发布方。
+    //      **仍无声的缺口** (记录在案, 由后续任务负责): 换弹声 (AudioSynth.ReloadClick
+    //      零调用方)、近战挥击、投掷起手、烟雾弹生成; weapons.yaml 的 10 个 sound_set
+    //      里仍有相当一部分不在任何可达场景里响过。
     // =====================================================================
 
     /// <summary>运行时混音器与播放驱动: 把 EventBus 事件翻译成程序化音效并播放。</summary>
@@ -87,6 +90,13 @@ namespace IronFlow.Audio
 
         /// <summary>脚步的 "声源尺寸" (小物体, 近处才听得见)。</summary>
         private const float FootstepUnitSize = 1.2f;
+
+        /// <summary>
+        /// C4 引信滴答的加速曲线: 间隔从 <see cref="FuseIntervalStartSec"/> 线性收窄到
+        /// <see cref="FuseIntervalEndSec"/>。越接近爆炸越急 —— 这是引信音的全部意义。
+        /// </summary>
+        private const float FuseIntervalStartSec = 1.0f;
+        private const float FuseIntervalEndSec = 0.15f;
 
         /// <summary>听者与声源超过这个距离就不生成 3D 播放机。</summary>
         private const float SpawnCullDistance = WorldMaxDistance * 1.15f;
@@ -156,6 +166,17 @@ namespace IronFlow.Audio
         private bool _sfxBusReady;
         private float _clock;
 
+        // ---- C4 引信滴答 ----
+        //
+        // 数据源是 State.Bomb.TimeToExplode (Demolition.TickPlanted 每帧写),
+        // 以及 State.Bomb.Planted / Exploded / Defused 三个门。
+        // 发声逻辑在 TickFuseBeep (_Process 每帧调)。
+
+        private float _fuseNextBeepSec;       // 下一次滴答的引擎时刻 (_clock 域)
+        private float _fuseLastRemain = -1f;  // 上次的剩余时间, 用来检测"重新下包"
+        private bool _fuseRunning;
+        private float _fuseTotalForInterval;  // 当前引信总长 (算加速曲线用)
+
         private Vector3 _listenerPos = Vector3.Zero;
         private bool _hasListenerPos;
 
@@ -166,6 +187,37 @@ namespace IronFlow.Audio
         /// 限流窗口: 声音键 -> (窗口起点秒, 窗口内已播次数)。见 <see cref="Allow"/>。
         /// </summary>
         private readonly Dictionary<string, RateWindow> _rate = new();
+
+        // ---- 脚步事件计数 (给 tests/SmokeTest/footsteps.tscn 读的测试钩子) ----
+        //
+        // 是**标量**属性而不是集合 —— GDScript 的 obj.get() 读不到 C# 的
+        // List / IReadOnlyList (§8.7, 已踩四次), 但标量读得到。
+        //
+        // 为什么要按"本地玩家 / 机器人"分开计数 (§CF):
+        //   原来只有一个总数。于是"玩家站着不动不该有脚步声"这条断言
+        //   判的是**总数** —— 而总数里混着 9 个机器人的脚步 (它们在场上巡逻)。
+        //   实测: 玩家静止 60 秒, 总数 25~57 次, 其中**本地玩家 0 次**。
+        //   功能一直是好的, 是判据把机器人的脚步算到了玩家头上。
+        //   分开计数之后两条判据才有意义: 玩家那一路管"静止不响",
+        //   机器人那一路管"机器人也要响" (听声辨位)。
+        private int _probeFootstep;
+        private int _probeFootstepLocal;
+        private int _probeFootstepBot;
+
+        /// <summary>脚步事件总数 (本地 + 机器人)。</summary>
+        public int ProbeFootstepCount => _probeFootstep;
+        /// <summary>本地玩家发出的脚步事件数。</summary>
+        public int ProbeFootstepLocal => _probeFootstepLocal;
+        /// <summary>机器人发出的脚步事件数。</summary>
+        public int ProbeFootstepBot => _probeFootstepBot;
+
+        /// <summary>清零三个脚步计数 (每个测量场景开始前调)。</summary>
+        public void ProbeFootstepReset()
+        {
+            _probeFootstep = 0;
+            _probeFootstepLocal = 0;
+            _probeFootstepBot = 0;
+        }
 
         private struct RateWindow
         {
@@ -210,6 +262,7 @@ namespace IronFlow.Audio
         {
             _clock += (float)delta;
             UpdateListenerPosition();
+            TickFuseBeep();
         }
 
         // ================================================================ 装配
@@ -373,6 +426,7 @@ namespace IronFlow.Audio
             bus.BombExploded += OnBombExploded;
             bus.Plant += OnPlant;
             bus.RoundEnd += OnRoundEnd;
+            bus.MatchEnd += OnMatchEnd;
             _subscribed = true;
         }
 
@@ -394,6 +448,7 @@ namespace IronFlow.Audio
             bus.BombExploded -= OnBombExploded;
             bus.Plant -= OnPlant;
             bus.RoundEnd -= OnRoundEnd;
+            bus.MatchEnd -= OnMatchEnd;
         }
 
         /// <summary>GameSession 换局时会 ClearAll()。这里在下一次发声前自动重挂。</summary>
@@ -471,6 +526,10 @@ namespace IronFlow.Audio
 
         private void OnFootstep(FootstepEvent e)
         {
+            // 统计 FootstepEvent 到达数, 供 tests/SmokeTest/footsteps.tscn 读数。
+            _probeFootstep++;
+            if (IsLocalUnit(e.UnitId)) _probeFootstepLocal++; else _probeFootstepBot++;
+
             float gain = System.Math.Clamp(e.Loudness01, 0.05f, 1f);
             string surface = SurfaceUnder(e.Position);
 
@@ -523,6 +582,89 @@ namespace IronFlow.Audio
             int localTeam = LocalTeamId();
             bool won = localTeam >= 0 && (int)e.Winner == localTeam;
             Play2D(won ? AudioSynth.RoundWin() : AudioSynth.RoundLose(), 1.0f, 1.0f);
+        }
+
+        private void OnMatchEnd(MatchEndEvent e)
+        {
+            // 对局结束: 比回合音更长更庄重的收尾音 (§BM 记录的缺口)。
+            // 平局 (Winner == Team.None) 用中性音, 不偏袒任何一边。
+            //
+            // 限流键单独一个, 不与回合音共用 —— 整局结束只响一次, 不会被
+            // 之前的连发窗口削掉。
+            if (!Allow("match_end")) return;
+
+            if (e.Winner == Team.None)
+            {
+                Play2D(AudioSynth.MatchEndDraw(), 1.0f, 1.0f);
+                return;
+            }
+
+            int localTeam = LocalTeamId();
+            bool won = localTeam >= 0 && (int)e.Winner == localTeam;
+            Play2D(won ? AudioSynth.MatchEndSting(true) : AudioSynth.MatchEndSting(false), 1.0f, 1.0f);
+
+            // 对局结束了, 限流窗口清零: 下一局的爆发不该被这一局的尾巴削掉。
+            ResetRateLimits();
+        }
+
+        // ---- C4 引信滴答 ----
+        //
+        // 发声点放在音频层而不是模式层, 原因:
+        //   · 引信音是纯表现层, 表现层的东西收在表现层;
+        //   · Demolition 只维护 TimeToExplode, 不关心"现在有没有声音可播";
+        //   · headless 测试里模式照跑, 但音频层没拉起时不该有额外开销。
+        //
+        // 数据源: State.Bomb.TimeToExplode (Demolition.TickPlanted 每帧写)。
+        // 间隔随剩余时间线性收窄: 1.0s -> 0.15s, 越接近爆炸越急。
+        // (字段声明在 "内部状态" 区: _fuseNextBeepSec / _fuseLastRemain /
+        //  _fuseRunning / _fuseTotalForInterval。)
+
+        /// <summary>
+        /// 引信滴答: 已下包且未爆炸未拆除时, 按"剩余时间"的加速曲线播 C4 蜂鸣。
+        /// 位置取 C4 所在处 —— 玩家能听声辨位"包在哪"。
+        /// </summary>
+        private void TickFuseBeep()
+        {
+            var bomb = GameSession.Instance?.State?.Bomb;
+            if (bomb == null || !bomb.Planted || bomb.Exploded || bomb.Defused)
+            {
+                _fuseRunning = false;
+                _fuseLastRemain = -1f;
+                _fuseTotalForInterval = 0f;
+                return;
+            }
+
+            float remain = bomb.TimeToExplode;
+            if (remain <= 0f) { _fuseRunning = false; return; }
+
+            // 引信总长: 第一次见 (或剩余时间跳回更长 = 新一回合下了新包) 时,
+            // 把当前剩余时间当总长 —— 之后 progress 就能从 0 算到 1。
+            // 不用配置值: State 里只有 TimeToExplode, 而"刚下包那一刻"的
+            // TimeToExplode 恰好就是引信全长, 比查配置更贴近事实。
+            if (remain > _fuseTotalForInterval) _fuseTotalForInterval = remain;
+
+            if (_clock < _fuseNextBeepSec) return;
+
+            // 间隔 = 起点 -> 终点 随进度线性收窄。progress: 0 = 刚下包, 1 = 即将爆炸。
+            float total = System.Math.Max(1f, _fuseTotalForInterval);
+            float progress = System.Math.Clamp(1f - remain / total, 0f, 1f);
+            float interval = FuseIntervalStartSec + (FuseIntervalEndSec - FuseIntervalStartSec) * progress;
+            _fuseNextBeepSec = _clock + interval;
+            _fuseRunning = true;
+
+            // 音量随接近度略增 (远处也能听见"越来越急")。
+            float urgency = 0.55f + 0.45f * progress;
+            var pos = FusePosition();
+            Play3D(AudioSynth.C4Beep(), pos, urgency, 1.0f, 1.2f, 50f);
+        }
+
+        /// <summary>C4 世界坐标。PlantX/PlantZ 是俯视坐标, 转回世界 (y=地面+0.4 与爆炸点一致)。</summary>
+        private Vector3 FusePosition()
+        {
+            var bomb = GameSession.Instance?.State?.Bomb;
+            if (bomb == null) return _listenerPos;
+            Vector3 top = new(bomb.PlantX, 0f, -bomb.PlantZ);
+            return top + Vector3.Up * 0.4f;
         }
 
         // ================================================================ 对外播放接口

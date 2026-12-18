@@ -1,0 +1,6 @@
+[gd_scene load_steps=1 format=3]
+
+[ext_resource type="Script" path="res://tests/SmokeTest/flinchair.gd" id="1_a"]
+
+[node name="FlinchAir" type="Node"]
+script = ExtResource("1_a")

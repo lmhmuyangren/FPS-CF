@@ -37,9 +37,11 @@ player:
   mouse_sensitivity_default: 0.0022
 
   # --- 手 / 枪 ---
-  melee_damage: 55.0
-  melee_range: 2.0
-  melee_cooldown: 0.62
+  # 近战的伤害/距离/冷却 **不在这里配** —— 它们在 weapons.yaml 的 melee 段逐项给
+  # (BR-3 断齿 58/2.1/0.58、KG-8 撬棍 72/2.3/0.80)。
+  # 这里原来有 melee_damage/melee_range/melee_cooldown 三个全局单值
+  # (55/2.0/0.62), 但没有任何消费方 —— 近战实走 weapons.yaml, 两套值还不一致。
+  # 已删除, 不要再加回来 (见 docs/fix_grenade_cooldown.md §任务C)。
   grenade_cooldown: 0.95
   switch_time_default: 0.55
 

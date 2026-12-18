@@ -589,6 +589,23 @@ namespace IronFlow.Audio
         /// <summary>回合失败音。下行两音, 略闷。</summary>
         public static AudioStreamWav? RoundLose() => Cached("round_lose", () => Chord(new float[] { 392f, 262f }, 340f, 0.5f));
 
+        /// <summary>
+        /// 对局结束音 (MatchEndEvent)。比回合音更庄重: 三音、更长、带尾。
+        /// win=true 上行大三和弦, false 下行小调, 平局用中间的中性音。
+        /// </summary>
+        public static AudioStreamWav? MatchEndSting(bool win)
+        {
+            string key = win ? "match_end_win" : "match_end_lose";
+            float[] freqs = win
+                ? new float[] { 523f, 659f, 784f, 1047f }
+                : new float[] { 523f, 415f, 349f, 262f };
+            return Cached(key, () => Chord(freqs, 900f, 0.6f));
+        }
+
+        /// <summary>平局音: 两个相同的中性音叠在一起, 没有方向感。</summary>
+        public static AudioStreamWav? MatchEndDraw() =>
+            Cached("match_end_draw", () => Chord(new float[] { 440f, 440f }, 700f, 0.45f));
+
         /// <summary>爆炸后的碎片余韵。高频噪声, 短。</summary>
         public static AudioStreamWav? DebrisTail() => Cached("debris_tail", () =>
         {

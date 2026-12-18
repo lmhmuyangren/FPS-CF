@@ -1257,7 +1257,27 @@ namespace IronFlow.AI
             body.ReportMotion(speed01, _yaw, false, inCombat);
         }
 
-        /// <summary>脚步声: 移动超过阈值距离就报一次, 静步时不报。</summary>
+        /// <summary>
+        /// 脚步声: 移动超过阈值距离就报一次, 静步时不报。
+        ///
+        /// <para><b>两条输出</b>:</para>
+        /// <list type="number">
+        /// <item>感知层 (<see cref="BotPerception.ReportFootstep"/>): 机器人"听"玩家脚步, 原有逻辑不动。</item>
+        /// <item>EventBus (<see cref="FootstepEvent"/>): 玩家"听"机器人脚步 —— 听声辨位。
+        /// 之前 <c>src/AI</c> 零发布, 敌人走路对玩家完全无声, 竞技硬伤。</item>
+        /// </list>
+        ///
+        /// <para><b>姿态区别 (竞技公平性关键)</b>:</para>
+        /// <list type="bullet">
+        /// <item>跑步 (> 阈值): 正常响度。</item>
+        /// <item>走路 (IsWalking): 不发声 —— 与玩家静步同一契约。</item>
+        /// <item>蹲下 (IsCrouching): 响度打 4 折, 且几乎必然低于阈值不发声。</item>
+        /// </list>
+        ///
+        /// <para><b>节流</b>: 距离门 (每 2.2 米一步) 天然把步频与速度挂钩;
+        /// 另加 12 次/秒的全局上限 (<see cref="IronFlow.Audio.AudioBus.Allow"/>),
+        /// 多机器人同屏时防止脚步声糊成噪音。站着不动速度为 0, 距离门永远不过, ≈ 0 次。</para>
+        /// </summary>
         private void EmitFootsteps()
         {
             var body = Body;
@@ -1282,6 +1302,31 @@ namespace IronFlow.AI
             // 这是"静步有意义"的另一半 —— 另一半在 BotPerception.ReportFootstep 的 silent 分支。
             bool silent = body.IsWalking || CurrentState == BotState.Engage;
             BotPerception.ReportFootstep(body.GlobalPosition, body.Team, body.UnitId, silent);
+
+            // ---- EventBus: 玩家听见机器人脚步 ----
+            // 蹲下响度 4 折; 静步不发声 (与感知层同一判定)。
+            if (silent) return;
+            float loudness = System.Math.Clamp(body.Velocity.Length() / _speedRun, 0.2f, 1f);
+            if (body.IsCrouching) loudness *= 0.4f;
+
+            var session = Game.GameSession.Instance;
+            var bus = session != null ? session.Bus : null;
+
+            if (bus == null) return;
+
+            // 节流: 全局脚步声 12 次/秒 (AudioBus.Allow 的滑动窗口)。
+            // AudioBus.Instance 为 null (音频未拉起) 时 Allow 帮不上, 直接放行 ——
+            // 事件本身对雷达仍有意义, 声音缺失不是节流要解决的事。
+            var audio = IronFlow.Audio.AudioBus.Instance;
+            if (audio != null && !audio.Allow("footstep")) return;
+
+            bus.Publish(new Game.FootstepEvent
+            {
+                UnitId = body.UnitId,
+                Team = body.Team,
+                Position = body.GlobalPosition,
+                Loudness01 = loudness,
+            });
         }
 
         // ------------------------------------------------------------------

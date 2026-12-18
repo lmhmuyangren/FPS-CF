@@ -85,9 +85,10 @@ namespace IronFlow.Player
         [Export] public float AdsFov = 58f;
         [Export] public float MouseSensitivity = 0.0022f;
 
-        [Export] public float MeleeDamage = 55f;
-        [Export] public float MeleeRange = 2.0f;
-        [Export] public float MeleeCooldown = 0.62f;
+        // MeleeDamage / MeleeRange / MeleeCooldown 已删除 (连带的 config 键
+        // player.melee_damage / melee_range / melee_cooldown 一起删)。
+        // 近战参数唯一来源是 weapons.yaml 的 melee 段, 由 WeaponInstance 直接读 Def;
+        // 这三个 [Export] 字段全仓库零读取, 是"配了不生效"的死键 (docs/fix_grenade_cooldown.md §任务C)。
         [Export] public float GrenadeCooldown = 0.95f;
         [Export] public float SwitchTimeDefault = 0.55f;
 
@@ -292,6 +293,25 @@ namespace IronFlow.Player
         }
 
         /// <summary>
+        /// 本次 <see cref="ApplyGameConfig"/> 是否真的读到了 GameConfig
+        /// (没读到时下面两个快照保持 0)。
+        /// </summary>
+        [Export] public bool AppliedGameConfig { get; private set; }
+
+        /// <summary>
+        /// 配置里 <c>player.grenade_cooldown</c> 的原始值 (秒)。
+        /// <para><b>为什么要单独拷一份标量</b>: 对账"配置值有没有落到槽位上"需要同时读到
+        /// 配置那一侧和槽位那一侧, 而 GDScript 只能读 Godot 属性系统里的东西:
+        ///   · <c>GameConfig.Current</c> / <c>GameSession.Instance</c> 是 C# **静态**属性 → null;
+        ///   · <c>cfg.Player</c> 是**纯 C# 类**(不继承 GodotObject), 即使挂 [Export] 也读不到
+        ///     (PROJECT_MEMORY §8.7 / ISSUES_LOG §BX 第四次踩同一个坑);
+        /// 只有 **float/bool 标量**能被 GDScript 的 obj.get() 读到。
+        /// 所以这里把要对账的那几个数摊平成标量 —— 否则测试只能拿硬编码常量去比,
+        /// 而硬编码常量正是本轮要消灭的东西。见 docs/fix_grenade_cooldown.md。</para>
+        /// </summary>
+        [Export] public float AppliedGrenadeCooldown { get; private set; }
+
+        /// <summary>
         /// 从 <see cref="IronFlow.Game.GameConfig.Current"/> 拉取 player / throwable 两段配置。
         /// GameConfig 尚未加载时 (Current == null) 静默跳过, 保留 [Export] 的默认值。
         /// </summary>
@@ -301,8 +321,11 @@ namespace IronFlow.Player
             if (cfg == null) return;
 
             var p = cfg.Player;
+            AppliedGameConfig = true;
             if (p != null)
             {
+                // 对账用的标量快照 (见上面的说明)
+                AppliedGrenadeCooldown = p.GrenadeCooldown;
                 SpeedRun = p.SpeedRun;
                 SpeedWalk = p.SpeedWalk;
                 SpeedCrouch = p.SpeedCrouch;
@@ -322,9 +345,6 @@ namespace IronFlow.Player
                 Fov = p.Fov;
                 AdsFov = p.AdsFov;
                 MouseSensitivity = p.MouseSensitivity;
-                MeleeDamage = p.MeleeDamage;
-                MeleeRange = p.MeleeRange;
-                MeleeCooldown = p.MeleeCooldown;
                 GrenadeCooldown = p.GrenadeCooldown;
                 SwitchTimeDefault = p.SwitchTimeDefault;
             }
@@ -382,6 +402,12 @@ namespace IronFlow.Player
                 s.ThrowableFriction = ThrowableFriction;
                 s.ThrowableRadiusDamage = ThrowableRadiusDamage;
                 s.ThrowableMass = ThrowableMass;
+
+                // 投掷冷却 (config player.grenade_cooldown)。
+                // **这一句就是"统一管"的全部实现** —— 之前 weapon 侧的注释声称
+                // PlayerController 管投掷冷却, 但这里从来没有下发过这一项,
+                // WeaponInstance.TryThrow 因此一直用写死的 0.95f。
+                s.GrenadeCooldown = GrenadeCooldown;
             }
         }
 
@@ -788,6 +814,32 @@ namespace IronFlow.Player
                 {
                     Vector3 add = addDir.Normalized() * (AccelAir * dt * speed);
                     flat += add;
+                }
+
+                // 【空中也必须吃受击减速 (§CA)】
+                //
+                // 上面那句"空中只能加, 不能减"说的是**移动模型**, 不是"空中免疫受击"。
+                // 原来这个分支里一个 flinch 都没有, 于是:
+                //     玩家中弹 -> 跳一下 -> 受击减速完全消失
+                // 探针实测 (tests/SmokeTest/flinchair.tscn):
+                //     地面组: 5.40 -> 4.39 m/s (比值 0.81)  正常
+                //     空中组: 5.40 -> 5.40 m/s (比值 1.00)  **零减速**
+                // 同一注入函数, 唯一变量是脚在不在地上 —— 所以这是机制漏洞, 不是手感偏好。
+                //
+                // 危害不只是"少扣点速度": 它让**跳跃变成一个严格占优的操作**
+                // (既躲子弹又免减速), 竞技射击里这种"没有代价的解"会毁掉整条对局节奏。
+                //
+                // 削减速率用与地面相同的 AccelGround 速率, 保持"手感一个脾气"。
+                // 注意**不**碰 AirControl 那条加速逻辑 —— 那是移动模型, 两者互不相干。
+                if (flinch < 1f)
+                {
+                    float cap = speed * wishLen;
+                    float over = flat.Length() - cap;
+                    if (over > 0f)
+                    {
+                        float flinchStep = System.MathF.Min(AccelGround * dt * speed, over);
+                        flat -= flat.Normalized() * flinchStep;
+                    }
                 }
             }
 

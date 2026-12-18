@@ -103,9 +103,9 @@ namespace IronFlow.Game
         public float Fov = 78f;
         public float AdsFov = 58f;
         public float MouseSensitivity = 0.0022f;
-        public float MeleeDamage = 55f;
-        public float MeleeRange = 2f;
-        public float MeleeCooldown = 0.62f;
+        // melee_damage / melee_range / melee_cooldown 三个全局单值已删除:
+        // 近战参数唯一生效来源是 weapons.yaml 的 melee 段 (逐项 58+72 / 2.1+2.3 / 0.58+0.80),
+        // 这三个键零消费方且与武器表不一致。见 docs/fix_grenade_cooldown.md §任务C。
         public float GrenadeCooldown = 0.95f;
         public float SwitchTimeDefault = 0.55f;
         public float HealthRegenDelay = 6f;
@@ -137,9 +137,6 @@ namespace IronFlow.Game
             Fov = F(d, "fov", Fov);
             AdsFov = F(d, "ads_fov", AdsFov);
             MouseSensitivity = F(d, "mouse_sensitivity_default", MouseSensitivity);
-            MeleeDamage = F(d, "melee_damage", MeleeDamage);
-            MeleeRange = F(d, "melee_range", MeleeRange);
-            MeleeCooldown = F(d, "melee_cooldown", MeleeCooldown);
             GrenadeCooldown = F(d, "grenade_cooldown", GrenadeCooldown);
             SwitchTimeDefault = F(d, "switch_time_default", SwitchTimeDefault);
             HealthRegenDelay = F(d, "health_regen_delay", HealthRegenDelay);

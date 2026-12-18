@@ -432,13 +432,17 @@ Map = sameMap ? session.Map : session.LoadMap(req.MapId);
 之前所有测试都只跑第一张图，所以这个 bug 藏了很久。
 `tests/SmokeTest/map2.gd` / `mode2.gd` 就是干这个的。
 
-### 8.5 跑 Godot 前必须设 `DOTNET_ROOT`（绝对路径）
+### 8.5 跑 Godot 前设 `DOTNET_ROOT`（绝对路径，历史要求）
+
+> **2026-12-18 更新**：.NET 10 已合并安装到系统默认目录 `C:\Program Files\dotnet`（保留 8.0.31），
+> 现在**不设 `DOTNET_ROOT` 也能正常运行/打开 Godot**，详见 §8.34。
+> 下面的 `export` 仍保留用于兼容旧脚本和项目内 `tools/dotnet10`。
 
 ```bash
 export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
 ```
 
-忘了设 → Godot 静默降级找系统 .NET（只有 8.0.31），报：
+当时系统只有 .NET 8.0.31，忘了设 → Godot 静默降级找系统 .NET，报：
 ```
 hostfxr_initialize_for_runtime_config failed with code: -2147450730
 ```
@@ -1392,6 +1396,20 @@ Windows 错误报告指认责任模块 **`ClawNet.sys`**（第三方内核驱动
 4. **找不出问题时**：对比网上视频 —— 看同类游戏怎么做的，我们哪些地方有问题、哪些不够好。
 5. 每轮测试结论写进 `docs/ISSUES_LOG.md`。
 
+### 16.1 可以打开 Godot 实际运行 + 实际截图（2026-12-18 用户明确要求）
+
+> 用户原话："游戏实际操作测试的时候可以打开 godot 运行，进行实际操作，
+> 并且实际进行截图优化项目。"
+
+- **不限于 `--headless`。** 实际测试时可以**打开 Godot 跑真窗口**
+  （`Godot_v4.8-stable_mono_win64.exe --path .` / `--editor`），
+  真的用键鼠操作，然后**截图**看效果、对比、找出该优化的地方。
+- 截图放到 `assets/reference/screenshots/` 对应目录，并**上传 GitHub**（便于追溯）。
+- 仍然遵守 §11 的安全边界：**不全屏独占**、不长时间跑满 CPU、不关用户的其它进程。
+  （真窗口测试是用户明确许可的，但别挂着不管。）
+- 现在 `.NET 10` 已装到系统目录 `C:\Program Files\dotnet`，
+  **不设 `DOTNET_ROOT` 也能直接启动**（详见 §8.34）。
+
 ---
 
 ## 17. 性能目标
@@ -1867,7 +1885,7 @@ if (map == null) return true;   // 没有任何几何信息时保守判为不通
 **纪律**：每写一条"某某检查通过"的日志，先问一句 ——
 **它能不能在检查根本没接上时也打出同样的话？** 能，就是假通过。
 
-### 8.34 Godot **编辑器**找不到 .NET 10 —— 已设用户级 DOTNET_ROOT（2026-12-18）
+### 8.34 Godot **编辑器**找不到 .NET 10 —— 已彻底修复（系统级合并安装 .NET 10，2026-12-18）
 
 用户反馈：双击打开 Godot 编辑器弹
 "Failed to load .NET runtime … Please install the .NET SDK 10.0 or later"。
@@ -1895,3 +1913,18 @@ setx DOTNET_ROOT "C:\Users\lmh12\Desktop\studio\747\tools\dotnet10"
 > 命令行继承当前 shell（本项目每个命令都显式 `export DOTNET_ROOT`），
 > 而双击启动的进程读的是**注册表里的用户/系统环境**。
 > "我这儿一直是好的"这类结论只对**同一种启动方式**成立。
+
+**2026-12-18 22:20 彻底修复（系统级合并安装）**：
+- 设了用户级 `DOTNET_ROOT` 后用户仍偶尔看到弹窗。排查发现 Explorer 环境里已有该变量、
+  双击正常；弹窗来自 **00:19 启动的旧 Windows Terminal / Claude Code 会话** ——
+  进程环境里没有 `DOTNET_ROOT`，其后台测试循环漏了显式 `export`，
+  导致无头 Godot 每次启动都弹原生 ".NET runtime" 对话框（`--headless` 也拦不住弹窗）。
+- 经用户同意，用管理员权限把 `tools\dotnet10` **合并复制**到 `C:\Program Files\dotnet`
+  （robocopy /E，保留原有 8.0.31；不删 `tools\dotnet10`）。
+- 验证（不设 `DOTNET_ROOT`）：
+  - `C:\Program Files\dotnet\dotnet.exe --list-sdks` → `10.0.405`
+  - `--list-runtimes` → `Microsoft.NETCore.App 8.0.31` 与 `10.0.16` 共存
+  - 最小 C# 项目跑 `Godot_v4.8-stable_mono_win64.exe --headless --path <tmp> --quit`
+    → exit 0，无弹窗。
+- 现在任何旧/新进程都会从系统默认位置找到 .NET 10，**无需关闭 Claude Code**，
+  也不依赖 `DOTNET_ROOT`（用户级变量仍保留，无副作用；文档与测试命令里的显式 export 仍兼容）。

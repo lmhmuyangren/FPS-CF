@@ -48,6 +48,38 @@ namespace IronFlow.Combat
         [Export] public float ThrowableRadiusDamage = 3.6f;
         [Export] public float ThrowableMass = 0.25f;
 
+        /// <summary>
+        /// 两次投掷之间的最短间隔 (秒), 来自 config_global.yaml 的
+        /// <c>player.grenade_cooldown</c>, 由 <c>PlayerController.EnsureSlots</c> 灌入。
+        /// <para><b>默认值故意是 0 而不是 0.95</b>: 0 表示"还没人灌进来",
+        /// 于是 <c>TryThrow</c> 走 0.95 兜底 —— 行为与写死时代完全一致,
+        /// 但自检可以靠 <c>GrenadeCooldown &gt; 0</c> 判断"到底接线了没有"。
+        /// 如果这里也写 0.95, 断言在"没接线"时同样成立, 就是一条永远通过的假断言
+        /// (PROJECT_MEMORY §8.33 / ISSUES_LOG §BZ)。</para>
+        /// <para>顺带纠正一处假注释: 原来这里写"由 PlayerController 统一管", 但
+        /// PlayerController 只是把这个值读进了自己的 [Export] 字段, 从来没有下发到槽位,
+        /// TryThrow 一直用写死的 0.95f —— 改配置永远没反应
+        /// (见 docs/fix_grenade_cooldown.md)。</para>
+        /// </summary>
+        [Export] public float GrenadeCooldown = 0f;
+
+        /// <summary>
+        /// 当前近战武器真正生效的三项参数, **全部直接取自 weapons.yaml 的 melee 段**
+        /// (伤害 <c>damage</c> / 距离 <c>range</c> / 冷却 <c>cooldown</c>),
+        /// 消费点分别是 <c>TryMelee</c> 里的 <c>d.Damage</c> / <c>dist &gt; d.Range</c> /
+        /// <c>now + d.Cooldown</c>。
+        /// <para><b>为什么要单独暴露</b>: config_global.yaml 里曾有一组全局单值
+        /// <c>player.melee_damage / melee_range / melee_cooldown</c> (55 / 2.0 / 0.62),
+        /// 与武器表的逐项值 (58+72 / 2.1+2.3 / 0.58+0.80) **已经不一致**, 而武器表才是
+        /// 唯一生效的那套。那三个键已删除; 暴露这三个只读量是为了让"近战参数来自武器表"
+        /// 这件事可断言 —— 否则删掉旧键之后, "近战参数没接上"这类缺陷没有信号
+        /// (docs/fix_grenade_cooldown.md §任务C)。</para>
+        /// <para>非近战武器时为 0 (weapons.yaml 的枪械段没有这三项的有效语义)。</para>
+        /// </summary>
+        public float MeleeDamageEffective => Def != null && Def.IsMelee ? Def.Damage : 0f;
+        public float MeleeRangeEffective => Def != null && Def.IsMelee ? Def.Range : 0f;
+        public float MeleeCooldownEffective => Def != null && Def.IsMelee ? Def.Cooldown : 0f;
+
         // ---- 弹药 ----
         public int MagAmmo { get; private set; }
         public int ReserveAmmo { get; private set; }
@@ -509,7 +541,11 @@ namespace IronFlow.Combat
             _cookTime = 0f;
             State = WeaponState.Throwing;
             _throwEndTime = now + Mathf.Max(0.15f, d.SwingTime);
-            _nextFireTime = now + 0.95f;   // grenade_cooldown 由 PlayerController 统一管, 这里兜底
+            // 投掷冷却来自 config_global.yaml 的 player.grenade_cooldown
+            // (GameConfig -> PlayerController.ApplyGameConfig -> EnsureSlots -> 这里)。
+            // <=0 视为"没配", 退回字段默认 0.95s —— 与近战/枪械一致, 冷却不允许是 0 或负。
+            float cd = GrenadeCooldown > 0f ? GrenadeCooldown : 0.95f;
+            _nextFireTime = now + cd;
 
             SpawnProjectile(d, now);
             return true;

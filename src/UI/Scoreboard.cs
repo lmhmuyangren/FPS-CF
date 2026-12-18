@@ -103,7 +103,60 @@ namespace IronFlow.UI
             var st = IronFlow.Game.GameSession.Instance?.State;
             _localUnitId = st?.LocalUnitId ?? -1;
 
+            // 【击杀/死亡列必须在这里接线 (§CD)】
+            //
+            // 原来这个类**没有任何订阅**: NoteKill(int,int) 全仓库零调用方,
+            // 而本文件的文档注释还写着"击杀/死亡从哪里来: EventBus.Kill, 本类自己累计"
+            // —— 也就是说它**声明了**数据来源却从来没接过。
+            //
+            // 后果: 计分板照样画出击杀/死亡两列, 但**永远是 0**。
+            // "列画出来了"和"列里有数据"是两件事, 而玩家只看到列里是 0 ——
+            // 比"没有这一列"更糟, 因为它看起来像是数据丢了。
+            //
+            // 这是"定义了但没接线"形态在**消费方**侧的第一例
+            // (前面几轮全是配置侧: 配了没人读 / 读了没人用)。
+            Subscribe();
+
             GD.Print("[HUD] Scoreboard 就绪 (TAB 开关)");
+        }
+
+        public override void _ExitTree()
+        {
+            base._ExitTree();
+            Unsubscribe();
+        }
+
+        private bool _subscribed;
+
+        private void Subscribe()
+        {
+            var bus = IronFlow.Game.GameSession.Instance?.Bus;
+            if (bus == null || _subscribed) return;
+            bus.Kill += OnBusKill;
+            _subscribed = true;
+        }
+
+        private void Unsubscribe()
+        {
+            if (!_subscribed) return;
+            var bus = IronFlow.Game.GameSession.Instance?.Bus;
+            if (bus != null) bus.Kill -= OnBusKill;
+            _subscribed = false;
+        }
+
+        /// <summary>
+        /// 总线击杀事件 -> 累加击杀/死亡。
+        ///
+        /// <para>友军误杀也算进双方的击杀/死亡 —— 与模式层 ScoreKill 的计分口径
+        /// (误杀给对手队加分) 是两回事: 这里统计的是"每个人做了什么",
+        /// 不是"哪一队得分"。所以误杀在本表里就是"我杀了队友"。</para>
+        /// </summary>
+        private void OnBusKill(IronFlow.Game.KillEvent e)
+        {
+            // 注意: KillEvent 是 **struct**, 不能判 null (判了编译不过)。
+            // 调用方在没有击杀者时把 AttackerUnitId 填 -1, 所以判据是 id 而不是 null。
+            if (e.AttackerUnitId < 0 || e.VictimUnitId < 0) return;
+            NoteKill(e.AttackerUnitId, e.VictimUnitId);
         }
 
         public override void _UnhandledInput(InputEvent @event)
@@ -197,8 +250,24 @@ namespace IronFlow.UI
         {
             EnsureRow(attackerId).Kills += 1;
             EnsureRow(victimId).Deaths += 1;
+            TotalKillsRecorded++;
+            TotalDeathsRecorded++;
             if (_open) QueueRedraw();
         }
+
+        // 【击杀/死亡累计必须能被外部读到 (§CD)】
+        //
+        // 行数据是 C# 的 List + 自定义 Row 类 —— GDScript **读不到** (§8.7,
+        // 已踩四次)。没有这两个标量, 就没法在无头测试里验证"总线接线到底通没通",
+        // 于是"接上了"只能靠读代码猜。
+        //
+        // 这正是 §BX 那条教训的另一面: 光有"画得出来"不够,
+        // 还得有"量得到"。SelfCheckProblemCount 就是为同一个原因加的。
+        /// <summary>本局累计击杀总数 (给无头测试读)。</summary>
+        public int TotalKillsRecorded { get; private set; }
+
+        /// <summary>本局累计死亡总数 (给无头测试读)。</summary>
+        public int TotalDeathsRecorded { get; private set; }
 
         /// <summary>当前是否展开。</summary>
         public bool IsOpen => _open;

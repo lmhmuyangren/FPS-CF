@@ -595,8 +595,18 @@ namespace IronFlow.Modes
         public int ScoreOf(Team t) => ScoreIndex(t) >= 0 ? State.Scores[ScoreIndex(t)] : 0;
 
         /// <summary>给某队加分, 返回加分后的比分。</summary>
+        /// <remarks>
+        /// <para><b>对局结束后不再加分 (§CC)</b> —— 原来这里没有 MatchOver 闸门。</para>
+        /// <para>为什么放在这里而不是各派生类: AddScore 是**唯一**的写分入口,
+        /// 一处堵住就覆盖团队竞技与爆破两个模式, 不会有"改了 A 漏了 B"。</para>
+        /// <para>危害不是"多几分"这么简单: MatchEndEvent 已经带着最终比分发出去了
+        /// (结算横幅 / 计分板都读它), 之后再改 State.Scores 就会让
+        /// **画面上显示的胜负与比分互相矛盾** —— 而且是在对局结束后才发生,
+        /// 玩家正好在看结算画面时看到。</para>
+        /// </remarks>
         public int AddScore(Team t, int points)
         {
+            if (MatchOver) return 0;
             int i = ScoreIndex(t);
             if (i < 0 || points == 0) return 0;
             State.Scores[i] += points;

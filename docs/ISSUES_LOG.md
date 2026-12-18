@@ -5827,3 +5827,201 @@ MSBuild 的默认 glob 照样把它们编进 `IronFlow.dll`。
 - 两条新断言都做过负控（§BX 的自检、§BZ 的几何），都能抓
 - `data/config_global.yaml` 已复原（`git diff` 空 = 逐字节一致）
 - 无残留探针文件（未跟踪文件只有 3 份子智能体报告）
+
+---
+
+## §CA 空中受击不减速 —— "跳跃免减速"的机制漏洞（2026-12-18）
+
+§AZ 把"地面受击不减速"修好了，但只覆盖了**地面加速分支**。
+读 PlayerController.UpdateMovement 的三个分支：
+
+| 情形 | 受击减速 |
+|---|---|
+| 地面 + 有输入 | ✓ 有（§AZ 的削减） |
+| 地面 + 松键 | 走摩擦分支（无害，摩擦本来就在减速） |
+| **空中** | **完全没有** |
+
+**探针实测**（`tests/SmokeTest/flinchair.tscn`）：
+地面组 5.40 → 4.39 m/s（比值 0.81）；**空中组 5.40 → 5.40 m/s（比值 1.00）**。
+同一注入函数，唯一变量是脚在不在地上 —— 是机制漏洞，不是手感偏好。
+
+危害：中弹时跳一下就完全免减速 → **跳跃变成严格占优操作**（既躲子弹又免减速）。
+
+修法：把地面那条削减逻辑复制到空中分支（`if (flinch < 1f)` 削掉超出新上限的部分）。
+**不动** AirControl 那条加速模型 —— 二者互不相干。
+负控实测：摘掉后空中回到 1.00 → 报错 exit=1；恢复后 0.81 → 通过。
+
+### 连带教训：探针自己会竞态（"量具坏了"）
+
+第一版探针在"按跳"之后**没确认玩家真的离地**：
+- 有时还在地上 → 测的其实是地面组
+- 有时已经落地（受击窗口 0.28s，跳跃滞空过去了）→ 同样测的是地面
+
+实测证据：空中组有一次跑出"受击前 **2.43** m/s"（地面组是 5.40），
+说明那时人已经落地 —— 断言报"空中没减速"，**真因是试验没测到空中**。
+
+修法：判据必须是"**脚确实不在地上**"（`is_on_floor()`），
+且起跳后基线速度 < 4.0 就判"这一格无效"而不是判产品有罪。
+
+---
+
+## §CB 仓库根目录混进 271MB 可执行文件 + .gitignore 只排除 tools/
+
+`opencode.exe`（271 MB，用户自己复制进来的工具）出现在仓库根，
+而 `.gitignore` 当时**只排除 `tools/`** —— 根目录的 exe 一条规则都没有。
+一次 `git add -A` 就会把它提交进去：GitHub 单文件 100MB 上限直接推不上去，
+而且大文件进了历史就得 filter-repo 才能清。
+
+已加 `*.exe` / `*.dll` / `*.so` / `*.dylib` / `*.zip` / `*.7z` 规则，
+并**验证过"没有已跟踪文件被新规则误伤"**（`git ls-files | git check-ignore --stdin --no-index` 为空）。
+（用户后续说明 opencode.exe 是他自己的，不删，只是不入库。）
+
+---
+
+## §CC 对局结束后比分还能变 —— AddScore 没有 MatchOver 闸门
+
+子智能体审计 `docs/audit_demolition_gates.md` 的收获。
+`TeamDeathmatch.OnKilled` 没有 MatchOver 闸门，而它**先于** OnDeath 执行；
+`AddScore` 本身也没有闸门。
+
+危害不是"多几分"：`MatchEndEvent` 已经带着最终比分发出去了（结算横幅读它），
+之后再改 `State.Scores` 会让**画面上显示的胜负与比分互相矛盾**。
+
+修法：把闸门放在 `MatchMode.AddScore`（**唯一**的写分入口）——
+一处堵住就同时覆盖团队竞技与爆破。
+
+### 审计结论（爆破模式）
+
+`Demolition.OnDeath` **没有**同型问题 —— 不是因为守卫写得好，
+而是**爆破根本没有复活链**：`RespawnUnit` 唯一调用点在 `SpawnAllForRound`，
+它在 `OnTick` 下游。爆破真正的闸门是 `_phase` / `bomb.Planted`，不是 `MatchOver`。
+**不要**在 Demolition.OnDeath 里加 `if (MatchOver) return` 当保险（拦不到真东西，还留误导痕迹）。
+
+---
+
+## §CD 计分板的击杀/死亡列永远是 0 —— 声明了数据源却从未订阅
+
+`Scoreboard` 画了击杀/死亡两列，文档注释写着
+"击杀/死亡从哪里来：EventBus.Kill，本类自己累计" ——
+但**类里没有任何订阅**，`NoteKill(int,int)` 全仓库**零调用方**。
+`MatchRunner` 也从不喂它。
+
+这是"定义了但没接线"形态在**消费方**侧的第一例（前面几轮都在配置侧）。
+
+修法：照 KillFeed 的 `_Ready` 订阅模式补 `Subscribe()` / `_ExitTree` 反订阅，
+`OnBusKill` 调 `NoteKill`。另加 `TotalKillsRecorded` / `TotalDeathsRecorded`
+两个**标量**给无头测试读（GDScript 读不到集合，§8.7）。
+
+验收 `tests/SmokeTest/boardstats.tscn`：
+- 正：45s 内累计击杀 1 / 死亡 1，成对 → exit 0
+- 负控（摘掉 Subscribe()）：累计恒 0 → exit 1
+
+---
+
+## §CE 脚步声：两个 bug 都在"量具"里，不在功能里
+
+子智能体 a840369 跑 42 分钟卡在同一个循环里："探针测到站着不动有 57199 次脚步，
+我写的发射逻辑每帧都在发" —— 反复重新诊断，却没怀疑量具。
+主智能体接手后 10 分钟内定位：**是测试的算术错了**。
+
+### bug 1：把累计计数器每帧累加
+
+```gdscript
+while ...: total += int(ab.get("ProbeFootstepCount"))   # 每帧把"从开局到现在的总数"再加一遍
+```
+
+`ProbeFootstepCount` 是**只增不减的累计值**，不是"本帧新增"。
+每物理帧累加 = 把同一个数字加了几千次。
+实测"站着不动 60s"报 **57199** 次、"按住 W 60s"报 10671 次 —— 数字大两三个数量级，
+**且大小关系是反的**（不动比移动多）—— 这本身就是"判据坏了"的信号。
+
+修法：读末值即可（Reset 在开头）。修后同一场景是 49 / 19 / 0。
+
+### bug 2：把机器人的脚步算到玩家头上
+
+修完 bug 1 之后，"站着不动"仍报 49 次。但 D 场景（纯等待、玩家不动）却是 0。
+矛盾 → 分来源计数（AudioBus 侧按 `IsLocalUnit(e.UnitId)` 分流）：
+
+```
+A 站着不动 60s: 总数 25~57  (本地玩家 0 / 机器人 33)
+B 按住 W 60s:   总数 11     (本地玩家 9 / 机器人 35)
+```
+
+**功能一直是好的**：玩家静止时确实是 0 次。报出来的失败来自
+判据判的是**总数**，而总数里混着 9 个机器人在场上巡逻的脚步。
+
+修法：断言只看各自那一路（`ProbeFootstepLocal` / `ProbeFootstepBot`），
+并且**在场景刚结束时立刻抓值**（_measure 开头会 Reset，晚抓就是下一个场景的数）。
+
+最终：玩家静止 0 次 ✓ / 玩家移动 9 次 ✓ / 机器人 90s 内 19 次 ✓ → exit 0。
+
+### 附：还有个真的小修
+
+`ProbeFootstepReset()` 原来只清总数，不清分流计数 —— 已改为一次清三个。
+
+---
+
+## §CF MSBuild 写不了 %TEMP% + 测试脚本依赖外部 export
+
+### 1. `dotnet build` 报 MSB1025 / UnauthorizedAccessException
+
+```
+MSBUILD : error MSB1025: 运行 MSBuild 时发生内部错误。
+System.UnauthorizedAccessException: Access to the path
+  '...\AppData\Local\Temp\MSBuildTempXXXX.ame' is denied.
+```
+
+退出码 127，`.godot/mono/temp/bin/Debug/IronFlow.dll` 保持**旧的**
+→ Godot 照样跑旧 DLL（§BI）。**看不出任何编译错误，测试却按旧逻辑跑**。
+绕法：`TMP`/`TEMP` 指向项目内 `.build/tmp`（已写进 npm build 脚本）。
+
+### 2. 测试循环漏了 DOTNET_ROOT → 桌面上弹 .NET 原生对话框
+
+21:33 主智能体起的一个轮询循环（`for i in $(seq 1 10); do ... Godot --headless ...`）
+**漏了 export DOTNET_ROOT** —— 于是每次迭代都去 `C:\Program Files\dotnet`
+只找到 .NET 8.0.31，**弹原生对话框**（`--headless` 拦不住 Windows 原生弹窗），
+点掉后 hostfxr 崩溃。用户截图里的弹窗就是它。
+
+已做：
+- `package.json` 里**每个 `test:*` 都前置显式** `DOTNET_ROOT=".../tools/dotnet10"`
+- 新增 `test:all`（按实际 .tscn 列表跑全部）+ `build:verify`
+- 补了 `test:smoke / test:flinchair / test:boardstats / test:footsteps`（原来没有）
+- 用户后来把 .NET 10 合并装进 `C:\Program Files\dotnet`（保留 8.0.31），
+  所以现在不设也能跑 —— 显式前缀变成冗余但无害的保险
+
+---
+
+## 本轮验收记录（§CA–§CF）
+
+- `npm run build` → 0 错误（自带 TMP/TEMP）
+- 新增测试：`flinchair`（空中受击）、`boardstats`（计分板接线）、
+  `footsteps`（脚步声，修了量具）
+- 三个新断言都做过**负控**：椅上受击（摘掉→1.00）、计分板（摘掉订阅→0）、
+  命中盒几何（旧几何→重叠 0.11m）
+- 子智能体成果：`fix_grenade_cooldown.md`（grenade_cooldown 接上、
+  radius_damage 接上、throw_up_angle 未实现只记方案、melee_* 三键已删）、
+  `audit_demolition_gates.md`
+
+### §CG 脚步测试在 test:all 里间歇性失败 —— Engage 状态本身就是静步
+
+跑 `npm run test:all` 时 footsteps 的 D 段报"90s 纯等待没有任何机器人脚步"，
+而单独跑同一场景却过。实测那一轮：A 段机器人 40 次、B 段 0 次、D 段 0 次。
+
+根因不是接线，是**原有设计**：
+
+```csharp
+bool silent = body.IsWalking || CurrentState == BotState.Engage;
+```
+
+机器人一进入 `Engage`（交火）就被当作"静步"，不发声（这一段是 §AZ 之前
+就有的感知层契约，agent 把同一 `silent` 判据复用到了 EventBus）。
+90 秒里如果 9 个机器人都在交战，D 这一格必然是 0 —— **状态随机**，不是坏了。
+
+修法：把 D 的判据改成**三段合计**（`idleBot + moveBot + dBot > 0`），
+窗口从 90s 拉到 210s。实测通过：A 45 / B 2 / D 0 → 合计 47。
+（只看 D 一格是一条会间歇性报假的断言。）
+
+**留给下一轮的问题**：`Engage → silent` 是否合理？
+交火中的机器人对玩家也完全无声 —— 竞技上可能不该这样
+（按 §16 的"听声辨位"要求，交火时反而最需要听脚步）。
+这是**原有设计**（感知层契约），动它要一起改感知层，需要先实测再定。
