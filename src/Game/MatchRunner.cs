@@ -62,17 +62,10 @@ namespace IronFlow.Game
         /// </summary>
         private UI.HudRoot? _hud;
 
-        /// <summary>
-        /// 本地玩家的复活计时 (秒)。
-        ///
-        /// <para>为什么要在装配层管: 复活逻辑原先**只在 BotBrain 里有**
-        /// (_respawnTimer + PickSafeSpawn), 本地玩家死了就一直躺着, 既不复活也没倒计时。
-        /// UnitBody 和 PlayerController 都不持有这个计时, 所以只能由宿主补。</para>
-        /// </summary>
-        private float _localRespawnTimer;
-
-        /// <summary>本地玩家是否正在等待复活 (避免重复起计时)。</summary>
-        private bool _localAwaitingRespawn;
+        // _localRespawnTimer / _localAwaitingRespawn 已删除:
+        // 复活收敛到模式层后装配层不再计时 (倒计时数据源 =
+        // TeamDeathmatch.RespawnCountdown, 见 FeedRespawnCountdown)。
+        // 留着不删会变成"两个复活计时器并行"的温床 —— 那正是本轮收敛要消灭的东西。
 
         /// <summary>
         /// 最近一帧的 dt (秒)。
@@ -1988,15 +1981,12 @@ namespace IronFlow.Game
             _hud.SetSpread(ctrl.SpreadDeg);
             _hud.SetActiveSlot(ctrl.ActiveSlot);
 
-            // ---- 复活倒计时 + 到点自动复活 ----
-            // UnitBody / PlayerController 都**没有**复活计时 (原先只有 BotBrain 有),
-            // 所以本地玩家死了会一直躺着。这里补上: 起计时 → HUD 显示 → 到点 Respawn。
-            TickLocalRespawn(body, ctrl);
-
-            if (body.State == UnitState.Alive)
-                _hud.SetRespawnCountdown(-1f);
-            else
-                _hud.SetRespawnCountdown(Math.Max(0f, _localRespawnTimer));
+            // ---- 复活倒计时 (只喂显示, 不再计时/选点/Respawn) ----
+            // 复活收敛到模式层后, 装配层只剩"读倒计时喂 HUD"这一个职责。
+            // 原来这里是 TickLocalRespawn: 自己起计时 → 到点自己 PickSafeSpawnFor
+            // 选点 → ctrl.Respawn —— 与模式层那条链并行且选点算法不同,
+            // 而且**没有 MatchOver 闸门** (对局结束后结算画面上人还会站起来)。
+            FeedRespawnCountdown(body);
         }
 
         /// <summary>
@@ -2027,44 +2017,38 @@ namespace IronFlow.Game
         }
 
         /// <summary>
-        /// 本地玩家的死亡 → 复活推进。
+        /// 本地玩家的复活倒计时 → HUD。**不再计时、不再选点、不再 Respawn。**
         ///
-        /// <para>复活点挑"离已知敌人最远的出生点", 和 BotBrain.PickSafeSpawn 同一思路,
-        /// 但**只读我方 UnitIntel 里 Known != None 的敌人** —— 不是全图透视。</para>
+        /// <para>复活已收敛到模式层 (唯一权威 = <c>MatchMode.RespawnUnit</c>):
+        /// 死亡 → <c>TeamDeathmatch.OnDeath</c> 入队 → <c>TickRespawns</c> 到点 →
+        /// <c>RespawnUnit</c> 选点/满血/清标记/通知控制器 → 播报"已重新部署"。
+        /// 那里有 MatchOver 闸门; 本函数原来**没有**, 对局结束后 4 秒内
+        /// 本地玩家照样会在结算画面上站起来 (§BE 遗留, 探针实测复现)。</para>
         ///
-        /// <para>爆破模式下团队竞技式的自动复活不成立 (回合制), 所以
-        /// demolition 模式不起计时, 交给模式层决定。</para>
+        /// <para>本函数只保留一个职责: 从模式层读本地玩家的复活倒计时喂 HUD。
+        /// 倒计时数据源是 <c>TeamDeathmatch.RespawnCountdown(unitId)</c> ——
+        /// 之前 HUD 读的是装配层自己的 <c>_localRespawnTimer</c>,
+        /// 收敛后那个字段已删, 不改数据源就会出现"倒计时恒 0 但人躺着不动"
+        /// (和"复活坏了"现象一样, 根因却在显示层, 见核查报告风险点 2)。</para>
+        ///
+        /// <para>爆破模式没有复活队列接口 (回合制不自动复活) → 喂 -1, 不显示倒计时。</para>
         /// </summary>
-        private void TickLocalRespawn(Combat.UnitBody body, Player.PlayerController ctrl)
+        private void FeedRespawnCountdown(Combat.UnitBody body)
         {
+            if (_hud == null) return;
+
             if (body.State == UnitState.Alive)
             {
-                _localAwaitingRespawn = false;
-                _localRespawnTimer = 0f;
+                _hud.SetRespawnCountdown(-1f);
                 return;
             }
 
-            if (ModeNode is Modes.Demolition) return;    // 回合制: 不自动复活
+            if (ModeNode is Modes.Demolition) { _hud.SetRespawnCountdown(-1f); return; }
 
-            if (!_localAwaitingRespawn)
-            {
-                _localAwaitingRespawn = true;
-                _localRespawnTimer = GameConfig.Current?.Player.RespawnDelayTeam ?? 3f;
-            }
-
-            _localRespawnTimer -= _lastDelta;
-            if (_localRespawnTimer > 0f) return;
-
-            Vector3 pos = PickSafeSpawnFor(body.Team);
-            float yaw = FaceTowardMapCenter(pos);
-            ctrl.Respawn(pos, yaw);          // PlayerController.Respawn 会重置武器/减速/目标物状态
-
-            var intel = body.Intel;
-            if (intel != null) intel.DiedAt = -1f;
-
-            _localAwaitingRespawn = false;
-            _localRespawnTimer = 0f;
-            GD.Print($"[Match] 本地玩家复生于 {pos}");
+            if (ModeNode is Modes.TeamDeathmatch tdm)
+                _hud.SetRespawnCountdown(Math.Max(0f, tdm.RespawnCountdown(body.UnitId)));
+            else
+                _hud.SetRespawnCountdown(-1f);   // 没有复活队列概念的模式: 不显示
         }
 
         /// <summary>
@@ -2168,18 +2152,10 @@ namespace IronFlow.Game
             return cands[0].Pos;
         }
 
+        // FaceTowardMapCenter 已删除: 它唯一的调用方是 TickLocalRespawn (装配层复活),
+        // 那条链收敛到模式层后无人再用。模式层复活朝向用 MatchMode.YawTowardMapCenter。
+
         /// <summary>朝地图中心看 (复活后默认面向战场)。</summary>
-        private float FaceTowardMapCenter(Vector3 from)
-        {
-            if (Map == null) return 0f;
-            Vector2 c = Map.Bounds.GetCenter();
-            Vector3 target = MapData.TopDownToWorld(c.X, c.Y, from.Y);
-            Vector3 d = target - from;
-            d.Y = 0f;
-            if (d.LengthSquared() < 1e-6f) return 0f;
-            // Godot: Yaw=0 朝世界 -Z? 本项目约定 Yaw=0 → 世界 +X, 所以用 Atan2(Z, X)
-            return MathF.Atan2(d.Z, d.X);
-        }
 
         /// <summary>按 Team 枚举值取下标读比分 (Scores 是 int[2], Red=1 / Blue=2)。</summary>
         /// <summary>

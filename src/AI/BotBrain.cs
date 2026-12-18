@@ -168,7 +168,6 @@ namespace IronFlow.AI
         // 移动参数 (对齐 config 的 player: 段)
         private float _speedRun = 5.4f;
         private float _speedWalk = 3.1f;
-        private float _respawnDelay = 3.0f;
 
         // ------------------------------------------------------------------
         // 运行时状态
@@ -180,7 +179,6 @@ namespace IronFlow.AI
         private int _shotsInBurst;
         private float _strafeTimer;
         private float _strafeDir;            // -1..1
-        private float _respawnTimer;
         private float _objectiveProgress;
         private bool _planting;
         private float _repositionTimer;
@@ -301,7 +299,9 @@ namespace IronFlow.AI
             {
                 _speedRun = Num(player, "speed_run", _speedRun);
                 _speedWalk = Num(player, "speed_walk", _speedWalk);
-                _respawnDelay = Num(player, "respawn_delay_team", _respawnDelay);
+                // respawn_delay_team 不再在这里读 —— 复活延迟的唯一来源是
+                // 模式层的 match.tdm_respawn_delay (复活已收敛到模式层)。
+                // 留着不读也不会怎样, 但"读了没人用"就是 §BD 那种死字段的温床。
             }
         }
 
@@ -332,7 +332,6 @@ namespace IronFlow.AI
             _burstTimer = 0f;
             _reactionTimer = 0f;
             _repositionTimer = 0f;
-            _respawnTimer = 0f;
             _guardHoldTimer = 0f;
             _thinkTimer = 0f;
             _strafeTimer = 0f;
@@ -471,80 +470,6 @@ namespace IronFlow.AI
             // 爆破模式"回合内不复活"也是同一处表达: Demolition 根本不入队,
             // 不需要 ModeId == "demolition" 这种类型硬编码。
         }
-
-        /// <summary>
-        /// 挑一个"离已知敌人最远"的出生点。
-        /// <para>注意: 这里读的"已知敌人"来自 <see cref="BotPerception.Memory"/> (私有记忆) 与
-        /// 我方 UnitIntel, **不是**全图透视 —— 机器人只知道它自己感知到的东西。</para>
-        /// </summary>
-        private Vector3 PickSafeSpawn()
-        {
-            var map = Map;
-            var body = Body;
-            if (map == null || body == null) return body != null ? body.GlobalPosition : Vector3.Zero;
-
-            var spawns = map.SpawnPoints(body.Team);
-            if (spawns == null || spawns.Count == 0)
-                return MapData.TopDownToWorld(map.Bounds.GetCenter().X, map.Bounds.GetCenter().Y, 0f);
-
-            // 收集威胁点 (私有记忆里最近被感知到的敌人位置)
-            var threats = new List<Vector2>();
-            if (Perception != null)
-            {
-                foreach (var m in Perception.Memory)
-                {
-                    if (m.Team == Team.None || m.Team == body.Team) continue;
-                    if (!m.IsFresh(12f)) continue;
-                    threats.Add(MapData.WorldToTopDown(m.LastPos));
-                }
-            }
-
-            Vector2 best = spawns[0];
-            float bestScore = float.NegativeInfinity;
-            foreach (var s in spawns)
-            {
-                float score = 0f;
-                if (threats.Count == 0)
-                {
-                    // 没有威胁情报 -> 随便挑一个 (用确定性哈希保证每次不一样但不随机抖动)
-                    score = BotPerceptionHash(s);
-                }
-                else
-                {
-                    float nearest = float.MaxValue;
-                    foreach (var t in threats)
-                    {
-                        float d = s.DistanceTo(t);
-                        if (d < nearest) nearest = d;
-                    }
-                    score = nearest + BotPerceptionHash(s) * 0.5f;   // 小随机量避免 everyone 挤同一点
-                }
-                if (score <= bestScore) continue;
-                bestScore = score;
-                best = s;
-            }
-            return MapData.TopDownToWorld(best.X, best.Y, 0f);
-        }
-
-        private static float BotPerceptionHash(Vector2 v)
-        {
-            int seed = (int)(v.X * 37f) * 7919 + (int)(v.Y * 37f);
-            uint x = (uint)seed;
-            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-            return (x % 1000u) / 1000f;
-        }
-
-        private float FaceTowardMapCenter(Vector3 pos)
-        {
-            var map = Map;
-            if (map == null) return 0f;
-            Vector2 c = map.Bounds.GetCenter();
-            Vector2 to = c - MapData.WorldToTopDown(pos);
-            if (to.LengthSquared() < 1e-4f) return 0f;
-            // 俯视 (x,y) -> 世界 (x, -z): yaw = atan2(-dy, dx)
-            return MathF.Atan2(-to.Y, to.X);
-        }
-
         // ------------------------------------------------------------------
         // 角色分配
         // ------------------------------------------------------------------

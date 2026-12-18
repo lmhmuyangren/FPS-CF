@@ -5348,3 +5348,60 @@ session.Bus.Publish(new Game.BombExplodedEvent
 
 > **`AudioBus.cs` 头部注释"没有任何模块发布 WeaponFired/Hit/Kill/Footstep"已过时** ——
 > 四个都有发布方了。过时注释会把下一个审计的人带偏（§8.32 同型）。
+
+---
+
+## §BN 补验证上一轮欠下的三处改动（2026-12-18）
+
+上一轮的改动**没跑成测试** —— 被并发探针的编译错误挡住（§BL）。
+这一轮 build 干净了，补上。
+
+### 键位改走 InputMap（§BK）
+
+探针实测**两条注入路径**：
+
+| 注入方式 | 结果 |
+|---|---|
+| 只设 `PhysicalKeycode`（与 `project.godot` 映射一致）| **IsOpen=True** ✓ |
+| 只设 `Keycode` | IsOpen=False |
+
+第二行**不是 bug** —— 映射里存的就是 `physical_keycode: 77`，
+而 Godot 的 `IsActionJustPressedByEvent` 按映射比对，所以只设
+`Keycode` 不匹配是**正确行为**。真实键盘按下时两个字段都会填，所以玩家两条都覆盖。
+
+### 手雷爆炸音（§BM）
+
+```
+[GrenVerify] 投掷物 Def = 已设
+[GrenVerify] 手雷引爆后: BombExploded 事件数 = 1
+[GrenVerify] ✓ 事件已发出 (位置 (0, -0.008, 0)) —— 音频侧能出声了
+```
+
+反射调 private `Detonate()`，订阅 `Bus.BombExploded` 计数。
+**0 → 1**，音频链接通。
+
+### 另一个智能体把我写的 API 名改对了
+
+我写的是 `InputMap.ActionJustPressed("toggle_map")` 与
+`InputMap.EventIsAction(ek, "reload", false)`。
+并发那个智能体把 HudRoot 那处改成了 `Input.IsActionJustPressedByEvent`。
+
+**两个都是真 API** —— grep `GodotSharp.xml` 确认：
+
+```
+M:Godot.Input.IsActionJustPressedByEvent
+M:Godot.InputMap.EventIsAction
+```
+
+而我上一轮**猜错的那个**（`ActionMatchesEvent`）确实不存在。
+`EventIsAction` 的真实签名是 `(InputEvent, StringName, bool)` ——
+**事件在前、动作名在后**，写反了编译器会报 CS1503。
+
+> **同一个坑踩第二次之后，价值在于它变成了肌肉记忆：**
+> 写任何 Godot API 名之前先 grep
+> `tools/godot/GodotSharp/Api/Debug/GodotSharp.xml`。
+> 本轮两个智能体都靠这一条避开了错名字。
+
+### 全套测试
+
+12 个入口全通过，`play` 17 项断言全过。
