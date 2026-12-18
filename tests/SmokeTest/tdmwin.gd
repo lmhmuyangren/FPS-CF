@@ -154,6 +154,45 @@ func _ready() -> void:
 	      "—— 单局比分是随机量 (正常分布 0~6), 不作为判据; " +
 	      "弹道正确性由探针直接量弹道起点 (§AS)")
 
+	# ------------------------------------------------------------------
+	#  4. **弹道起点必须在射手身上** (§AX: 这条才是真判据)
+	#
+	#  上一条用比分, 抓获率不行 (好 0~6 / 坏 0~2, 分布重叠)。
+	#  这一条改用 TrajectoryProbe 的**几何量**: 每个机器人真实开火的
+	#  射线起点, 与它开火那一刻的眼睛位置比。
+	#
+	#  实测抓获率: 坏代码 2/2 全抓 (9/9 个机器人, 最坏偏差 52.8m / 53.7m);
+	#  好代码 3/3 全过 (偏差 0.00m)。
+	#  这达到了 §AW 定的标准 (好 >=10 次全过、坏 >=5 次全抓) 的量级 ——
+	#  因为它是**确定性量**, 不需要靠采样次数堆置信度。
+	#
+	#  判据: 探针报的 BotsWithBadOrigin 必须为 0。
+	#  注意"没量到"不算通过 —— 那要单独报 (TrajectoryProbe 内部已处理:
+	#  measured == 0 时打"未验证", 且不会打 0 偏差)。
+	# ------------------------------------------------------------------
+	var trajHost: Node = get_tree().root.find_child("Match", true, false)
+	var traj: Node = null
+	if trajHost != null:
+		traj = trajHost.get_node_or_null("TrajectoryProbe")
+	if traj == null:
+		_failures += 1
+		push_error("[TDMWin] 找不到 TrajectoryProbe —— 弹道自检没接上")
+	else:
+		var bad: int = int(traj.get("BotsWithBadOrigin"))
+		var checkedN: int = int(traj.get("BotsChecked"))
+		if bad < 0:
+			# -1 = 探针还没跑完。不是通过, 是"没数据"。
+			push_error("[TDMWin] TrajectoryProbe 还没跑出结果 —— 弹道未验证")
+			_failures += 1
+		elif bad > 0:
+			_failures += 1
+			push_error("[TDMWin] **弹道起点不在射手身上**: " + str(bad) + "/" + str(checkedN) +
+			           " 个机器人偏差超限 (最坏 " + str(snappedf(float(traj.get("WorstOriginOffsetM")), 0.1)) +
+			           "m) —— 子弹从敌人身上出发, 打不中人 (§AS)")
+		else:
+			print("[TDMWin] ✓ 弹道起点正确: ", checkedN, " 个机器人全部在自身 (最大偏差 ",
+			      snappedf(float(traj.get("WorstOriginOffsetM")), 0.01), "m)")
+
 	if _failures > 0:
 		push_error("[TDMWin] 失败 %d 项" % _failures)
 	else:

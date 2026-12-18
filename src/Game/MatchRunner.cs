@@ -46,6 +46,9 @@ namespace IronFlow.Game
         /// <summary>地图侧常驻自检 (防透视 / 数据同源 / 图例 / 视线降级)。</summary>
         private MapUI.WallHackProbe? _whProbe;
 
+        /// <summary>弹道起点自检 (§AS / §AW)。</summary>
+        private TrajectoryProbe? _trajProbe;
+
         /// <summary>做过降级计数器自测的机器人数。应等于 _bots.Count。</summary>
         private int _degradedSelfTested;
 
@@ -238,6 +241,19 @@ namespace IronFlow.Game
             };
             _whProbe = whProbe;
             AddChild(whProbe);
+
+            // 弹道起点自检 (常驻): 每个机器人的真实开火起点必须在它自己身上。
+            //
+            // 【为什么要单独一条自检, 而不是看比分】§AW 的教训:
+            // 曾经用"单局比分合计"当判据, 结果好代码分布 0~6、坏代码 0~2,
+            // 两个分布完全重叠 —— 拿随机量判确定性事实, 阈值怎么调都是赌博。
+            // 而"开火起点离射手多远"是**几何量**, 与运气无关。
+            //
+            // §AS 那个 bug (起点被放在敌人身上) 就是这么抓到的。
+            var trajProbe = new TrajectoryProbe { Name = "TrajectoryProbe" };
+            _trajProbe = trajProbe;
+            trajProbe.Attach(session?.Bus);
+            AddChild(trajProbe);
 
             // 降级计数器自测: 逼每个机器人走一次降级判定, 确认探针**读得到**这个计数。
             //
@@ -1350,6 +1366,12 @@ namespace IronFlow.Game
             brain.Spawn(brain.Role, body.GlobalPosition);
 
             _bots.Add(brain);
+
+            // 把机器人挂进 "bots" 组, 供自检探针枚举。
+            //
+            // 为什么需要这个组: 探针要知道"哪些单位是机器人", 而 "units" 组里
+            // 混着本地玩家。没有专门的组, 探针只能靠猜类型或者遍历全树。
+            body.AddToGroup("bots");
         }
 
         /// <summary>当前模式 id, 供 BotBrain 区分攻防意图。</summary>
