@@ -358,6 +358,8 @@ npm run play
 | 6 | **坡道网格是空的** | 3 个坡道全部不可见 | 已修 |
 | 7 | **拿刀时 HUD 显示"30/120"弹药** | 纯噪声，还会喊"按 R 装填" | 已修 |
 | 8 | **按 R 换弹被静默丢掉** | 短按无反应 | 已修 |
+| 9 | **蓝队凭空多 4 个人** | 团队竞技 0:7 单方面碾压 | 已修 |
+| 10 | **机器人打空弹匣后永不换弹** | 打光一梭子就停火 | 已修（`CanFireNow` 契约不符）|
 
 完整分析见 [`docs/ISSUES_LOG.md`](docs/ISSUES_LOG.md)，
 长期规则见 [`docs/PROJECT_MEMORY.md`](docs/PROJECT_MEMORY.md)。
@@ -368,3 +370,20 @@ npm run play
 - 爆破模式：进攻方走到包点 → 下包 → 引信 → 起爆 → 计分 → 换回合；
   **防守方也会来拆包了**（所以现在防守方经常赢，数值待调）
 - 两张地图均可进入，机器人会巡逻/交火/下包/拆包
+
+**新增测试入口**（共 12 个，全部实跑通过）：
+
+```
+npm run smoke          端到端装配 + 自检探针
+npm run test:play      15 项真实操作断言
+npm run test:map2      第二张地图
+npm run test:mode2     爆破模式装配
+npm run test:bomb      爆破阶段推进 + C4 + 机器人下包/拆包
+npm run test:tdmwin    团队竞技完整对局 + 两队人数相等
+npm run test:playerhit 玩家会受伤 + HUD 血量同步   ← 本轮新增
+npm run test:pausegate 暂停闸门
+npm run test:netmode   网络回环握手
+npm run test:weapons   四个武器槽位
+npm run test:feedback  战斗反馈链路
+npm run check:spread   散布净增益校验
+```
