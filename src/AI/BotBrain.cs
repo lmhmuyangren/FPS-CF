@@ -453,44 +453,23 @@ namespace IronFlow.AI
             ClearObjectiveTravel();
             Navigator?.ClearGoal();
 
-            // respawn_delay_bomb = -1 表示本回合不再复活 —— 那种模式下宿主不会把机器人放回来,
-            // 这里只需要保持 Dead 状态即可。
-            float delay = ModeId == "demolition" ? -1f : _respawnDelay;
-            if (delay < 0f) return;
-
-            // 【必须把 delay 写进 _respawnTimer, 否则"复活等待"永久失效】
+            // 【复活已收敛到模式层, 机器人不再自己复活】
             //
-            // 原来这里算出了 delay 却**从来不用** —— _respawnTimer 全仓库只有
-            // 两处赋值, 都是 `= 0f` (Spawn 里、复活完成后)。字段默认也是 0。
-            // 于是下面那个
-            //     _respawnTimer -= dt;  if (_respawnTimer > 0f) return;
-            // 永远不 return ⇒ **机器人死掉下一帧就站起来**。
+            // 原来这里有一条完整的自持复活链: _respawnTimer 计时 →
+            // PickSafeSpawn 选点 → Body.Respawn → Spawn。
+            // 它是三套并行复活链之一 (另外两套: MatchMode.TickRespawns 与
+            // MatchRunner.TickLocalRespawn), 各有一份**不同的**选点算法,
+            // 且这条链**没有 MatchOver 闸门** —— 对局结束后结算画面上
+            // 机器人照样死、照样站起来。
             //
-            // _respawnDelay 老老实实从配置读进来了 (respawn_delay_team),
-            // 却没人用它起计时 —— 与 §BD (NoteDamage) / §AY (deploy_time) 同一形态:
-            // 参数读得到、算得出, 就是没接到该接的地方。
+            // 现在"死了多久站起来"由模式层的复活队列统一决定
+            // (TeamDeathmatch.TickRespawns → MatchMode.RespawnUnit, 延迟取
+            //  match.tdm_respawn_delay, 有 MatchOver 闸门, 选点是硬淘汰版)。
+            // 机器人只需要保持 Dead 状态, 等模式层把 Body.Respawn 调了,
+            // 下一帧 _Process 走 Alive 分支时 Think 会把状态切回巡逻。
             //
-            // 【为什么要在"计时器已经 <= 0"时才起】
-            // 这个函数每帧都被调。无条件 `_respawnTimer = delay` 会让它
-            // **每帧重置**, 于是永远等不到点 —— 那是另一个 bug (只是方向相反)。
-            // 所以判据是"还没起过计时" (= 0) 才起。
-            if (_respawnTimer <= 0f)
-            {
-                _respawnTimer = delay;
-                if (DebugLog) GD.Print($"[BotBrain] #{Body.UnitId} 开始 {delay:0.0}s 复活等待");
-            }
-
-            _respawnTimer -= dt;
-            if (_respawnTimer > 0f) return;
-
-            // 到点了: 挑一个离已知敌人最远的出生点
-            Vector3 pos = PickSafeSpawn();
-            float yaw = FaceTowardMapCenter(pos);
-            Body!.Respawn(pos, yaw);
-
-            _respawnTimer = 0f;
-            Spawn(Role, pos);
-            if (DebugLog) GD.Print($"[BotBrain] {Body.UnitId} 复生于 {pos}");
+            // 爆破模式"回合内不复活"也是同一处表达: Demolition 根本不入队,
+            // 不需要 ModeId == "demolition" 这种类型硬编码。
         }
 
         /// <summary>

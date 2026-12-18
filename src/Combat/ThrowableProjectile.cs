@@ -186,6 +186,28 @@ namespace IronFlow.Combat
 
             Exploded?.Invoke(this);
 
+            // 【手雷爆炸必须发总线事件, 否则**完全无声** (§BM)】
+            //
+            // 原来只发了 C# 事件 `Exploded` (节点级), 而它**全仓库零订阅方** ——
+            // 注释写着"给模式/音效/AI 感知用", 但音效侧从来没接。
+            //
+            // 对比 C4: `Demolition.cs:1162` 会 Publish `BombExplodedEvent`,
+            // 而 `AudioBus` 订阅了它 (`OnBombExploded` 播 Explosion + DebrisTail)。
+            // 于是同一个游戏里: **C4 爆炸有声, 手雷爆炸一片死寂**。
+            //
+            // 复用 BombExplodedEvent 是安全的: 那个处理函数只用 `Position`,
+            // `SiteId` / `KilledCount` 它压根不读 —— 所以手雷传空 SiteId 不影响。
+            var session = Game.GameSession.Instance;
+            if (session != null)
+            {
+                session.Bus.Publish(new Game.BombExplodedEvent
+                {
+                    SiteId = "",              // 手雷没有包点概念; 音频侧不读这个字段
+                    Position = pos,
+                    KilledCount = 0,
+                });
+            }
+
             if (def != null && def.ClassId == "smoke")
                 SpawnSmoke(pos, def);
             else

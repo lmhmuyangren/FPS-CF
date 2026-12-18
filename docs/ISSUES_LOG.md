@@ -5198,3 +5198,153 @@ if (_respawnTimer <= 0f)          // ← 这个判断是必需的
 > **搜标识符 ≠ 搜行为，也 ≠ 搜配置消费方。**
 > 同一个配置键可以用标识符读，也可以用字面量读。
 > 数"有几个消费方"时必须两种都 grep。
+
+---
+
+## §BK 两处硬编码键位绕过了 InputMap（2026-12-18）
+
+`project.godot` 里定义了 `toggle_map` / `reload` 等动作映射，
+而代码里有两处**直接查键码**，把映射架空了。
+
+### 两处
+
+```csharp
+// HudRoot._UnhandledInput
+if (... k.Keycode == Key.M) { _mapExpanded = !_mapExpanded; ... }
+
+// PlayerController._Input
+else if (... (ek.Keycode == Key.R || ek.PhysicalKeycode == Key.R) ...)
+```
+
+**问题 1**：绕过映射 —— 玩家改键位，这两个功能不跟着变。
+
+**问题 2（更隐蔽）**：`HudRoot` 查的是 `k.Keycode`，
+而 `project.godot` 的映射里存的是 `physical_keycode`。
+探针实测：
+
+```
+[KeyProbe] 收到按键: Key=None Physical=M
+[KeyProbe]   动作里存的: Keycode=None PhysicalKeycode=M
+```
+
+**这两个字段不一定都有值。** 真实键盘按下时 Godot 两个都填，
+但注入事件只填你设的那个 —— 所以 `HudRoot` 那处在测试环境下**从不触发**，
+而"真实键盘能用"掩盖了它。
+
+### 修法
+
+```csharp
+if (@event is InputEventKey && InputMap.ActionJustPressed("toggle_map"))
+else if (... && InputMap.EventIsAction("reload", ek) && ...)
+```
+
+键位以映射为准，且 Godot 内部会同时比对两个字段。
+
+### 又踩了一次"凭印象写 Godot API 名"
+
+我第一版写的是 `InputMap.ActionMatchesEvent("reload", ek)` ——
+**这个 API 不存在**。grep `tools/godot/GodotSharp/Api/Debug/GodotSharp.xml`
+查不到，真名是 `EventIsAction`。
+
+这与 §AY 记的是同一类错（那次是 `RenderingServer.set_directional_shadow_quality`）。
+
+> **Godot API 名一律 grep XML 确认，不要凭印象写。**
+> XML 就在项目里，一条 grep 一秒钟。
+> 写错的代价不对称：编译不过你会立刻发现，
+> 而**字符串形式的方法名编译器不拦，运行时静默什么都不做**。
+
+### 教训
+
+> **"真实键盘下能用"会掩盖键位判断写错。**
+> `Keycode` 与 `PhysicalKeycode` 在真实按键里恰好都有值，
+> 于是查错一个字段也能工作 —— 直到有人改键位、或有人写测试注入事件。
+>
+> 判据要看**"这个功能走的是不是唯一的键位来源"**，
+> 不是"按下去有没有反应"。
+
+---
+
+## §BL 并发写作时，别人的半成品探针会让全仓库编译不过（2026-12-18）
+
+本轮实况：我在改 `HudRoot` / `PlayerController` 的键位判断，
+而 `build` 一直报 4 个 `error CS` —— **全部来自另一个子智能体
+正在写的 `src/ProbeRS/RSProbe.cs`**（`SceneTree.SignalName.Timeout` 拼错）。
+
+按 §BI 的规矩，**build 失败之后的测试结果无效**（Godot 跑旧 DLL），
+所以我不能跑测试，只能等。
+
+### 正确的应对顺序
+
+1. **先确认错误是不是自己的**：
+   `build 2>&1 | grep "error CS" | cut -d'(' -f1 | sort -u` ——
+   列**出错文件名**。本轮结果是 `ProbeRS/RSProbe.cs`，不是我的文件。
+2. **不要为了"让 build 过"去删别人的文件** —— 那会抹掉别人的工作
+   （§BI 附带教训已经踩过一次 `git checkout`）。
+3. **也不要排除那个文件继续编译** —— 排除之后你的验证就不是
+   "真实构建"，结论同样不可靠。
+4. **等**。或者把自己的改动先提交（源码改动本身不依赖别人编译过）。
+
+> **"编译不过"不一定是你的错，但"没验证"一定是你的责任。**
+> 分清这两件事的方法就是**列出出错文件名** ——
+> 一条 `cut -d'(' -f1 | sort -u` 就能看清是不是自己的锅。
+
+---
+
+## §BM 手雷爆炸完全无声 —— C4 有声，手雷死寂（2026-12-18）
+
+音频审查报告 + **我自己核实成立**。
+
+### 根因
+
+`ThrowableProjectile.Detonate` 只发**节点级** C# 事件：
+
+```csharp
+public event System.Action<ThrowableProjectile>? Exploded;
+...
+Exploded?.Invoke(this);      // ← 全仓库零订阅方
+```
+
+注释写着"给模式/音效/AI 感知用"，而音效侧**从来没接**。
+
+### 对比 C4：它是有声的
+
+`Demolition.cs:1162` 会 `Bus.Publish(new BombExplodedEvent {...})`，
+而 `AudioBus` 订阅了它 —— `OnBombExploded` 播 `Explosion` + `DebrisTail`。
+
+于是同一个游戏里：**C4 爆炸轰然作响，手雷爆炸一片死寂。**
+这是"同一类动作在不同情况下反馈不一致"的典型。
+
+### 修法：复用现成的事件
+
+```csharp
+session.Bus.Publish(new Game.BombExplodedEvent
+{
+    SiteId = "",              // 手雷没有包点概念
+    Position = pos,
+    KilledCount = 0,
+});
+```
+
+**复用是安全的** —— 核过 `OnBombExploded` 的实现：它**只用 `Position`**，
+`SiteId` 与 `KilledCount` 它压根不读。所以手雷传空 SiteId 不影响。
+
+> **接一条断链之前，先读消费方到底用了哪些字段。**
+> 事件名听起来通用（`BombExplodedEvent`）不代表它的字段就是通用的。
+> 这次刚好只用 Position，所以能复用；
+> 如果它读了 `SiteId` 去查包点，复用就会引入新问题。
+
+### 音频审查还查出（本轮未修，记录在案）
+
+| 应有反馈 | 状态 |
+|---|---|
+| 手雷爆炸 | **本轮修了** |
+| 对局结束音 | `MatchEndEvent` 只有 HUD 订阅，音频侧没接 |
+| C4 引信 40 秒 | 注释说"循环蜂鸣属于模式模块"，而模式模块没有 |
+| 敌人脚步 | `src/AI` 无任何 `FootstepEvent` 发布 —— 听得见枪声听不见脚步 |
+| 换弹声 | `AudioSynth.ReloadClick` 写好了，**零调用方** |
+| 近战挥击 / 投掷起手 / 烟雾起烟 | 全无声 |
+
+`weapons.yaml` 的 10 个 `sound_set` 里**只有 2 个在可达场景里真的响过**。
+
+> **`AudioBus.cs` 头部注释"没有任何模块发布 WeaponFired/Hit/Kill/Footstep"已过时** ——
+> 四个都有发布方了。过时注释会把下一个审计的人带偏（§8.32 同型）。

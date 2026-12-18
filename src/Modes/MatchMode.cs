@@ -697,11 +697,27 @@ namespace IronFlow.Modes
         //  出生点选择
         // ==================================================================
 
+        /// <summary>两个出生点的最小间距 (米)。与 MatchRunner.MinSpawnSpacing 同值,
+        /// 两处必须一起改 —— 这里管复活选点, 那里管首次出生选点。</summary>
+        protected const float MinSpawnSpacing = 1.2f;
+
         /// <summary>
-        /// 给某队挑一个复活点: **距已知敌人最远**的那个。
-        /// <para>敌人位置从 <see cref="State"/> 的 intel 读 (与雷达同源), 只统计存活单位。
-        /// 这里不做"该敌人是否被我方发现"的过滤 —— 出生点选择不是绘制行为,
-        /// 用它挑点不会给玩家任何屏幕上的敌情信息, 但能显著减少"出生即被架"。</para>
+        /// 给某队挑一个复活点。
+        ///
+        /// <para><b>策略: 硬淘汰 + 确定性递进</b> (移植自 MatchRunner.PickSafeSpawnFor,
+        /// 那段注释是踩坑记录, 别再退回打分法):</para>
+        /// <para>第一版只避开"已知敌人", 完全不管友军 → 所有单位挤在同一点,
+        /// 14 个角色重叠, 物理引擎互相挤压, 玩家动不了也开不了枪。</para>
+        /// <para>第二版加了占用感知但用"打分"方式 (离敌人距离 + 占用距离×0.01)。
+        /// 结果仍然重叠 —— 出生点之间只隔 2~3 米, 权重 0.01 让占用距离几乎不影响排名。</para>
+        /// <para><b>第三版 (当前): 硬淘汰。</b>
+        /// 把所有候选点按"到最近已占用位置的距离"降序排, 从最空的那个开始挑;
+        /// 挑完后立刻把它记为已占用, 下一个单位自然挑到次空的。
+        /// 这样**同队第 N 个单位一定和第 1..N-1 个不重叠**, 与打分数值无关。</para>
+        ///
+        /// <para>已占用 = 所有存活单位 (**不分敌友** —— 挤在一起对谁都糟) 加上
+        /// 本轮已经挑过的 <c>avoidNear</c> 链。
+        /// 敌人判据仍只统计存活单位, 不做"是否被我方发现"过滤 (出生点选择不是绘制行为)。</para>
         /// </summary>
         protected Vector3 ChooseSpawn(Team team, Vector3? avoidNear = null)
         {
@@ -726,27 +742,57 @@ namespace IronFlow.Modes
             if (points.Count == 1)
                 return GroundToWorld(points[0]);
 
-            float bestScore = float.NegativeInfinity;
-            Vector2 best = points[0];
+            // ---- 已占用位置: 所有存活单位, 不分敌友 ----
+            var occupied = new List<Vector3>();
+            foreach (var u in Units)
+            {
+                if (u == null || u.State != UnitState.Alive) continue;
+                occupied.Add(u.GlobalPosition);
+            }
+            // 同队错开链: 上一轮同队用掉的点也算占用 (硬淘汰版的 avoidNear)
+            if (avoidNear.HasValue) occupied.Add(avoidNear.Value);
 
+            // ---- 候选点: 逐个算"到最近占用位置的距离"与"到最近敌人的距离" ----
+            var cands = new List<(Vector2 TopDown, float EmptyScore, float EnemyDist)>();
             foreach (var p in points)
             {
-                float nearest = NearestEnemyDistanceTopDown(team, p);
-                // 离敌人越远越好; 再用"离地图中心适中"做次级偏好, 避免大家都挤在角落
-                float centerBias = -TopDownDistance(p, map.Bounds.GetCenter()) * 0.05f;
-                float score = nearest * 1f + centerBias;
+                Vector3 cand = GroundToWorld(p);
 
-                if (avoidNear.HasValue)
+                float nearestOccupied = float.MaxValue;
+                foreach (var o in occupied)
                 {
-                    // 同一队同时复活多点时, 互相拉开一点距离, 避免叠在一起
-                    float d = TopDownDistance(p, MapData.WorldToTopDown(avoidNear.Value));
-                    if (d < 3f) score -= (3f - d) * 4f;
+                    float d = cand.DistanceTo(o);
+                    if (d < nearestOccupied) nearestOccupied = d;
                 }
 
-                if (score > bestScore) { bestScore = score; best = p; }
+                float nearestEnemy = NearestEnemyDistanceTopDown(team, p);
+
+                // EmptyScore: 越大越空。被占住的点会得到一个很小的值, 自然排到最后。
+                float emptyScore = nearestOccupied == float.MaxValue
+                    ? 1000f
+                    : nearestOccupied;
+
+                cands.Add((p, emptyScore, nearestEnemy));
             }
 
-            return GroundToWorld(best);
+            if (cands.Count == 0) return fallback;
+
+            // 排序: 先按"够空" (达到最小间距的都算够空, 它们之间再比离敌人远近),
+            //       不够空的排后面。这样既保证不重叠, 又尽量远离敌人。
+            cands.Sort((a, b) =>
+            {
+                bool aFree = a.EmptyScore >= MinSpawnSpacing;
+                bool bFree = b.EmptyScore >= MinSpawnSpacing;
+
+                if (aFree != bFree) return aFree ? -1 : 1;      // 空的优先
+
+                if (aFree && bFree)
+                    return b.EnemyDist.CompareTo(a.EnemyDist);   // 都空 → 离敌人远的优先
+
+                return b.EmptyScore.CompareTo(a.EmptyScore);     // 都挤 → 相对更空的优先
+            });
+
+            return GroundToWorld(cands[0].TopDown);
         }
 
         /// <summary>该俯视点到最近存活敌人的距离 (米)。无敌人时返回一个很大的数。</summary>

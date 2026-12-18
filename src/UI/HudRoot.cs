@@ -504,7 +504,22 @@ namespace IronFlow.UI
         /// <summary>按 M 切换战术大地图 (project.godot 的 toggle_map)。</summary>
         public override void _UnhandledInput(InputEvent @event)
         {
-            if (@event is InputEventKey k && k.Pressed && !k.Echo && k.Keycode == Key.M)
+            // 【用 InputMap 的动作匹配, 不要硬编码 Key.M (§BK)】
+            //
+            // 原来写的是 `k.Keycode == Key.M` —— 两个问题:
+            //
+            // 1. **绕过了 project.godot 的 toggle_map 映射**。那个动作早就定义了
+            //    (physical_keycode: 77), 硬编码键码等于把它架空: 玩家改了键位
+            //    这个功能不跟着变。
+            // 2. **查的是 keycode, 而映射里存的是 physical_keycode** ——
+            //    探针实测: 注入的事件里 `Keycode=None, PhysicalKeycode=M`。
+            //    也就是说这两个字段**不一定都有值**, 查错一个就整条失效。
+            //
+            // 走 Input.IsActionJustPressedByEvent 两个问题都没有:
+            // 键位以映射为准, 且 Godot 内部会同时比对 keycode 与 physical_keycode。
+            // (GodotSharp 里没有 InputMap.ActionJustPressed —— 查 API 名请用
+            //  tools/godot/GodotSharp/Api/Debug/GodotSharp.xml, 别凭印象写 (§AY)。)
+            if (@event is InputEventKey && Input.IsActionJustPressedByEvent("toggle_map", @event))
             {
                 _mapExpanded = !_mapExpanded;
                 ApplyMapVisibility();

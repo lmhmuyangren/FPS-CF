@@ -431,8 +431,20 @@ namespace IronFlow.Player
             // 换弹锁存: 见 HandleWeaponInput 里的说明。
             // 这里置位, 由物理帧消费并清除 —— 保证"按过一次 R"一定会被处理一次,
             // 不会因为边沿没被采到而静默丢掉。
+            //
+            // 【键位判断走 InputMap 动作, 不硬编码 Key.R (§BK)】
+            // 原来查的是 `ek.Keycode == Key.R || ek.PhysicalKeycode == Key.R` ——
+            // 两个字段都查所以**不会漏键**, 但它**绕过了 project.godot 的 reload 映射**:
+            // 玩家改了键位这里不跟着变。改成问动作, 行为等价而键位以映射为准。
+            //
+            // 用 InputMap.EventIsAction (GodotSharp 里**真有**的那个)。
+            // 我一开始写的是 ActionMatchesEvent —— 那个 API **不存在**
+            // (grep tools/godot/GodotSharp/Api/Debug/GodotSharp.xml 查不到)。
+            // 这正是 §AY 记的坑: 凭印象写 Godot API 名, 编译器不拦, 运行时静默失效。
+            // 注意参数顺序: 真实签名是 EventIsAction(InputEvent, StringName, bool),
+            // 事件在前、动作名在后 (写反了编译器会报 CS1503)。
             else if (@event is InputEventKey ek && ek.Pressed && !ek.IsEcho()
-                     && (ek.Keycode == Key.R || ek.PhysicalKeycode == Key.R)
+                     && InputMap.EventIsAction(ek, "reload", false)
                      && Body != null && Body.IsLocalController)
             {
                 _reloadQueued = true;

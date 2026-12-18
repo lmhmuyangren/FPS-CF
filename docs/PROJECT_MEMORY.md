@@ -1866,3 +1866,32 @@ if (map == null) return true;   // 没有任何几何信息时保守判为不通
 
 **纪律**：每写一条"某某检查通过"的日志，先问一句 ——
 **它能不能在检查根本没接上时也打出同样的话？** 能，就是假通过。
+
+### 8.34 Godot **编辑器**找不到 .NET 10 —— 已设用户级 DOTNET_ROOT（2026-12-18）
+
+用户反馈：双击打开 Godot 编辑器弹
+"Failed to load .NET runtime … Please install the .NET SDK 10.0 or later"。
+
+**根因**：
+- 系统 `C:\Program Files\dotnet` 只有 **8.0.31** 运行时、**没有 SDK**；
+- .NET 10 全在项目内的 `tools/dotnet10`（SDK 10.0.405 / 运行时 10.0.16）；
+- 命令行能跑是因为**每次显式设了 `DOTNET_ROOT`**（§8.5）；
+- 双击启动的编辑器**没有这个变量**，于是按标准位置找，找不到。
+
+**修法**（用户已同意，2026-12-18 执行）：
+
+```
+setx DOTNET_ROOT "C:\Users\lmh12\Desktop\studio\747\tools\dotnet10"
+```
+
+- 影响范围：**仅当前 Windows 用户**（`HKCU\Environment`），不动系统级、不需管理员权限；
+- 撤销：`setx DOTNET_ROOT ""`；
+- **改之前确认过原本没有这个变量**（是新增不是覆盖）；
+- **改之后要重开 Godot 编辑器**才生效（进程启动时读一次）。
+
+验证：`dotnet --list-runtimes` 用该变量能列出 `Microsoft.NETCore.App 10.0.16`。
+
+> **命令行能跑 ≠ 编辑器能跑。** 两者的环境变量来源不同：
+> 命令行继承当前 shell（本项目每个命令都显式 `export DOTNET_ROOT`），
+> 而双击启动的进程读的是**注册表里的用户/系统环境**。
+> "我这儿一直是好的"这类结论只对**同一种启动方式**成立。
