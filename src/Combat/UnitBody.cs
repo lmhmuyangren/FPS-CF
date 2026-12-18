@@ -89,7 +89,7 @@ namespace IronFlow.Combat
 
             float dmg = req.BaseDamage;
             if (req.Headshot) dmg *= HeadshotMultOf(req.WeaponId);
-            if (req.Backstab) dmg *= 2.2f;
+            if (req.Backstab) dmg *= BackstabMultOf(req.WeaponId);
 
             // 护甲吸收: 先按"放大后的伤害"算上限, 再按比例减免。
             if (victim.Armor > 0f)
@@ -109,6 +109,32 @@ namespace IronFlow.Combat
             var wt = Game.GameConfig.Current?.Weapons;
             var w = wt?.Get(weaponId);
             return w != null ? w.HeadshotMult : 3.0f;
+        }
+
+        /// <summary>
+        /// 背刺倍率 (config: weapons.&lt;id&gt;.backstab_mult)。
+        ///
+        /// <para><b>为什么必须查表, 不能写死一个魔数 (§BX)</b>:
+        /// 原来这里写的是 <c>dmg *= 2.2f</c>, 而 <see cref="WeaponDef.BackstabMult"/>
+        /// 早就声明并从 weapons.yaml 读进来了 —— 读了, 但**没有任何人读那个字段**。
+        /// 这是本项目最常见的缺陷形态第三次出现 (前面有 deploy_time / hit_flinch /
+        /// health_regen_delay / SetMagSize): 配置链每一环看起来都对, 只有最后一环断了。</para>
+        ///
+        /// <para>数值影响 (两把近战都在背刺时踩坑):</para>
+        /// <list type="bullet">
+        /// <item>BR-3 断齿: 配 2.4, 实走 2.2 → 背刺伤害 139.2 变 127.6 (<b>被低估 9%</b>)</item>
+        /// <item>KG-8 撬棍: 配 2.0, 实走 2.2 → 背刺伤害 144.0 变 158.4 (<b>被高估 10%</b>)</item>
+        /// </list>
+        /// 两把枪的偏差方向还相反, 所以"感觉不对"是查不出来的 —— 一把变强一把变弱。
+        ///
+        /// <para><b>兜底值必须仍是 2.2</b>: 查不到武器时 (武器表没加载 / id 拼错)
+        /// 保持原行为, 免得"修一个 bug 顺手改掉另一个"。</para>
+        /// </summary>
+        private static float BackstabMultOf(string weaponId)
+        {
+            var wt = Game.GameConfig.Current?.Weapons;
+            var w = wt?.Get(weaponId);
+            return w != null ? w.BackstabMult : 2.2f;
         }
     }
 

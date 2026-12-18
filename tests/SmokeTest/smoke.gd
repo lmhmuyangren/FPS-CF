@@ -129,19 +129,47 @@ func _ready() -> void:
 		push_error("[Smoke] 找不到 Match 节点 —— 装配自检无法验证")
 	else:
 		var ran: bool = bool(runner.get("SelfCheckRan"))
-		var raw: Variant = runner.get("SelfCheckProblems")
+
+		# 【必须读 Count (int), 不能读 SelfCheckProblems (IReadOnlyList) (§BY)】
+		#
+		# GodotSharp **不导出任何 Packed*Array 类型**, GDScript 的 obj.get()
+		# 也读不到 C# 的集合/接口 (IReadOnlyList<T>) —— 拿到的是 null。
+		# (这条已经踩了第四次: §8.7 / §8.31 / §BP。)
+		#
+		# 后果非常隐蔽且非常严重:
+		#   raw 恒为 null  ->  n 恒为 -1  ->  `elif n > 0` **永远不成立**
+		#   ->  每次都走 else 打 "✓ 装配自检全部到位"
+		# 也就是说这条断言**从接上那天起就没生效过**, 属于"永远不可能失败的自检"
+		# (PROJECT_MEMORY §8.33) —— 比没有检查更糟, 它让人以为检查过了。
+		#
+		# 实测证据 (2026-12-18): 把 player.max_health 的接线临时摘掉后,
+		# C# 自检如实报了 "1 项未到位: 单位生命上限未取配置 (配置 150 / 单位 100)",
+		# 而本脚本仍然打 "✓ 装配自检全部到位" 并 **exit 0**。
+		#
+		# C# 侧早就为此单独暴露了 SelfCheckProblemCount (int) —— 标量, GDScript 读得到。
+		# 只是这里一直读错了属性。
 		var n: int = -1
-		if raw != null and raw is Array:
-			n = (raw as Array).size()
+		var cntVar: Variant = runner.get("SelfCheckProblemCount")
+		if cntVar is int:
+			n = cntVar as int
+		elif cntVar != null:
+			# 兜底: 万一类型不是 int, 至少别把"读不到"当成 0
+			n = -1
+			push_error("[Smoke] SelfCheckProblemCount 读不到 (类型 ",
+				typeof(cntVar), ") —— 未验证不等于通过")
 
 		if not ran:
 			_failures += 1
 			push_error("[Smoke] 装配自检**还没跑** —— 未验证不等于通过")
+		elif n < 0:
+			# 读不到计数 = 未验证。绝不能当通过 (原来这里会当通过)。
+			_failures += 1
+			push_error("[Smoke] 自检问题数读不到 —— 未验证不等于通过")
 		elif n > 0:
 			_failures += 1
-			push_error("[Smoke] 装配自检有 %d 项未到位: %s" % [n, str(raw)])
+			push_error("[Smoke] 装配自检有 %d 项未到位 (详情见 C# 侧日志)" % n)
 		else:
-			print("[Smoke] ✓ 装配自检全部到位")
+			print("[Smoke] ✓ 装配自检全部到位 (问题数 0)")
 
 	# 汇总: 有断言失败就 nonzero 退出, 别把失败吞成"跑完了"
 	if _failures > 0:

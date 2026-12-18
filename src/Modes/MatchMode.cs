@@ -864,6 +864,11 @@ namespace IronFlow.Modes
 
         /// <summary>复活一个单位: 挑点 -> 设位置/满血 -> 清目标物标记 -> 重置受伤记录。
         /// 返回实际使用的世界坐标 (给特效/播报用)。</summary>
+        /// <remarks>
+        /// <para><b>本方法不带 MatchOver 闸门</b> —— 需要"对局结束后不许再复活"的派生类,
+        /// 必须自己先判 <see cref="MatchOver"/>。见 TeamDeathmatch.OnDeath 的说明:
+        /// 复活不是由 OnTick 触发的, 所以 Tick 里那道 `if (MatchOver) return` 拦不住它。</para>
+        /// </remarks>
         protected Vector3 RespawnUnit(UnitBody u, Vector3? avoidNear = null)
         {
             if (u == null) return Vector3.Zero;

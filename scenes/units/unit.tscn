@@ -7,7 +7,7 @@ radius = 0.36
 height = 1.75
 
 [sub_resource type="BoxShape3D" id="BoxShape_body"]
-size = Vector3(0.5, 1.2, 0.35)
+size = Vector3(0.5, 1.02, 0.35)
 
 [sub_resource type="BoxShape3D" id="BoxShape_head"]
 size = Vector3(0.26, 0.26, 0.26)
@@ -36,7 +36,7 @@ collision_layer = 8
 collision_mask = 0
 
 [node name="BodyShape" type="CollisionShape3D" parent="BodyHitbox"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.91, 0)
 shape = SubResource("BoxShape_body")
 
 [node name="HeadHitbox" type="Area3D" parent="."]
@@ -45,5 +45,5 @@ collision_layer = 8
 collision_mask = 0
 
 [node name="HeadShape" type="CollisionShape3D" parent="HeadHitbox"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.07, 0)
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0)
 shape = SubResource("BoxShape_head")

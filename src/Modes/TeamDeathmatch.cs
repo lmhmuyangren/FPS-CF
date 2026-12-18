@@ -33,8 +33,13 @@ namespace IronFlow.Modes
         /// <summary>时间上限来源: match.tdm_time_limit。</summary>
         private float TimeLimit => Cfg.Match.TdmTimeLimit;
 
-        /// <summary>复活等待来源: match.tdm_respawn_delay。</summary>
-        private float RespawnDelay => Cfg.Match.TdmRespawnDelay;
+        /// <summary>复活等待来源: match.tdm_respawn_delay。负值夹到 0 (见下方说明)。</summary>
+        /// <remarks>
+        /// <para>为什么要在**读的一侧**夹而不是在 GameConfig 里夹: 那个类是共享的,
+        /// 别的段可能拿同一个 `F()` 读合法负数。而且这里要的就是"负值 = 立即复活",
+        /// 与 <= 0 那条分支的语义一致。</para>
+        /// </remarks>
+        private float RespawnDelay => MathF.Max(0f, Cfg.Match.TdmRespawnDelay);
 
         /// <summary>击杀得分来源: scoring.kill。</summary>
         private int KillScore => Cfg.Scoring.Kill;
@@ -126,17 +131,36 @@ namespace IronFlow.Modes
         {
             if (_respawnTimers.Count == 0) return;
 
-            var expired = new List<int>();
-            foreach (var kv in _respawnTimers)
+            // 【必须复制快照再改 —— 不能直接 foreach 字典】
+            //
+            // 原来这里是 foreach 的同时 _respawnTimers.Remove(id),
+            // 而下面复活链里的 RespawnUnit -> OnRespawned -> PublishFeed
+            // 存在回调进模式层的可能。一旦回调里有任何代码碰到
+            // _respawnTimers (哪怕是间接的), foreach 就抛
+            // InvalidOperationException: Collection was modified。
+            // 那是每帧崩一次, 不是偶尔崩。
+            //
+            // 现在改成"读快照 -> 算过期 -> 从快照里 Remove", 循环体内
+            // 对字典的任何改动都只影响下一帧。
+            int[] expired = Array.Empty<int>();
+            if (_respawnTimers.Count > 0)
             {
-                float left = kv.Value - delta;
-                if (left <= 0f) expired.Add(kv.Key);
-                else _respawnTimers[kv.Key] = left;
+                var due = new List<int>(_respawnTimers.Count);
+                foreach (var kv in _respawnTimers)
+                {
+                    float left = kv.Value - delta;
+                    if (left <= 0f) due.Add(kv.Key);
+                    else _respawnTimers[kv.Key] = left;
+                }
+                if (due.Count > 0)
+                {
+                    expired = due.ToArray();
+                    foreach (int id in expired) _respawnTimers.Remove(id);
+                }
             }
 
             foreach (int id in expired)
             {
-                _respawnTimers.Remove(id);
                 var u = UnitById(id);
                 if (u == null || u.State == UnitState.Alive) continue;
 
@@ -292,6 +316,23 @@ namespace IronFlow.Modes
         protected override void OnDeath(UnitBody u)
         {
             base.OnDeath(u);
+
+            // 【必须先判 MatchOver —— 这是本项目最后一个"绕过结束闸门"的路径】
+            //
+            // MatchMode.Tick 里那道 `if (MatchOver) return` 只拦得住 OnTick。
+            // 而 OnDeath 是从 UnitBody.Died 这个**信号**进来的 (MatchMode.cs 的
+            // 死亡处理链: OnKilled -> PublishKillEvent -> OnDeath), 跟 Tick 无关。
+            //
+            // 后果: 对局结束后尸体还在继续复活。
+            //   时间到 -> 结算横幅弹出 -> 场上死人站起来继续打 ->
+            //   而 TickScoreLimit / TickTimer 已经停了, 所以比分**不再变化**,
+            //   于是变成一片"结算画面后面有人互相射击"的诡异景象。
+            //
+            // 这条路径只有把 tdm_respawn_delay 配成 0 才会踩到
+            // (delay > 0 时复活要等下一帧的 TickRespawns, 那道闸门就拦住了),
+            // 当前配置是 3.0 秒所以默认不发作 —— 属于"改了配置才炸"的坑,
+            // 而配置本来就是要人改的, 所以必须在这里堵死。
+            if (MatchOver) return;
 
             if (RespawnDelay <= 0f)
             {

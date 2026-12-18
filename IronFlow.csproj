@@ -102,6 +102,25 @@
          (否则 tests/NetContractsSmoke/Stubs.cs 里的 HitBone 替身会与
           src/Combat/UnitBody.cs 的正式定义冲突, 报 CS0101) -->
     <Compile Remove="tests/**/*.cs" />
+
+    <!--
+      【临时探针一律不参与编译 (§BW)】
+
+      探针 (src/Probe*/ 下的自检代码) 是**一次性测量工具**, 用完就删。
+      它们已经在 .gitignore 里 (src/Probe*/), 但 gitignore 管的是**版本控制**,
+      不是**编译** —— MSBuild 的默认 glob 照样把它们编进 IronFlow.dll。
+
+      后果 (实测踩过): 智能体 A 写探针时用了 net10 里不存在的 API
+      (`System.Threading.Tasks.TaskSource<>`, 报 CS0234), 于是**整个工程编译失败**,
+      智能体 B 与自己改的代码一个字都没错也 build 不过 ——
+      而且更糟: build 失败后 Godot 会去跑**上一次的旧 DLL** (§BI),
+      那次运行的所有测试结果全部作废, 但表面上看是绿的。
+
+      多人并行写代码时这是结构性风险: 一个半成品就能让所有人停工。
+      所以显式排除。探针要测游戏内行为的话, 正确位置是 tests/ (已排除),
+      而不是 src/ —— 那条路两边都不进。
+    -->
+    <Compile Remove="src/Probe*/**/*.cs" />
   </ItemGroup>
 
   <!-- =====================================================================

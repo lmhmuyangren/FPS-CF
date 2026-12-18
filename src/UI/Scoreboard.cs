@@ -40,11 +40,33 @@ namespace IronFlow.UI
     public partial class Scoreboard : Control
     {
         // ---- 版面 ----
+        //
+        //  【这里只剩"间距", 没有"行高"】
+        //
+        //  原来这里写着 RowHeight = 22 / HeaderHeight = 26 两个**行高常量**,
+        //  它们是按 FontSmall=11 / FontBody=13 的年代定的。后来字号上调到
+        //  14 / 15 (HudTokens §CR), 这两个常量**一个字都没跟着动** ——
+        //  于是 EstimateHeight() 与 Draw*() 一起按旧行高排版, 而实际墨高
+        //  (Font.GetHeight) 已经变大了。结果见 docs/fix_scoreboard_height.md。
+        //
+        //  现在: 每一行文字占多高**一律从字体量** (见 Ink/RowPitch),
+        //  常量只保留"两条内容之间留多少缝"这种与字号无关的排版意图。
+        //  下次再调字号, 高度会自动跟着走, 不需要有人记得来改这里。
         private const float PanelWidth = 720f;
-        private const float RowHeight = 22f;
-        private const float HeaderHeight = 26f;
-        private const float TeamBlockGap = 18f;
         private const float TopOffset = 60f;
+
+        /// <summary>行间距: 一行墨高之上再留的呼吸量 (它不是行高)。</summary>
+        private const float RowLead = 5f;
+        /// <summary>标题上方留白。</summary>
+        private const float TitleLead = 6f;
+        /// <summary>一条内容与其后一条内容之间的缝。</summary>
+        private const float BlockGap = 6f;
+        /// <summary>页脚文字上方留白。</summary>
+        private const float FooterLead = 6f;
+        /// <summary>页脚之下、面板收口线之上的留白。</summary>
+        private const float PanelBottomPad = 8f;
+        /// <summary>两队表之间的空隙。</summary>
+        private const float TeamBlockGap = 18f;
 
         // ---- 列宽 (从左到右) ----
         private const float ColSlot = 34f;
@@ -115,11 +137,18 @@ namespace IronFlow.UI
             float cx = Size.X * 0.5f;
             float y = TopOffset;
 
-            DrawPanelBackdrop(cx, y);
-            DrawHeader(cx, ref y);
-            DrawTeamBlock(Team.Red, cx, ref y);
-            DrawTeamBlock(Team.Blue, cx, ref y);
-            DrawFooter(cx, y);
+            // 【先量, 再画 (§3.3)】
+            //
+            // 面板底边必须由**同一份度量**算出来, 不能是另一个独立的手算公式 ——
+            // 原来 EstimateHeight() 与 Draw*() 各写一遍 y 累加, 走散之后
+            // 蓝队末行与整条页脚画到 PanelSolid 之外 (非爆破 57px / 爆破 75px)。
+            var L = MeasureLayout(RowsOf(Team.Red).Count, RowsOf(Team.Blue).Count);
+
+            DrawPanelBackdrop(cx, y, L);
+            DrawHeader(cx, ref y, L);
+            DrawTeamBlock(Team.Red, cx, ref y, L);
+            DrawTeamBlock(Team.Blue, cx, ref y, L);
+            DrawFooter(cx, y, L);
         }
 
         // ==================================================================
@@ -269,9 +298,9 @@ namespace IronFlow.UI
         //  绘制
         // ==================================================================
 
-        private void DrawPanelBackdrop(float cx, float y)
+        private void DrawPanelBackdrop(float cx, float y, Layout L)
         {
-            float h = EstimateHeight();
+            float h = L.Height;
             var r = new Rect2(cx - PanelWidth * 0.5f, y, PanelWidth, h);
 
             DrawRect(r, HudTokens.PanelSolid);
@@ -284,24 +313,108 @@ namespace IronFlow.UI
                 HudTokens.PanelEdge);
         }
 
-        private float EstimateHeight()
+        /// <summary>
+        /// 版面预算 —— 面板底边 y (绝对坐标) 与它每一段的来源。
+        ///
+        /// <para><b>为什么要有这个结构</b>: 原来的 <c>EstimateHeight()</c> 与
+        /// <c>Draw*()</c> 是**两套各写一遍的 y 累加**, 于是它俩必然走散 ——
+        /// 审查 (§3.3) 查出的 57px 就是这么来的: 绘制侧每队要走"队名行 + 表头行"
+        /// 两条非数据行, 估算侧每项只按 1 行算。修一处忘一处是结构性的。</para>
+        ///
+        /// <para>所以这里改成**一份度量、两处消费**: <see cref="MeasureLayout"/>
+        /// 把每一段按它实际使用的字号量出来, <c>Draw*</c> 按它推进,
+        /// 面板底边按 <see cref="Layout.Height"/> 画。二者不可能再不一致 ——
+        /// 因为它们是同一个数字。</para>
+        /// </summary>
+        private sealed class Layout
         {
-            int red = RowsOf(Team.Red).Count;
-            int blue = RowsOf(Team.Blue).Count;
-            // 标题 + 两张表 (表头 + 行) + 队间空隙 + 页脚
-            return HeaderHeight + 14f
-                 + (red + 1) * RowHeight + 8f
-                 + (blue + 1) * RowHeight + 8f
-                 + TeamBlockGap * 2f
-                 + 30f;
+            /// <summary>标题行墨高。</summary>
+            public float Title;
+            /// <summary>大比分行墨高 (FontLarge)。</summary>
+            public float Score;
+            /// <summary>回合比分行墨高 (爆破模式才有, 否则 0)。</summary>
+            public float Round;
+            /// <summary>阶段文案行墨高 (为空则 0)。</summary>
+            public float Phase;
+            /// <summary>队名行墨高 (FontBody)。</summary>
+            public float TeamName;
+            /// <summary>表头行墨高 (FontSmall)。</summary>
+            public float ColumnHeader;
+            /// <summary>单条数据行墨高 (FontSmall)。</summary>
+            public float DataRow;
+            public int RedRows;
+            public int BlueRows;
+            /// <summary>页脚文字墨高。</summary>
+            public float Footer;
+
+            /// <summary>
+            /// 面板需要多高才能装下全部内容 (从 PanelTop 算起)。
+            ///
+            /// <para><b>这一串必须与 <c>Draw*()</c> 的 y 推进逐项对齐</b> ——
+            /// 左边一个加数, 右边对应绘制侧一个 <c>y +=</c>。</para>
+            ///
+            /// <para>【我第一版在这里写错过一次, 实算才发现】
+            /// 第一版把队名/表头/数据行打包成一个 <c>TeamChrome</c>, 凭印象加了一个
+            /// <c>TeamBlockGap</c>、漏了 <c>TitleLead</c> / <c>BlockGap</c> /
+            /// <c>FooterLead</c> —— 面板比内容**矮 28px**, 与它要修的那个 bug 是同一个
+            /// 形态 (两份手算走散), 只是数字小一点。
+            /// 教训: "改成从字号推导" 只治好了**行高**, 不会自动治好**加数漏项** ——
+            /// 所以这里把每一项都显式列出来, 逐项对着绘制代码数。</para>
+            /// </summary>
+            public float Height => TitleLead                          // DrawHeader 起点留白
+                                 + Title + Score + Round + Phase      // DrawHeader 三/四行
+                                 + BlockGap                           // DrawHeader 收尾
+                                 + TeamBlock(RedRows) + TeamBlockGap  // DrawTeamBlock(红)
+                                 + TeamBlock(BlueRows) + TeamBlockGap // DrawTeamBlock(蓝)
+                                 + FooterLead + Footer                // DrawFooter
+                                 + PanelBottomPad;                    // 收口线之上留白
+
+            /// <summary>一个队块 (队名 + 表头 + n 条数据行) 的高度。</summary>
+            private float TeamBlock(int rows)
+                => TeamName + RowLead            // 队名行 (DrawTeamBlock 第一笔)
+                 + ColumnHeader + BlockGap       // 表头行
+                 + rows * DataRow;               // 数据行 (空队也按 1 行算)
         }
 
-        private void DrawHeader(float cx, ref float y)
+        /// <summary>某一档字号的墨高 (ascent + descent), 与字号常量同源。</summary>
+        private static float Ink(int size)
+        {
+            Font? font = ThemeDB.FallbackFont;
+            // 字体没就绪时退回"字号即行高" —— 宁可略高, 不可画出面板。
+            return font != null ? font.GetHeight(size) : size;
+        }
+
+        /// <summary>
+        /// 把整个版面的每一段按**它实际使用的字号**量一遍。
+        /// 绘制与估算共用这一个结果 —— 这是本函数存在的唯一理由。
+        /// </summary>
+        private Layout MeasureLayout(int red, int blue)
+        {
+            var L = new Layout
+            {
+                // 每一段用它**实际绘制时传的那个字号**去量 —— 字号一改这里自动跟着变
+                Title = Ink(HudTokens.FontMedium),        // DrawHeader: 标题
+                Score = Ink(HudTokens.FontLarge),         // DrawHeader: 大比分
+                Round = _isRoundBased && _roundWinsRed >= 0 && _roundWinsBlue >= 0
+                    ? Ink(HudTokens.FontSmall) : 0f,      // DrawHeader: 回合比分
+                Phase = string.IsNullOrEmpty(_phaseText)
+                    ? 0f : Ink(HudTokens.FontSmall),      // DrawHeader: 阶段文案
+                TeamName = Ink(HudTokens.FontBody),       // DrawTeamBlock: 队名
+                ColumnHeader = Ink(HudTokens.FontSmall),  // DrawColumnHeader: 全用它
+                DataRow = Ink(HudTokens.FontSmall),       // DrawRow: 全用它
+                RedRows = Math.Max(red, 1),               // 空队也要画一行 "(无队员)"
+                BlueRows = Math.Max(blue, 1),
+                Footer = Ink(HudTokens.FontSmall),        // DrawFooter
+            };
+            return L;
+        }
+
+        private void DrawHeader(float cx, ref float y, Layout L)
         {
             string title = string.IsNullOrEmpty(_modeLabel) ? "战绩" : _modeLabel;
-            HudTokens.TextCentered(this, title, new Vector2(cx, y + 6f),
+            HudTokens.TextCentered(this, title, new Vector2(cx, y + TitleLead),
                 HudTokens.Text, (int)HudTokens.FontMedium);
-            y += HeaderHeight + 6f;
+            y += L.Title + TitleLead;
 
             // 大比分
             string red = RedScoreNow().ToString();
@@ -317,29 +430,29 @@ namespace IronFlow.UI
             HudTokens.DrawText(this, blue, new Vector2(cx + 46f, numY),
                 HudTokens.TeamColor(Team.Blue), (int)HudTokens.FontLarge);
 
-            y += 30f;
+            y += L.Score;
 
             // 回合比分 (爆破模式)
-            if (_isRoundBased && _roundWinsRed >= 0 && _roundWinsBlue >= 0)
+            if (L.Round > 0f)
             {
                 string roundLine = $"回合 {_roundWinsRed} : {_roundWinsBlue}   ·   第 {_roundIndex} 回合";
                 HudTokens.TextCentered(this, roundLine, new Vector2(cx, y),
                     HudTokens.BombColor, (int)HudTokens.FontSmall);
-                y += 18f;
+                y += L.Round;
             }
 
             // 阶段文案
-            if (!string.IsNullOrEmpty(_phaseText))
+            if (L.Phase > 0f)
             {
                 HudTokens.TextCentered(this, _phaseText, new Vector2(cx, y),
                     HudTokens.TextDim, (int)HudTokens.FontSmall);
-                y += 16f;
+                y += L.Phase;
             }
 
-            y += 6f;
+            y += BlockGap;
         }
 
-        private void DrawTeamBlock(Team team, float cx, ref float y)
+        private void DrawTeamBlock(Team team, float cx, ref float y, Layout L)
         {
             var rows = RowsOf(team);
             float left = cx - PanelWidth * 0.5f + 16f;
@@ -351,24 +464,24 @@ namespace IronFlow.UI
             string scoreText = $"{RedScoreOf(team)} 分";
             HudTokens.TextRight(this, scoreText, new Vector2(cx + PanelWidth * 0.5f - 16f, y + 1f),
                 HudTokens.TeamColor(team), (int)HudTokens.FontSmall);
-            y += RowHeight + 4f;
+            y += L.TeamName + RowLead;
 
             // 表头
             DrawColumnHeader(left, y);
-            y += HeaderHeight - 6f;
+            y += L.ColumnHeader + BlockGap;
 
             if (rows.Count == 0)
             {
                 HudTokens.DrawText(this, "(无队员)", left + ColSlot, y,
                     HudTokens.TextFaint, (int)HudTokens.FontSmall);
-                y += RowHeight;
+                y += L.DataRow;
             }
             else
             {
                 foreach (var r in rows)
                 {
-                    DrawRow(r, left, y, cx);
-                    y += RowHeight;
+                    DrawRow(r, left, y, cx, L);
+                    y += L.DataRow;
                 }
             }
 
@@ -396,12 +509,19 @@ namespace IronFlow.UI
                 new Vector2(x + ColStatus - 6f, y), HudTokens.TextFaint, (int)HudTokens.FontSmall);
         }
 
-        private void DrawRow(ScoreboardRow r, float left, float y, float cx)
+        /// <summary>数据行的行距 (墨高 + 呼吸量) —— 推进量与高亮块高度共用。</summary>
+        private float RowPitch(Layout L) => L.DataRow + RowLead;
+
+        private void DrawRow(ScoreboardRow r, float left, float y, float cx, Layout L)
         {
             // 本地玩家整行高亮
+            //
+            // 高亮块高度必须跟着字号走 (原来是常量 RowHeight-2 = 20, 与字号无关):
+            // FontSmall 从 11 上调到 14 之后墨高已超过 20, 高亮块会**框不住**这一行的字。
+            // 取行距 - 2: 与推进量同源, 去掉一点行间缝隙当视觉行距。
             if (r.IsLocal)
             {
-                var hl = new Rect2(left - 6f, y - 2f, PanelWidth - 20f, RowHeight - 2f);
+                var hl = new Rect2(left - 6f, y - 2f, PanelWidth - 20f, RowPitch(L) - 2f);
                 DrawRect(hl, new Color(HudTokens.TeamColor(r.Team), 0.16f));
                 DrawRect(new Rect2(hl.Position, new Vector2(2.5f, hl.Size.Y)),
                     HudTokens.TeamColor(r.Team));
@@ -449,10 +569,10 @@ namespace IronFlow.UI
             _ = cx;
         }
 
-        private void DrawFooter(float cx, float y)
+        private void DrawFooter(float cx, float y, Layout L)
         {
             string hint = "TAB 关闭   ·   M 战术地图";
-            HudTokens.TextCentered(this, hint, new Vector2(cx, y + 6f),
+            HudTokens.TextCentered(this, hint, new Vector2(cx, y + FooterLead),
                 HudTokens.TextFaint, (int)HudTokens.FontSmall);
         }
 

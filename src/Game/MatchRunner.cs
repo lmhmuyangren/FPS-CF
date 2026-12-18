@@ -378,6 +378,77 @@ namespace IronFlow.Game
                     problems.Add($"HUD 复活倒计时异常 ({_hud.RespawnCountdownNow})");
             }
 
+            // 【配置的上限必须真的落到单位身上 (§BX)】
+            //
+            // 上面那条 "HUD 血量未喂入" 只查"有没有喂过", 查不出"喂的是不是配置的值" ——
+            // max_health 配 150、单位本体还是 100 时, HUD 分母会被
+            // SetHealth(body.Health, body.MaxHealth) 覆盖成 100,
+            // 于是 HealthNow/MaxNow 全都自洽 (100/100), 那条检查永远通过。
+            // 这正是"分裂键"能静默存在这么久的原因。
+            //
+            // 所以这里直接拿配置值和单位本体的上限对账。
+            var cfgP = GameConfig.Current?.Player;
+            if (cfgP != null && _localUnit != null)
+            {
+                if (cfgP.MaxHealth > 0f &&
+                    Math.Abs(_localUnit.MaxHealth - cfgP.MaxHealth) > 0.01f)
+                    problems.Add($"单位生命上限未取配置 (配置 {cfgP.MaxHealth} / 单位 {_localUnit.MaxHealth})");
+                if (cfgP.MaxArmor > 0f &&
+                    Math.Abs(_localUnit.MaxArmor - cfgP.MaxArmor) > 0.01f)
+                    problems.Add($"单位护甲上限未取配置 (配置 {cfgP.MaxArmor} / 单位 {_localUnit.MaxArmor})");
+            }
+
+            // 【命中盒几何必须和瞄准点对得上 (§BZ)】
+            //
+            // 为什么要在运行时量, 而不是"改代码时记得同步":
+            // 命中盒有两份定义 —— scenes/units/unit.tscn (场景) 和
+            // MatchRunner.BuildUnitFallback (C#)。§BV 只改了 C# 那份,
+            // .tscn 留着旧数字, 于是"哪天 .tscn 实例化成功"就会静默回归:
+            // 近距爆头率从 100% 打回 0%, 而代码看起来完全正确。
+            //
+            // 判据取"躯干上边界必须低于头部**盒下沿**" —— 注意不是低于头部瞄准点。
+            //
+            // 【为什么第一版判据是错的 (§BZ)】
+            // 第一版写的是 `躯干上边界 < 头部瞄准点(1.62)`。用旧几何
+            // (高 1.2 / 中心 1.0 ⇒ 上边界 **1.60**) 跑负控实测:
+            //     1.60 < 1.62  ->  判"通畅", 不报警
+            // 可那正是 §BV 那个 bug 的原始几何, 实测近距爆头率 **0.00%**。
+            // 也就是说这条断言**几乎不可能失败** —— 正是 §8.33 说的
+            // "永远不可能失败的自检", 比没有检查更糟。
+            //
+            // 真正的机制是**重叠**: 头盒覆盖 1.49..1.75, 射线从下方打过来时,
+            // 只要躯干上边界 ≥ 头盒下沿, 射线就**先**撞躯干表面 —— 瞄得再准也没用。
+            // 旧几何 1.60 ≥ 1.49, 重叠 0.11m, 所以 0%。
+            // 现几何 1.42 < 1.49, 留 0.07m 暴露区, 所以 100%。
+            //
+            // 所以判据必须是"两个盒不重叠 + 留余量", 而不是"低于某个点"。
+            if (_localUnit != null)
+            {
+                float bodyTop = HitboxTopOf(_localUnit, "BodyHitbox");
+                float headBot = HitboxBottomOf(_localUnit, "HeadHitbox");
+
+                if (bodyTop <= 0f || headBot <= 0f)
+                {
+                    // 量不到就说明命中盒结构不对 (缺 Area 或缺形状) —— 不能当通过
+                    problems.Add($"命中盒量不到 (躯干上边界 {bodyTop:0.###} / 头盒下沿 {headBot:0.###})");
+                }
+                else if (bodyTop >= headBot)
+                {
+                    problems.Add($"躯干命中盒({bodyTop:0.###}) 与头盒({headBot:0.###}) 重叠 " +
+                                 $"{bodyTop - headBot:0.###}m —— 近距瞄头会被躯干挡住, 爆头率归零 (§BV)");
+                }
+                else
+                {
+                    float gap = headBot - bodyTop;
+                    if (gap < 0.05f)
+                        problems.Add($"躯干与头盒只留 {gap:0.###}m 暴露区, 太薄 " +
+                                     $"(要求 ≥ 0.05m) —— 散布一大就被躯干吃掉");
+                    else
+                        GD.Print($"[Match][自检] 命中盒几何: 躯干上边界 {bodyTop:0.###} / " +
+                                 $"头盒下沿 {headBot:0.###} / 暴露区 {gap:0.###}m (爆头链路通畅)");
+                }
+            }
+
             if (problems.Count == 0)
             {
                 GD.Print($"[Match][自检] 全部通过: 单位 {Units.Count} / 机器人 {_bots.Count} / " +
@@ -407,6 +478,47 @@ namespace IronFlow.Game
 
         /// <summary>装配自检的探针事件计数用: 记录机器人开局位置, 稍后比较是否移动过。</summary>
         private readonly Dictionary<int, Vector3> _botStartPos = new();
+
+        /// <summary>
+        /// 量某个命中盒的**世界最高 y** (躯干上边界)。找不到或没形状返回 0。
+        ///
+        /// <para>为什么必须实算而不是读配置常量: 命中盒有 .tscn 与 C# 两份定义,
+        /// 只有"从实际挂上去的节点量出来"才能同时覆盖两条路径。</para>
+        /// </summary>
+        private static float HitboxTopOf(Node3D body, string areaName)
+        {
+            Node? area = body.GetNodeOrNull(areaName);
+            if (area == null) return 0f;
+
+            float top = float.NegativeInfinity;
+            foreach (Node c in area.GetChildren())
+            {
+                if (c is not CollisionShape3D cs || cs.Shape == null) continue;
+                if (cs.Shape is not BoxShape3D box) continue;
+
+                // 盒的世界变换中心 + 半高 = 上边界
+                Vector3 worldCenter = cs.GlobalPosition;
+                top = MathF.Max(top, worldCenter.Y + box.Size.Y * 0.5f);
+            }
+            return top == float.NegativeInfinity ? 0f : top;
+        }
+
+        /// <summary>量某个命中盒的**世界最低 y** (头盒下沿)。找不到或没形状返回 0。</summary>
+        private static float HitboxBottomOf(Node3D body, string areaName)
+        {
+            Node? area = body.GetNodeOrNull(areaName);
+            if (area == null) return 0f;
+
+            float bot = float.PositiveInfinity;
+            foreach (Node c in area.GetChildren())
+            {
+                if (c is not CollisionShape3D cs || cs.Shape == null) continue;
+                if (cs.Shape is not BoxShape3D box) continue;
+
+                bot = MathF.Min(bot, cs.GlobalPosition.Y - box.Size.Y * 0.5f);
+            }
+            return bot == float.PositiveInfinity ? 0f : bot;
+        }
 
         /// <summary>
         /// 记录机器人开局位置 (装配完成时调)。稍后 CompareBotMovement 用它判断
@@ -1589,6 +1701,32 @@ namespace IronFlow.Game
             body.Name = $"unit_{id}";
             body.AddToGroup("units");
 
+            // 【生命/护甲上限必须在这里灌进单位本体 (§BX)】
+            //
+            // 缺陷形态是"分裂键": player.max_health / max_armor 被 GameConfig 正确读进来了,
+            // 但**没有任何人把它写到单位身上** —— UnitBody.MaxHealth 一直是 [Export] 的
+            // 硬编码 100f (来自 unit.tscn 或 fallback)。而全仓库 9 处运行时判据
+            // (回血"是否已满"、AI 撤退阈值 25%/50%、intel.Health01、快照合并、
+            //  网络快照、HUD 分母) 读的都是 UnitBody.MaxHealth。
+            //
+            // 所以把 max_health 从 100 改成 150, 真实后果是:
+            //   HUD 分母先被 HudRoot._Ready 设成 150 (看着生效了),
+            //   紧接着 MatchRunner.FeedHud 的 SetHealth(body.Health, body.MaxHealth)
+            //   又用 100 覆盖回去 —— 于是这个配置键**静默失效**。
+            //
+            // 失效比出错更难查: 改了配置, 游戏表现一点变化都没有, 而每一环代码
+            // 看起来都是对的 (配置读了 / 字段有 / HUD 用了)。
+            // 这已经是同型第四次 (deploy_time / hit_flinch / health_regen_delay)。
+            //
+            // 放在 CreateUnit 而不是 SpawnUnits: 所有单位 (本地 + 两队机器人) 都走这里,
+            // 一处覆盖全部, 不会漏掉 fallback 路径。
+            var pcfg = GameConfig.Current?.Player;
+            if (pcfg != null)
+            {
+                if (pcfg.MaxHealth > 0f) body.MaxHealth = pcfg.MaxHealth;
+                if (pcfg.MaxArmor > 0f) body.MaxArmor = pcfg.MaxArmor;
+            }
+
             UnitRoot.AddChild(body);
             Units.Add(body);
 
@@ -1771,6 +1909,13 @@ namespace IronFlow.Game
             {
                 // 躯干: 宽 0.5 / 高 1.02 / 厚 0.35, 中心 y=0.91
                 // => 覆盖 0.40 .. 1.42 (上边界低于 HeadPosition 的 1.62)
+                //
+                // 【这三处数字与 scenes/units/unit.tscn 是同一份事实, 必须一致 (§BZ)】
+                // 走 .tscn 时用的是场景里的数, 走本函数时用的是这里的数 ——
+                // 两条路径曾经不一致过: §BV 只改了这里, unit.tscn 还留着
+                // "高 1.2 / 中心 1.0 / 头盒偏移 -0.07", 于是
+                // **一旦 .tscn 实例化成功, 近距爆头率会打回 0%**。
+                // 现在两边都改齐了, 并由 VerifyAssembly 的对账断言钉住。
                 Shape = new BoxShape3D { Size = new Vector3(0.5f, 1.02f, 0.35f) },
                 Position = new Vector3(0f, 0.91f, 0f),
             });
