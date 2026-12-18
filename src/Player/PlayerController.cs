@@ -111,18 +111,39 @@ namespace IronFlow.Player
         /// <summary>当前武器实例 (HUD 直接读这个)。</summary>
         public WeaponInstance? Current => SlotFor(ActiveSlot);
 
-        /// <summary>当前弹匣/备弹 (HUD 用)。</summary>
-        public int MagAmmo => Current != null ? Current.MagAmmo : 0;
-        public int ReserveAmmo => Current != null ? Current.ReserveAmmo : 0;
+        /// <summary>当前弹匣/备弹 (HUD 用)。近战/投掷物返回 -1 表示"弹药不适用"。</summary>
+        public int MagAmmo => AmmoApplicable ? (Current != null ? Current.MagAmmo : 0) : -1;
+        public int ReserveAmmo => AmmoApplicable ? (Current != null ? Current.ReserveAmmo : 0) : -1;
 
         /// <summary>
-        /// 当前武器的弹匣容量 (HUD 画低弹药比例条用)。
+        /// 当前武器是否"有弹药概念"。只有枪械 (主/副武器) 才是。
+        ///
+        /// <para><b>为什么需要这个</b>: <see cref="Core.WeaponDef"/> 的字段默认值是
+        /// <c>Mag = 30</c> / <c>MaxReserve = 120</c>, 而 <c>data/weapons.yaml</c> 的
+        /// 近战与投掷物段**根本没有弹匣字段** (它们靠 swing_time / count 工作)。
+        /// 于是近战武器读出来的 MagSize 是 30、MaxReserve 是 120 ——
+        /// **HUD 会给一把刀显示"30 / 120"的弹药**, 纯噪声。
+        ///
+        /// <para>实测确认 (tests/SmokeTest/weapons.gd):
+        /// <code>
+        /// 槽3 近战  MagSize=30  MaxReserve=120
+        /// 槽4 投掷  MagSize=30  MaxReserve=120
+        /// </code>
+        /// 两把完全非枪的东西数值一模一样, 就是字段默认值的指纹。</para>
+        ///
+        /// <para>HudRoot 自己的注释早就写了 <c>剩余弹药 (-1 = 不适用, 例如近战)</c> ——
+        /// 设计意图一直在那, 只是没人把 -1 传进去。</para>
+        /// </summary>
+        public bool AmmoApplicable => Current?.Def == null || Current.Def.IsGun;
+
+        /// <summary>
+        /// 当前武器的弹匣容量 (HUD 画低弹药比例条用)。不适用时返回 -1。
         ///
         /// <para>为什么需要: <see cref="MagAmmo"/> 只有"还剩多少", 没有"总共多少",
         /// HUD 无法算出百分比。之前这个属性不存在, 测试脚本访问它直接报
         /// "Invalid access to property or key 'MagSize'", 整个测试从第 4 项起崩掉。</para>
         /// </summary>
-        public int MagSize => Current != null ? Current.MagSize : 0;
+        public int MagSize => AmmoApplicable ? (Current != null ? Current.MagSize : 0) : -1;
         public bool IsReloading => Current != null && Current.IsReloading;
         public float SpreadDeg => Current != null ? Current.CurrentSpreadDeg : 0f;
 

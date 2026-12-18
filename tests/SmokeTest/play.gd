@@ -26,7 +26,7 @@ var _checks := 0
 # 期望的断言总数。跑完若少于这个数, 说明中途崩了 —— 
 # 之前吃过这个亏: 脚本在第 4 项因属性不存在而崩, 后面全没跑, 
 # 但 _failures 仍是 0, 于是误报"全部通过"。
-const EXPECTED_CHECKS := 14
+const EXPECTED_CHECKS := 15
 
 func _ready() -> void:
 	# 延迟一帧: _ready 处于"父节点正在建子节点"阶段, add_child 会被拒绝
@@ -371,7 +371,11 @@ func RunTests(body: Node, ctrl: Node) -> void:
 	print("[Play] --- 3. 切枪: 按 2 应切到副武器 ---")
 	var slot0: int = ctrl.ActiveSlot
 	var slot1: int = slot0
-	var switched := await _hold_until(50, func(): return int(ctrl.ActiveSlot) != slot0)
+	# 【轮询等"槽号等于 2", 不是"槽号不等于原值"】
+	# 后者在"已经就在槽 2"时会立刻成立, 掩盖问题; 前者才是断言真正想要的。
+	var switched := await _hold_until(50, func(): return int(ctrl.ActiveSlot) == 2)
+	var ok3 := await _wait_slot(ctrl, 2)
+	switched = switched or ok3
 	slot1 = int(ctrl.ActiveSlot)
 	print("[Play]   槽位 ", slot0, " -> ", slot1, " (轮询命中=", switched, ")")
 	# 可重试: 切枪是输入边沿与物理 tick 的竞态高发点 (见 §8.10)
@@ -407,9 +411,16 @@ func RunTests(body: Node, ctrl: Node) -> void:
 	# --- 4a. 切回主武器 (槽 1), 轮询确认槽位真的变了 ---
 	await _hold(49, 0.15)      # '1'
 	var backSlot := await _hold_until(49, func(): return int(ctrl.ActiveSlot) == 1, 2.0)
-	print("[Play]   切回槽 ", ctrl.ActiveSlot, " (轮询命中=", backSlot, ") 弹匣=", ctrl.MagAmmo)
 	if not backSlot:
-		_check(false, "按 1 后切回主武器槽")
+		backSlot = await _wait_slot(ctrl, 1)
+	print("[Play]   切回槽 ", ctrl.ActiveSlot, " (轮询命中=", backSlot, ") 弹匣=", ctrl.MagAmmo)
+	# 【无条件计入断言数】
+	#
+	# 原来写的是 `if not backSlot: _check(false, ...)` —— 只在失败时才计数。
+	# 于是这一项**通过时不占名额、失败时占一个**, 断言总数会在 14/15 之间跳,
+	# EXPECTED_CHECKS 的"测试有没有跑完"检查就失去了意义。
+	# 正确写法: 无论成败都 _check 一次。
+	_check(backSlot, "按 1 后切回主武器槽")
 
 	# --- 4b. 等武器完全静止: 弹匣数连续 20 次采样 (约 1 秒) 不变 ---
 	# 用 process_frame 而不是 create_timer —— 采样要跟物理帧同节拍,
@@ -609,3 +620,24 @@ func RunTests(body: Node, ctrl: Node) -> void:
 		print("[Play]   可见 ", wasVisible, " -> 按住时 ", shown, " -> 松开后 ", hidden)
 		_check(shown, "按住 Tab 时计分板显示")
 		_check(not hidden, "松开 Tab 后计分板隐藏")
+
+
+# keycode → 期望的槽号。'1'=49 '2'=50 'V'=86 'G'=71
+func _slot_for_key(k: int) -> int:
+	match k:
+		49: return 1
+		50: return 2
+		86: return 3
+		71: return 4
+		_: return -1
+
+
+# 轮询等槽号变成 want, 而不是等固定帧数 (见 §8.10 / §AC)
+func _wait_slot(body_pc: Node, want: int, timeoutMs: int = 2000) -> bool:
+	var waited := 0
+	while waited < timeoutMs:
+		await get_tree().physics_frame
+		waited += 16
+		if int(body_pc.get("ActiveSlot")) == want:
+			return true
+	return false

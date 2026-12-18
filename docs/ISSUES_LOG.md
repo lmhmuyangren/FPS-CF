@@ -2615,3 +2615,104 @@ test:netmode (exit=0) 装配通过
 export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
 npm run test:play
 ```
+
+---
+
+## AC. 【第十七轮】拿刀的时候 HUD 显示"30 / 120"的弹药 —— 字段默认值的指纹
+
+### AC1. 怎么发现的
+
+按验收清单 §8.1 第 9 项（"4 主 + 2 副 + 2 近战 + 2 投掷可切换，参数来自配置表"）
+写了 `tests/SmokeTest/weapons.gd`，打印四个槽位的弹匣数据：
+
+```
+[Weapons] 槽1 主武器  MagSize=30  MaxReserve=180
+[Weapons] 槽2 副武器  MagSize=13  MaxReserve=78
+[Weapons] 槽3 近战    MagSize=30  MaxReserve=120   ← 可疑
+[Weapons] 槽4 投掷    MagSize=30  MaxReserve=120   ← 可疑
+```
+
+**近战和投掷物的数值一模一样**，而且都不是枪械的口径。
+
+### AC2. 根因：`WeaponDef` 的字段默认值漏给了非枪武器
+
+```csharp
+// src/Core/WeaponDef.cs
+public int Mag = 30;
+public int Reserve = 90;
+public int MaxReserve = 120;
+```
+
+而 `data/weapons.yaml` 的 `melee:` 与 `throwable:` 段**根本没有弹匣字段** ——
+近战靠 `swing_time` / `range` 工作，投掷物靠 `count`。
+于是这两个类别读出来的 `Mag` 就是 C# 字段的初始值 30、`MaxReserve` 是 120。
+
+**后果**：`MatchRunner.FeedHud` 无条件 `_hud.SetAmmo(ctrl.MagAmmo, ctrl.ReserveAmmo)`，
+于是**拿着一把刀，右下角显示"30 / 120"，还带一条弹药比例条**；
+弹匣为 0 时更会对着一把刀喊"**按 R 装填**"。
+
+**`HudRoot` 自己的注释早就写对了**：
+```csharp
+/// 剩余弹药 (-1 = 不适用, 例如近战)。
+public readonly int Ammo;
+```
+设计意图一直在那，**只是没人把 -1 传进去**。
+
+### AC3. 修法：让"不适用"成为一个显式的值
+
+`PlayerController`：
+```csharp
+public bool AmmoApplicable => Current?.Def == null || Current.Def.IsGun;
+public int MagAmmo     => AmmoApplicable ? (Current?.MagAmmo ?? 0) : -1;
+public int ReserveAmmo => AmmoApplicable ? (Current?.ReserveAmmo ?? 0) : -1;
+public int MagSize     => AmmoApplicable ? (Current?.MagSize ?? 0) : -1;
+```
+
+`HudRoot`：`ammoNA` 时**不画弹药数字、不画比例条、不喊"按 R 装填"**；
+`SetAmmo` 里 `-1` 不参与 `_magSize` 的推断（否则切一次刀就把容量污染成负数）。
+
+`MatchRunner` 的自检同步改：原来是 `if (MagAmmoNow <= 0)`，
+玩家一开局切到刀就会误报"弹匣未喂入"。改成
+`if (MagAmmoNow < -1 || MagAmmoNow == 0)`。
+
+**为什么不去改 `weapons.yaml` 的默认值**：那会让近战/投掷物的 `Mag` 变成 0，
+而 `WeaponInstance.Load` 里 `MagAmmo = def.Mag` 之后一堆地方按"弹匣 > 0"判断，
+改动面比引入一个显式的 `-1` 大得多。**显式的"不适用"比"悄悄变成 0"安全。**
+
+### AC4. 顺带发现：切枪断言的"等固定帧数"又是错的
+
+`weapons.gd` 第一版等 20 帧、改 25 帧，**两个都会偶发读到旧槽号**，
+表现为"G 键切不到槽 4"的假失败。改成轮询等 `ActiveSlot == wantSlot` 后彻底稳定。
+
+> **这和 §8.10 是同一条教训的第三次出现**：
+> 状态在物理帧里变，就要**轮询到它变**，而不是猜一个帧数。
+> 每次"多等一点"都只是把窗口推远，不是消除竞态。
+
+### AC5. 又踩了"断言计数不一致"
+
+`play.gd` 第 4 步原来写：
+```gdscript
+if not backSlot:
+    _check(false, "按 1 后切回主武器槽")
+```
+**通过时不计数、失败时计数** —— 断言总数在 14/15 之间跳，
+`EXPECTED_CHECKS` 的"测试有没有跑完"检查就失去了意义。
+改成无条件 `_check(backSlot, ...)`，并把 `EXPECTED_CHECKS` 修正为 **15**（原来漏计一项）。
+
+### AC6. 最终结果
+
+```
+smoke        冒烟全部通过
+test:play    结果: 全部通过 (15 项操作断言)   ← 连跑 12 次全过
+test:map2    装配通过
+test:mode2   装配通过
+test:bomb    阶段推进验证通过
+test:pausegate 闸门验证通过
+test:netmode 装配通过
+test:weapons 武器系统验收通过  ← 新增
+ts:check     通过
+dotnet build 0 错误
+```
+
+`play.gd` 从 §W3 记录的 **3/6** 一路修到 **12/12**，
+且断言数从"会跳的 14/15"修正为**固定的 15**。

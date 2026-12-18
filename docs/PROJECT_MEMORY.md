@@ -306,7 +306,7 @@
 6. **keycode 一定核对**：Tab = 4194306，ESC = 4194305。
    曾用 ESC 的码去测 Tab，那两项"通过"是假通过。
 
-**当前 14 项断言**（全部观测式 + 物理帧轮询，**实测 22/24**，见 §8.10）：
+**当前 15 项断言**（全部观测式 + 物理帧轮询，**实测 12/12**，见 §8.10 / §AC）：
 W 位移 / 左键开火 / 按2切枪 / R 换弹 / Ctrl 蹲下 / Ctrl 起身 / 空格跳跃 /
 Shift 静步 / V 近战 / G 投掷 / Q 回枪 / ESC 暂停 / Tab 计分板显示 / Tab 隐藏
 
@@ -681,6 +681,50 @@ if (!alive)        { _reloadQueued = false; _slotQueued.Clear(); }
 > **"装配通过"离"能玩"还差一整层。**
 > 爆破模式的装配、阶段机、C4 发放全对了，但机器人不会玩 ——
 > 只有真跑一局看日志才知道。
+
+---
+
+---
+
+### 8.15 "弹药不适用"是一个显式的值，不是 0（第十七轮，见 ISSUES_LOG §AC）
+
+`WeaponDef` 的字段默认值是 `Mag = 30` / `MaxReserve = 120`，
+而 `weapons.yaml` 的 `melee:` / `throwable:` 段**没有弹匣字段**
+（近战靠 swing_time，投掷物靠 count）。
+于是刀读出来也是 `MagSize=30 / MaxReserve=120`。
+
+**后果**：拿着一把刀，HUD 右下角显示"30 / 120"，带弹药比例条，
+弹匣为 0 时还会喊"按 R 装填"。
+
+**修法**：让"不适用"成为显式的 `-1`。
+```csharp
+public bool AmmoApplicable => Current?.Def == null || Current.Def.IsGun;
+public int MagAmmo     => AmmoApplicable ? (Current?.MagAmmo ?? 0) : -1;
+public int ReserveAmmo => AmmoApplicable ? (Current?.ReserveAmmo ?? 0) : -1;
+public int MagSize     => AmmoApplicable ? (Current?.MagSize ?? 0) : -1;
+```
+`HudRoot` 在 `ammoNA` 时不画数字/比例条/装填提示；
+`SetAmmo` 里 `-1` 不参与 `_magSize` 推断。
+`MatchRunner` 自检改成 `if (MagAmmoNow < -1 || MagAmmoNow == 0)`。
+
+> **不去改 weapons.yaml 的默认值**：那会让 `Mag` 变 0，
+> 而一堆地方按"弹匣 > 0"判断，改动面远大于引入显式 `-1`。
+> **显式的"不适用"比"悄悄变成 0"安全。**
+
+**教训**：
+> 两个不同类别的数值**一模一样**，往往是"都没读到配置、都吃了字段默认值"的指纹。
+> 排查数值问题时，先看"这些值是不是来自同一处默认"。
+
+### 8.16 断言计数必须"无论成败都计一次"（第十七轮，§AC5）
+
+`play.gd` 原来写 `if not backSlot: _check(false, ...)` ——
+**通过时不计数、失败时计数**，断言总数在 14/15 之间跳，
+`EXPECTED_CHECKS` 的"测试有没有跑完"检查因此失效。
+
+`EXPECTED_CHECKS` 已修正为 **15**（原来漏计一项）。
+
+> 新增断言时先问：**它通过的时候会计数吗？**
+> 只在失败分支里调 `_check` 的写法一律是错的。
 
 ---
 
@@ -1382,3 +1426,16 @@ script-shell=bash
 > **批量改配置后用正则时要整份读一遍。**
 > 我替换 `package.json` 时把可执行文件名写重了两遍，
 > 只看 diff 的一行没看出来。
+
+### 8.17 新增测试入口 `npm run test:weapons`（第十七轮）
+
+`tests/SmokeTest/weapons.gd` 验验收清单 §8.1 第 9 项
+（"4 主 + 2 副 + 2 近战 + 2 投掷可切换，参数来自配置表"）：
+
+- 四个槽位的 WeaponInstance 都装上了（用 MagSize/MaxReserve 非全零作代理 ——
+  **不能读 `w.get("Def")`**，WeaponDef 是纯 C# 类，GDScript 读不到，见 §8.7）
+- 持近战时 `AmmoApplicable == false` 且 `MagAmmo == -1`（§8.15）
+- 切回枪械后恢复
+- 1→2→3→4→1 走一圈，**四个槽号都必须出现过**
+
+实测通过，并抓到了 §AC 那个"刀显示 30/120"的 bug。

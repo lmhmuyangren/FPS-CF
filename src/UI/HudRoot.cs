@@ -262,12 +262,21 @@ namespace IronFlow.UI
         }
 
         /// <summary>设置弹药显示 (弹匣 / 备弹)。magSize 传 0 表示"不显示低弹药比例条"。</summary>
+        /// <summary>
+        /// 设置弹药。传入 **-1 表示"弹药不适用"** (近战 / 投掷物)。
+        ///
+        /// <para>为什么需要 -1: <c>WeaponDef</c> 的字段默认值是 <c>Mag = 30</c> /
+        /// <c>MaxReserve = 120</c>, 而 weapons.yaml 的近战与投掷物段没有弹匣字段,
+        /// 于是刀也能读出"30 / 120"。本类的注释早就写了"-1 = 不适用, 例如近战",
+        /// 现在装配层真的会传 -1 过来了。</para>
+        /// </summary>
         public void SetAmmo(int mag, int reserve)
         {
             if (mag == _magAmmo && reserve == _reserveAmmo) return;
             _magAmmo = mag;
             _reserveAmmo = reserve;
-            // 弹匣容量: 没被显式设置过时用"本次见过的最大值"推断, 避免依赖武器表
+            // 弹匣容量: 没被显式设置过时用"本次见过的最大值"推断, 避免依赖武器表。
+            // -1 (不适用) 不参与推断 —— 否则一次切到刀就会把 _magSize 污染成负数。
             if (mag > _magSize) _magSize = mag;
             QueueRedraw();
         }
@@ -540,17 +549,32 @@ namespace IronFlow.UI
             float right = Size.X - m;
             float y = Size.Y - m - 46f;
 
-            string magText = _reloading ? "--" : _magAmmo.ToString();
+            // 【弹药不适用: 近战 / 投掷物】
+            //
+            // 原来这里无条件画 "_magAmmo / _reserveAmmo", 于是拿刀的时候
+            // 右下角显示"30 / 120"还带一条弹药比例条 —— 纯噪声, 而且
+            // "按 R 装填"会对着一把刀喊出来。
+            //
+            // 改成: 不适用时**不画弹药数字与比例条**, 只画武器槽位条 (它自己会说
+            // 当前是哪一格)。空仓提示也一并跳过 —— 近战没有"空仓"这个概念。
+            bool ammoNA = _magAmmo < 0;
+
+            string magText = ammoNA
+                ? ""
+                : (_reloading ? "--" : _magAmmo.ToString());
             Color magCol = _reloading
                 ? HudTokens.TextDim
                 : HudTokens.AmmoColorFor(_magAmmo, _magSize);
 
-            Vector2 magSize = HudTokens.Measure(this, magText, HudTokens.FontXLarge);
-            HudTokens.TextOutlined(this, magText,
-                new Vector2(right - magSize.X, y - 12f), magCol, HudTokens.FontXLarge, 3);
+            if (!ammoNA)
+            {
+                Vector2 magSz = HudTokens.Measure(this, magText, HudTokens.FontXLarge);
+                HudTokens.TextOutlined(this, magText,
+                    new Vector2(right - magSz.X, y - 12f), magCol, HudTokens.FontXLarge, 3);
+            }
 
             // 备弹: 弹匣右侧下方
-            string resText = _reserveAmmo > 0 ? $"/ {_reserveAmmo}" : "";
+            string resText = (!ammoNA && _reserveAmmo > 0) ? $"/ {_reserveAmmo}" : "";
             if (!string.IsNullOrEmpty(resText))
             {
                 Vector2 rs = HudTokens.Measure(this, resText, HudTokens.FontLarge);
@@ -571,9 +595,10 @@ namespace IronFlow.UI
                 HudTokens.TextRight(this, "换弹中", new Vector2(right, y + 34f),
                     HudTokens.AmmoLow, HudTokens.FontSmall);
             }
-            else if (_magAmmo == 0)
+            else if (_magAmmo == 0 && !ammoNA)
             {
-                // 空仓是最需要提醒的状态 —— 用大字直接说
+                // 空仓是最需要提醒的状态 —— 用大字直接说。
+                // ammoNA 时不喊: 近战没有"空仓", 对着刀喊"按 R 装填"是噪声。
                 HudTokens.TextRight(this, "按 R 装填", new Vector2(right, y + 34f),
                     HudTokens.AmmoEmpty, HudTokens.FontSmall);
             }

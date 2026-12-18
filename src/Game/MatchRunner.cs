@@ -234,7 +234,11 @@ namespace IronFlow.Game
                 // 活着时复活倒计时必须是负数; 血量/弹药必须已被喂过
                 if (_hud.HealthNow <= 0f) problems.Add($"HUD 血量未喂入 ({_hud.HealthNow})");
                 if (_hud.ArmorNow <= 0f) problems.Add($"HUD 护甲未喂入 ({_hud.ArmorNow})");
-                if (_hud.MagAmmoNow <= 0) problems.Add($"HUD 弹匣未喂入 ({_hud.MagAmmoNow})");
+                // 弹药: **-1 是合法值**, 表示"当前武器没有弹药概念" (近战/投掷物)。
+                // 只有"既不是 -1、又不大于 0"才是没喂进去 —— 也就是 0 或更小的非 -1 值。
+                // 原来写的是 `<= 0`, 玩家一开局切到刀就会误报"弹匣未喂入"。
+                if (_hud.MagAmmoNow < -1 || _hud.MagAmmoNow == 0)
+                    problems.Add($"HUD 弹匣未喂入 ({_hud.MagAmmoNow})");
                 if (_hud.RespawnCountdownNow >= 0f)
                     problems.Add($"HUD 复活倒计时异常 ({_hud.RespawnCountdownNow})");
             }
