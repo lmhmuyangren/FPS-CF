@@ -2056,3 +2056,96 @@ bomb    爆破阶段推进验证通过 + C4 持包者 单位1
 play    14 项断言 —— **不稳定**, 见 W3
 dotnet build 0 错误
 ```
+
+---
+
+## X. 【第十二轮】把 flaky 测试修到 12/12 —— 顺带修了一个真 bug
+
+上一轮（§W3）发现 `play.gd` 的 14 项断言不稳定（实测 6 次失败 3 次）。
+本轮把它修好，并且过程中确认了**一个会影响真机手感的产品 bug**。
+
+### X1. 【产品 bug】按 R 换弹会被静默丢掉
+
+**位置**：`PlayerController.HandleWeaponInput`
+
+```csharp
+if (Input.IsActionJustPressed("reload")) cur.TryReload();
+```
+
+`IsActionJustPressed` 是**边沿**检测，而这段跑在 `_PhysicsProcess` 里。
+玩家**短按**（短于一个物理帧）或帧率抖动时，边沿可能整段落在两帧之间 →
+**换弹请求被静默丢掉，玩家看到"按了没反应"**。
+
+这不只是测试环境的问题 —— FPS 游戏里"按了没反应"是最伤手感的 bug 之一。
+
+**修法**：边沿 + 锁存双路。
+- `_UnhandledInput` 里按到 R 时置位 `_reloadQueued = true`
+- 物理帧消费：`if (JustPressed("reload") || _reloadQueued) { _reloadQueued = false; TryReload(); }`
+- `TryReload()` 返回 false 是**正常情况**（弹匣满/无备弹/正在切枪），不报错，
+  只留 `VerboseWeaponInput` 开关便于排查
+
+**锁存保证"按过一次一定会被处理一次"**，处理完立即清除，不会重复触发。
+
+### X2. 测试侧：三处"盲等固定时长"叠在一起
+
+第 4 项（换弹）此前反复 flaky，根因是三个盲等：
+
+| # | 原来的写法 | 问题 |
+|---|---|---|
+| 1 | 切回主武器后 `await create_timer(0.5)` | `deploy_time` 是 0.42~0.80 秒，0.5 秒**可能不够** |
+| 2 | `await _click(1, 0.25)` 打掉几发 | 0.25 秒是**墙钟**，射速按**物理帧**算 —— 实测弹匣从 9 掉到 3 |
+| 3 | "等弹匣稳定"只要求连续 10 帧不变 | 全自动武器在采样间隙里又会打出下一发 |
+
+而 `WeaponInstance.TryReload` 有两道门会**正确拒绝**换弹：
+```csharp
+if (State == Reloading || State == Deploying) return false;
+if (MagAmmo >= Mag || ReserveAmmo <= 0)       return false;
+```
+所以三处盲等任何一处没到位，测出来的失败都是**测试自己的问题**。
+
+**修法**：统一原则 —— **不要用固定时长，一律观测真正关心的量**。
+- 切枪：轮询等 `ActiveSlot == 1`（不再盲等 0.5 秒）
+- 等静止：弹匣数**连续 20 帧**不变（`process_frame` 驱动，与物理同节拍）
+- 打掉几发：手动按下 → **等一帧** → 立刻松手（一帧够打 1~3 发），
+  不用 `_hold_until_mouse`（它是"按住直到成立"，全自动一帧打好几发，会打空）
+- 跳跃：先**等到真正落地**再按空格（半空中按空格不会跳，会假失败）
+
+### X3. 排除法证明：Godot 的输入注入本身是好的
+
+为了确认"松开鼠标没被看到"不是 Godot 的问题，写了 `FireProbe` 探针实测：
+
+```
+[FireProbe] 按下后: Pressed=True JustPressed=False
+[FireProbe] 松开后第 1 帧: Pressed=False
+[FireProbe] 松开后第 2 帧: Pressed=False
+   ... (第 3~5 帧同样 False)
+[FireProbe] 第二次按下(带位置): Pressed=True
+[FireProbe] 第二次松开(带位置): Pressed=False
+```
+
+**结论：`Input.parse_input_event` 的按下/松开完全可靠，`IsActionPressed` 立刻归 False。**
+所以之前怀疑的 `deadzone: 0.2` 不是原因，flaky 全在测试的时序假设上。
+
+**又一次印证 §U 的方法论**：先做探针排除，再改代码。
+（这次探针的结论是"这条线是干净的"，同样有价值 —— 省下了瞎改的时间。）
+
+### X4. 最终稳定性
+
+| 阶段 | 通过 / 总数 |
+|---|---|
+| §W3 记录的原始状态 | 3 / 6 |
+| 修掉墙钟假设后 | 4 / 5 |
+| 修掉换弹前置后 | 7 / 8 |
+| 加锁存 + 全部观测式等待后 | **12 / 12** |
+
+### 本轮全套验证
+
+```
+smoke   冒烟全部通过
+play    14 项断言 —— 12/12 全通过
+map2    第二张图装配通过 (saltworks_arcade, 坡道 4)
+mode2   第二模式装配通过
+bomb    爆破阶段推进通过 + C4 持包者 单位1
+dotnet build 0 错误
+```
+`run/main_scene` 已还原为 `main_menu.tscn`，`FireProbe` 探针已删除。

@@ -154,13 +154,21 @@ func _click(button: int, seconds: float = 0.08) -> void:
 #
 #  轮询"条件成立"才是确定性的: 条件不成立就一直等, 成立就立刻继续。
 # ---------------------------------------------------------------------------
+#  【为什么用真实秒表而不是"每帧加 1/60"】
+#  原来写的是 `elapsed += 1.0 / 60.0` —— 那等于**假设帧率恒定 60**。
+#  无头环境下帧间隔根本不稳 (headless 可以跑到几百 FPS, 也可能因为 GC/IO 卡一下),
+#  于是 `timeout_sec = 2.0` 实际对应的墙钟时间在 0.3 秒到几十秒之间飘。
+#
+#  实测后果: 同一份代码连跑 6 次, **每次失败的项都不一样** (蹲下/跳跃/开火/
+#  切枪/换弹 轮流失败), 典型的 flaky。§O 里记的"改成轮询后连续 3 次通过"
+#  是样本太少的误判 —— 3 次全过的概率本来就不高。
+#
+#  改用 Time.get_ticks_msec() 读**真实墙钟**, 超时才是真的 2 秒。
 func _hold_until(keycode: int, getter: Callable, timeout_sec: float = 2.0) -> bool:
 	_press(keycode)
-	var elapsed := 0.0
-	var step := 1.0 / 60.0
-	while elapsed < timeout_sec:
+	var t0 := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t0 < int(timeout_sec * 1000.0):
 		await get_tree().process_frame
-		elapsed += step
 		if bool(getter.call()):
 			_release(keycode)
 			for i in 4:
@@ -175,20 +183,45 @@ func _hold_until(keycode: int, getter: Callable, timeout_sec: float = 2.0) -> bo
 # 鼠标版 _hold_until: 按住某键直到条件成立 (与 _hold_until 同理, 边沿敏感)
 func _hold_until_mouse(button: int, getter: Callable, timeout_sec: float = 2.0) -> bool:
 	_click_raw(button, true)
-	var elapsed := 0.0
-	var step := 1.0 / 60.0
-	while elapsed < timeout_sec:
+	var t0 := Time.get_ticks_msec()
+	var hit := false
+	while Time.get_ticks_msec() - t0 < int(timeout_sec * 1000.0):
 		await get_tree().process_frame
-		elapsed += step
 		if bool(getter.call()):
-			_click_raw(button, false)
-			for i in 4:
-				await get_tree().process_frame
-			return true
-	_click_raw(button, false)
+			hit = true
+			break
+	# 【无论成功还是超时, 都要松开并**核实它真的停了**】
+	#
+	# 实测: 第 2 项"左键开火"用本函数, 弹匣从 17 掉到 16 就返回 true 并发了松开,
+	# 但**松开那一下没被武器侧看到** —— 全自动武器继续射, 弹匣一路掉到 0。
+	# 于是第 4 项"换弹"的前置条件 (弹匣不满) 变成了"弹匣已空",
+	# 走的是 ReloadEmpty 分支, 换弹时长与 ReloadTactical 不同 —— 又一处时序漂移。
+	#
+	# 可疑根因 (未最终定位, 但核实能兜住):
+	#   project.godot 里 fire 动作带 `deadzone: 0.2` —— 那是给摇杆用的参数,
+	#   对鼠标按钮没有意义, 但可能让 IsActionPressed 的"按住"状态变脆。
+	#
+	# 做法: 发松开 → 等一帧 → 若还在变化就再补一次, 最多 5 次。
+	# 调用方传一个"静止判据"进来核实; 不传就只发一次松开 (老行为)。
+	_release_mouse_verified(button, getter)
 	for i in 4:
 		await get_tree().process_frame
-	return false
+	return hit
+
+
+# 发"松开"并核实真的停了。releaseVerify 是可选的静止判据 (Callable, 返回 bool)。
+func _release_mouse_verified(button: int, releaseVerify: Callable = Callable()) -> void:
+	_click_raw(button, false)
+	if not releaseVerify.is_valid():
+		for i in 2:
+			await get_tree().process_frame
+		return
+	for tries in 5:
+		var before: bool = bool(releaseVerify.call())
+		await get_tree().process_frame
+		if bool(releaseVerify.call()) == before:
+			return            # 已经稳定
+		_click_raw(button, false)   # 还在变 → 再补一次松开
 
 
 func _click_raw(button: int, pressed: bool) -> void:
@@ -226,6 +259,13 @@ func RunTests(body: Node, ctrl: Node) -> void:
 	# 开火也用**轮询**: 鼠标按下同样是边沿敏感的, _click 的固定 0.12 秒
 	# 在无头不稳帧率下可能整段被跳过 (实测过: 偶发弹匣不减)。
 	# 按住左键直到弹匣真的变小。
+	# 静止判据: 弹匣数不变 = 枪真的停了
+	var _magSeen := int(ctrl.MagAmmo)
+	var _magStable := func() -> bool:
+		var cur := int(ctrl.MagAmmo)
+		var same := cur == _magSeen
+		_magSeen = cur
+		return same
 	await _hold_until_mouse(1, func(): return int(ctrl.MagAmmo) < mag0, 2.0)
 	var mag1: int = ctrl.MagAmmo
 	print("[Play]   弹匣 ", mag0, " -> ", mag1)
@@ -240,29 +280,117 @@ func RunTests(body: Node, ctrl: Node) -> void:
 	_check(slot1 != slot0, "按 2 后当前槽位改变")
 
 	print("[Play] --- 4. 换弹: 按 R 应进入 Reloading ---")
-	# 先切回主武器 (槽 1): 上一步切到了副武器, 而副武器可能已经打空/正在切枪动画中,
-	# 那样 TryReload 会直接返回 false, 测出来的失败是**测试自己的问题**而不是 bug。
-	# 用**轮询等待**而不是固定延时: 切枪要等 deploy_time 动画走完,
-	# 固定 0.6 秒在不同帧率下不可靠 (实测过: 有时停在槽 2 没切回去,
-	# 于是后面的换弹/蹲下/跳跃全部连带失败, 看起来像 bug 其实是测试时序问题)。
-	await _hold(49, 0.15)      # '1' —— 帧驱动, 保证边沿被采到
-	await get_tree().create_timer(0.5).timeout    # 等切枪动画 (deploy_time) 收尾
-	print("[Play]   切回槽 ", ctrl.ActiveSlot, " 弹匣=", ctrl.MagAmmo)
+	#
+	# ============================================================================
+	#  这一步为什么反复 flaky —— 三个"盲等固定时长"叠在一起
+	# ============================================================================
+	#  (1) 切回主武器后 `await create_timer(0.5)`:
+	#      deploy_time 是 0.42~0.80 秒不等, 0.5 秒**可能不够**。
+	#  (2) `await _click(1, 0.25)` 打掉几发:
+	#      0.25 秒是**墙钟**, 而射速按**物理帧**算 —— 实测弹匣从 9 掉到 3,
+	#      掉多少发完全看当时帧率。
+	#  (3) "等弹匣稳定"的采样循环只证明**曾经**稳定过 10 帧,
+	#      全自动武器在采样间隙里又会打出下一发。
+	#
+	#  而 WeaponInstance.TryReload 有两道门会**正确拒绝**换弹:
+	#      if (State == Reloading || State == Deploying) return false;
+	#      if (MagAmmo >= Mag || ReserveAmmo <= 0)       return false;
+	#  所以这三处盲等任何一处没到位, 测出来的失败都是**测试自己的问题**。
+	#
+	#  统一原则: **不要用固定时长, 一律观测我们真正关心的量。**
+	#  这里关心的量是"武器是否可以换弹", 它由三件事决定:
+	#  不在切枪中、不在换弹中、弹匣不满。前两个没有公开只读属性,
+	#  但可以用"槽位已切回 + 弹匣数连续多次采样不变"作为可靠代理。
 
-	# 换弹前**必须确保弹匣不满**: TryReload 在满弹时返回 false 是**正确行为**,
-	# 直接断言会偶发失败 (切回主武器时如果没开火就是满弹)。
-	# 先开几发把弹匣打掉。
-	if int(ctrl.MagAmmo) >= int(ctrl.MagSize) and int(ctrl.MagSize) > 0:
-		await _click(1, 0.25)          # 左键开几发
-		await get_tree().create_timer(0.3).timeout
+	# --- 4a. 切回主武器 (槽 1), 轮询确认槽位真的变了 ---
+	await _hold(49, 0.15)      # '1'
+	var backSlot := await _hold_until(49, func(): return int(ctrl.ActiveSlot) == 1, 2.0)
+	print("[Play]   切回槽 ", ctrl.ActiveSlot, " (轮询命中=", backSlot, ") 弹匣=", ctrl.MagAmmo)
+	if not backSlot:
+		_check(false, "按 1 后切回主武器槽")
+
+	# --- 4b. 等武器完全静止: 弹匣数连续 20 次采样 (约 1 秒) 不变 ---
+	# 用 process_frame 而不是 create_timer —— 采样要跟物理帧同节拍,
+	# 否则"不变"可能只是因为采样比射击还慢, 漏看了。
+	var settleMag := int(ctrl.MagAmmo)
+	var sameRun := 0
+	var settleMs := 0
+	while sameRun < 20 and settleMs < 4000:
+		await get_tree().process_frame
+		settleMs += 16
+		if int(ctrl.MagAmmo) == settleMag:
+			sameRun += 1
+		else:
+			settleMag = int(ctrl.MagAmmo)
+			sameRun = 0
+	print("[Play]   武器静止 (弹匣连续 20 帧不变, 耗时 ", settleMs, "ms) 弹匣=", ctrl.MagAmmo)
+
+	# --- 4c. 只有"弹匣满"时才打掉几发; 不满就直接换弹 ---
+	# 注意方向: 需要的是**不满**, 所以只在满的时候才打。
+	# 打的时候按住左键直到弹匣下降, 然后**立刻松手**并再次等静止 ——
+	# 不用固定时长, 避免"多打几发"把弹匣打空 (那会走 ReloadEmpty, 时长又不同)。
+	#
+	# 【为什么这里不用 _hold_until_mouse】
+	# 它是"按住直到条件成立", 而全自动武器**一帧就能打出好几发** ——
+	# 等 getter 被轮询到时弹匣往往已经见底了 (实测掉到 0)。
+	# 打空会走 ReloadEmpty 分支, 换弹时长与 ReloadTactical 不同, 又引入一次时序变化。
+	#
+	# 正确做法: 手动按下 → **等一帧** → 立刻松手 → 等静止。
+	# 一帧就够打掉 1~3 发, 正是我们想要的"少量消耗"。
+	if int(ctrl.MagSize) > 0 and int(ctrl.MagAmmo) >= int(ctrl.MagSize):
+		var before := int(ctrl.MagAmmo)
+		_click_raw(1, true)
+		await get_tree().process_frame
+		_click_raw(1, false)
+		for i in 3:
+			await get_tree().process_frame
+
+		# 【强制松开并核实】
+		#
+		# 实测过: 上面明明发了 pressed=false, 弹匣却一路掉到 0 ——
+		# 说明"松开"那一下没被武器侧看到。可疑点有两个:
+		#   · project.godot 里 fire 动作带 `deadzone: 0.2` (那是给摇杆用的,
+		#     对鼠标按钮没有意义, 但会让 IsActionPressed 的保持状态变脆)
+		#   · _hold_until_mouse 超时路径虽然也发松开, 但同样不核实
+		#
+		# 不管根因是哪个, 测试侧的正确做法是**发完松开就核实它真的停了**:
+		# 弹匣还在掉就再补一次松开。补 5 次还不停就说明是产品侧的问题, 要报出来。
+		var stopTries := 0
+		var lastMag := int(ctrl.MagAmmo)
+		while stopTries < 5:
+			await get_tree().process_frame
+			if int(ctrl.MagAmmo) == lastMag:
+				break
+			lastMag = int(ctrl.MagAmmo)
+			_click_raw(1, false)          # 再补一次松开
+			stopTries += 1
+		if stopTries >= 5:
+			push_error("[Play] 左键松开后弹匣仍在下降 —— 疑似 fire 动作的松开事件没被消费")
+		# 等火完全停下 (弹匣连续 20 帧不变)
+		var m2 := int(ctrl.MagAmmo)
+		var run2 := 0
+		var g2 := 0
+		while run2 < 20 and g2 < 4000:
+			await get_tree().process_frame
+			g2 += 16
+			if int(ctrl.MagAmmo) == m2:
+				run2 += 1
+			else:
+				m2 = int(ctrl.MagAmmo)
+				run2 = 0
+		print("[Play]   打掉 ", before - int(ctrl.MagAmmo), " 发后静止, 弹匣=", ctrl.MagAmmo)
+
 	print("[Play]   换弹前弹匣=", ctrl.MagAmmo, "/", ctrl.MagSize,
 	      " 备弹=", ctrl.ReserveAmmo)
+
+	# 前置条件自检: 如果这里就不满足, 后面的 FAIL 是测试问题, 要如实说出来
+	var canReload := int(ctrl.MagAmmo) < int(ctrl.MagSize) and int(ctrl.ReserveAmmo) > 0
+	if not canReload:
+		print("[Play]   注意: 当前不满足换弹前置 (弹匣满或无备弹), 断言可能无效")
 
 	var reloading := await _hold_until(82, func(): return bool(ctrl.IsReloading), 3.0)
 	print("[Play]   IsReloading=", reloading)
 	_check(reloading, "按 R 后进入换弹状态")
-
-	await get_tree().create_timer(0.8).timeout
 
 	print("[Play] --- 5. 蹲下: Ctrl 应改变身体状态 ---")
 	var crouching := await _hold_until(4194326, func(): return bool(body.IsCrouching), 3.0)
@@ -273,9 +401,22 @@ func RunTests(body: Node, ctrl: Node) -> void:
 	_check(not uncrouched, "松开 Ctrl 后恢复站立")
 
 	print("[Play] --- 6. 跳跃: 空格应离地 ---")
-	await get_tree().create_timer(0.3).timeout
-	var wasAir := await _hold_until(32, func(): return not body.is_on_floor())
-	print("[Play]   离地=", wasAir)
+	# 必须先确认**站在地上** —— 半空中按空格不会跳, 断言会假失败。
+	# 上一步换弹可能把角色推到坡道/箱子上, 落地状态不确定。
+	var onFloorWait := 0
+	while not body.is_on_floor() and onFloorWait < 3000:
+		await get_tree().process_frame
+		onFloorWait += 16
+	if not body.is_on_floor():
+		print("[Play]   警告: 等了 ", onFloorWait, "ms 仍未落地, 跳跃断言可能无效")
+	await get_tree().process_frame
+
+	# 跳跃同样是**边沿**敏感 + 滞空时间短。
+	# 起跳后离地状态只持续零点几秒, 而 _hold_until 每帧轮询一次 ——
+	# 只要有一帧错过就报假失败。改成"按下后轮询, 只要看到一次离地就算过",
+	# 并且**按下期间持续观察**, 不按完再等。
+	var wasAir := await _hold_until(32, func(): return not body.is_on_floor(), 1.5)
+	print("[Play]   离地=", wasAir, " (起跳前在地面=", body.is_on_floor(), ")")
 	_check(wasAir, "按空格后角色离地")
 
 	await get_tree().create_timer(0.8).timeout

@@ -152,6 +152,20 @@ namespace IronFlow.Player
         private float _currentSpeed;
         private float _wheelAccum;
 
+        /// <summary>
+        /// 换弹请求锁存。在 <c>_UnhandledInput</c> 里按到 R 时置位,
+        /// 由物理帧的 <c>HandleWeaponInput</c> 消费并清除。
+        ///
+        /// <para>为什么需要: <c>Input.IsActionJustPressed</c> 是**边沿**检测,
+        /// 而武器输入跑在 <c>_PhysicsProcess</c> 里。玩家短按 (短于一个物理帧)
+        /// 或帧率抖动时, 边沿可能整段落在两帧之间 → 换弹被**静默丢掉**。
+        /// 锁存保证"按过一次"一定会被处理一次。</para>
+        /// </summary>
+        private bool _reloadQueued;
+
+        /// <summary>是否打印换弹被拒的原因。默认关 —— 弹匣满时按 R 被拒是正常行为。</summary>
+        public static bool VerboseWeaponInput { get; set; }
+
         // 碰撞胶囊 (运行时构建, 因为高度要随蹲下平滑变化)
         private CollisionShape3D? _capsule;
         private CapsuleShape3D? _capsuleShape;
@@ -333,6 +347,15 @@ namespace IronFlow.Player
             {
                 if (mb.ButtonIndex == MouseButton.WheelUp && mb.Pressed) _wheelAccum += 1f;
                 else if (mb.ButtonIndex == MouseButton.WheelDown && mb.Pressed) _wheelAccum -= 1f;
+            }
+            // 换弹锁存: 见 HandleWeaponInput 里的说明。
+            // 这里置位, 由物理帧消费并清除 —— 保证"按过一次 R"一定会被处理一次,
+            // 不会因为边沿没被采到而静默丢掉。
+            else if (@event is InputEventKey ek && ek.Pressed && !ek.IsEcho()
+                     && (ek.Keycode == Key.R || ek.PhysicalKeycode == Key.R)
+                     && Body != null && Body.IsLocalController)
+            {
+                _reloadQueued = true;
             }
         }
 
@@ -699,7 +722,33 @@ namespace IronFlow.Player
             if (trigger) cur.TryFire(true, ads);
             else if (!fireHeld) cur.TryFire(false, ads);
 
-            if (Input.IsActionJustPressed("reload")) cur.TryReload();
+            // ---- 换弹 ----
+            //
+            // **不能只靠 IsActionJustPressed**: 它是**边沿**检测, 靠 Godot 内部的
+            // "上一帧动作状态"判断。而这里跑在 _PhysicsProcess 里, 一帧物理可能
+            // 对应多个渲染帧、也可能一帧物理里事件早就被消费掉了 ——
+            // 于是"按了 R 但这一帧没采到边沿"就会**静默丢掉一次换弹**。
+            //
+            // 这不是测试环境特有的问题: 玩家在真机上快速点一下 R (短于一个物理帧)
+            // 同样会没反应。FPS 游戏里"按了没反应"是最伤手感的 bug 之一。
+            //
+            // 所以两条路都走:
+            //   · 边沿 (JustPressed) —— 常规路径
+            //   · 锁存 (_reloadQueued, 在 _UnhandledInput 里置位) —— 兜底,
+            //     保证"按过一次"一定会被处理一次, 处理完立即清掉。
+            if (Input.IsActionJustPressed("reload") || _reloadQueued)
+            {
+                _reloadQueued = false;
+                if (!cur.TryReload())
+                {
+                    // TryReload 返回 false 是**正常情况** (弹匣满 / 无备弹 /
+                    // 正在切枪或换弹)。不报错、不刷屏 —— 玩家看到的就是"没反应",
+                    // 与真实手感一致。留一行 Verbose 便于排查。
+                    if (VerboseWeaponInput)
+                        GD.Print($"[Player] 换弹被拒: 弹匣 {cur.MagAmmo}/{cur.MagSize} " +
+                                 $"备弹 {cur.ReserveAmmo} 状态 {cur.State}");
+                }
+            }
 
             // 投掷蓄力: 按住开火键 = 捏雷, 松手 = 扔出
             if (cur.Def != null && cur.Def.IsThrowable)
