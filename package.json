@@ -18,6 +18,7 @@
     "test:bomb": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/bomb.tscn",
     "test:pausegate": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/pausegate.tscn",
     "test:netmode": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/netmode.tscn",
+    "test:tdmwin": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/tdmwin.tscn",
     "test:feedback": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/feedback.tscn",
     "test:weapons": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/weapons.tscn",
     "test:perf": "./tools/godot/Godot_v4.8-stable_mono_win64.exe --headless --path . --scene tests/SmokeTest/perf.tscn"

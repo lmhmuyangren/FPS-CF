@@ -186,6 +186,24 @@ namespace IronFlow.AI
         private float _repositionTimer;
         private float _guardHoldTimer;
 
+        // ---- 目标物赶路状态 (爆破模式下包/拆包的"走过去") ----
+
+        /// <summary>
+        /// 上一次为"下包/拆包"设的导航目标。**只在它变化时才 ClearGoal + SetGoal。**
+        ///
+        /// <para>原来每次 Tick 都无条件 ClearGoal + SetGoal, 这不只是浪费:
+        /// <see cref="BotNavigator.SetGoal"/> 会把卡住检测的锚点复位
+        /// (_stuckAnchor / _stuckAnchorTime / _lastProgressTime), 于是
+        /// <c>UpdateStuckDetection</c> 的"2.5 秒内位移不足 0.35 米"判定
+        /// **每 0.12 秒就被清一次, 永远不会触发** —— 撞墙/走不通的机器人
+        /// 会一直朝同一个走不到的点推, 从不换目标。</para>
+        /// </summary>
+        private Vector3 _objectiveGoal;
+        private bool _hasObjectiveGoal;
+
+        /// <summary>赶路预算耗尽的时刻 (秒, 引擎时钟)。用完就不再强行赶路。</summary>
+        private float _objectiveTravelDeadline;
+
         private readonly List<NavNode> _patrolRoute = new();
         private int _patrolIndex;
         private bool _routeReversed;
@@ -309,6 +327,7 @@ namespace IronFlow.AI
             Target = null;
             _planting = false;
             _objectiveProgress = 0f;
+            ClearObjectiveTravel();
             _shotsInBurst = 0;
             _burstTimer = 0f;
             _reactionTimer = 0f;
@@ -431,6 +450,7 @@ namespace IronFlow.AI
 
             Target = null;
             _planting = false;
+            ClearObjectiveTravel();
             Navigator?.ClearGoal();
 
             // respawn_delay_bomb = -1 表示本回合不再复活 —— 那种模式下宿主不会把机器人放回来,
@@ -718,9 +738,27 @@ namespace IronFlow.AI
             var bomb = st.Bomb;
             if (bomb == null || !bomb.Planted) return;
 
-            // C4 的世界坐标: BombIntel 存的是俯视 (PlantX, PlantZ),
-            // 而 MapData.TopDownToWorld 是 (x, h, -y) —— 所以 z 取负。
-            Vector3 bombPos = new(bomb.PlantX, 0f, -bomb.PlantZ);
+            // 【坐标系: PlantX / PlantZ 是**世界坐标**, 不是俯视坐标】
+            //
+            // 写这一行时的假设是"BombIntel 存俯视 (PlantX, PlantZ), 所以要按
+            // TopDownToWorld 的 (x, h, -y) 把 z 取负"。**那个假设是错的。**
+            //
+            // Demolition.CompletePlant 写的是:
+            //     bomb.PlantX = u.GlobalPosition.X;
+            //     bomb.PlantZ = u.GlobalPosition.Z;      // ← 已经是世界 Z
+            //
+            // 所以这里再取一次负, 得到的导航目标是 C4 关于 z=0 的**镜像点**。
+            // 后果: 防守方一路朝镜像点走, 到那儿之后就停住 (镜像点通常落在
+            // 地图外的实心区/墙上, 导航图上最近的节点也就那几个),
+            // **永远进不了 2.2m 的拆包半径** —— 正是"距离从 27 米缩到 12 米
+            // 就再也不动了"的直接原因 (ISSUES_LOG §AE6)。
+            //
+            // 判据: 同一个 PlantZ 在仓库里有两种读法, 而且它们互相矛盾 ——
+            //   · Demolition.WithinDefuseReachFrom / Detonate 按**世界 Z** 用 (正确)
+            //   · 本函数原来按**俯视 y** 用 (错误, 多取了一次负)
+            // 两个消费者打架 = 必有一处错。WithDefuseReach 那条能和玩家路径
+            // 对上 (玩家走 CanDefuse → 同一个 WithinDefuseReach), 所以错的是这里。
+            Vector3 bombPos = new(bomb.PlantX, body.GlobalPosition.Y, bomb.PlantZ);
 
             // 已经在拆了 / 已经够近了 → 交给状态机与 TickBotAutoDefuse
             float dist = body.GlobalPosition.DistanceTo(bombPos);
@@ -729,9 +767,82 @@ namespace IronFlow.AI
             // 交火/撤退中不打断战斗 —— 顶着枪声去拆包等于白给
             if (CurrentState == BotState.Engage || CurrentState == BotState.Retreat) return;
 
-            Navigator?.ClearGoal();
-            Navigator?.SetGoal(bombPos);
-            if (CurrentState != BotState.Reposition) SetState(BotState.Reposition);
+            TravelTo(body, bombPos, 30f);
+        }
+
+        /// <summary>
+        /// 为"目标物赶路"(下包/拆包) 设导航目标, 并保证**没有任何状态机能把它盖掉**。
+        ///
+        /// <para><b>必须挡住 Reposition</b>: 这是"距离在缩短但从没进过 3 米"的第二个真因。
+        /// 调用方原来会 <c>SetState(BotState.Reposition)</c>, 而
+        /// <see cref="TickReposition"/> 在同一批 tick 里跑, 它做的是:
+        /// <code>if (Target == null) { SetState(Patrol); return; }</code>
+        /// 以及
+        /// <code>if (nav.IsPathFinished || stuck) { ...nav.SetGoal(环上某点...); }</code>
+        /// 两条路径都会**把刚设好的 bombPos 目标立刻换成别的目标**。
+        /// 没有敌人时的第一条尤其致命: 切进 Reposition 的第一次 tick 就被打回 Patrol,
+        /// 而 <see cref="TickPatrol"/> 用的是巡逻路线的下一个节点 —— 于是
+        /// "走过去"这一步实际上又被巡逻路线接管了, 只能碰巧路过 C4。</para>
+        ///
+        /// <para>这里不改状态机, 而是把"正在为哪个目标物赶路"记下来,
+        /// 让 <see cref="TickReposition"/> / <see cref="TickPatrol"/> 在赶路期间
+        /// 不要覆盖导航目标。战斗状态 (Engage/Flank) 仍然优先 —— 顶枪拆包是白给。</para>
+        /// </summary>
+        /// <param name="body">执行赶路的单位。</param>
+        /// <param name="goalWorld">目标世界坐标。</param>
+        /// <param name="travelSeconds">赶路预算 (秒)。超时后放弃强推, 让状态机正常接管,
+        /// 避免"永远朝一个走不到的点推"把机器人锁死。</param>
+        private void TravelTo(UnitBody body, Vector3 goalWorld, float travelSeconds)
+        {
+            // 目标变了 (例如 C4 被换点、或从下包切成拆包) → 重新给预算
+            bool goalChanged = !_hasObjectiveGoal
+                || (goalWorld - _objectiveGoal).LengthSquared() > 1.0f;
+
+            float now = (float)(Godot.Time.GetTicksMsec() / 1000.0);
+            if (goalChanged)
+            {
+                _objectiveTravelDeadline = now + travelSeconds;
+                _hasObjectiveGoal = true;
+                _objectiveGoal = goalWorld;
+            }
+            else if (now > _objectiveTravelDeadline)
+            {
+                // 预算用完: 清掉标记, 把导航交还给状态机
+                _hasObjectiveGoal = false;
+                return;
+            }
+
+            var nav = Navigator;
+            if (nav == null) return;
+
+            // 目标没变且路径还在 → 什么都不做。
+            // 原来每 0.12 秒 ClearGoal+SetGoal 一次, 会把 BotNavigator 的卡住检测锚点
+            // 反复复位, 于是 UpdateStuckDetection 永远不成立 —— 走不通的机器人
+            // 会一直朝同一个点推, 从不换路。
+            if (!goalChanged && nav.HasGoal && !nav.IsPathFinished) return;
+
+            nav.ClearGoal();
+            nav.SetGoal(goalWorld);
+        }
+
+        /// <summary>
+        /// 当前是否正在为某个目标物赶路。是 → 状态机不要覆盖导航目标。
+        /// <para>只排除 Reposition / Patrol / GuardSite 这类"移动意图"状态;
+        /// Engage / Flank / Retreat / Alert 是战斗行为, 优先于赶路 (见 <see cref="TickDefuseIntent"/>
+        /// 里"交火中不打断战斗"那条)。</para>
+        /// </summary>
+        private bool IsTravelingForObjectives => _hasObjectiveGoal;
+
+        /// <summary>
+        /// 清掉"正在赶路"标记。**到达目标 / 目标物完成 / 死亡复活 / 死亡期间都必须调**
+        /// —— 它是一个只会被少数出口清掉的锁存状态, 漏一个出口就会永久卡住
+        /// (PROJECT_MEMORY §8.11: 加锁存状态时先问"它什么时候该被丢弃")。
+        /// </summary>
+        private void ClearObjectiveTravel()
+        {
+            _hasObjectiveGoal = false;
+            _objectiveGoal = Vector3.Zero;
+            _objectiveTravelDeadline = 0f;
         }
 
         /// <summary>
@@ -778,6 +889,11 @@ namespace IronFlow.AI
         {
             var nav = Navigator;
             if (nav == null) return;
+
+            // 正在为下包/拆包赶路 → 巡逻路线不要抢目标
+            // (TickPlantIntent / TickDefuseIntent 在本函数**之后**跑, 但下一个 tick
+            // 又从这里开始, 所以巡逻必须在赶路期间主动让路)
+            if (IsTravelingForObjectives) return;
 
             // 走到巡逻点就换下一个
             if (nav.IsPathFinished)
@@ -900,6 +1016,20 @@ namespace IronFlow.AI
             var nav = Navigator;
             var per = Perception;
             if (nav == null || per == null) { SetState(BotState.Patrol); return; }
+
+            // 【正在为下包/拆包赶路 → 不要覆盖导航目标】
+            //
+            // 原来这个函数有两条路会立刻把调用方刚设好的目标物目标换掉:
+            //   ① Target == null → SetState(Patrol) 然后 return
+            //      (紧接着 TickPatrol 用巡逻路线的节点把目标改掉)
+            //   ② IsPathFinished || 卡住 → nav.SetGoal(离目标 preferredRange 的环上某点)
+            // 爆破模式下 C4 常常在几百米外、周围没敌人, ① 几乎每次 tick 都成立,
+            // 于是"走过去"从来没真正生效过。
+            if (IsTravelingForObjectives)
+            {
+                _repositionTimer = 0f;
+                return;
+            }
 
             if (Target == null) { SetState(BotState.Patrol); return; }
 
@@ -1074,17 +1204,13 @@ namespace IronFlow.AI
                     && CurrentState != BotState.Retreat)
                 {
                     Vector3? goal = ObjectiveSiteWorld(body);
-                    if (goal.HasValue)
-                    {
-                        Navigator?.ClearGoal();
-                        Navigator?.SetGoal(goal.Value);
-                        if (CurrentState != BotState.Reposition) SetState(BotState.Reposition);
-                    }
+                    if (goal.HasValue) TravelTo(body, goal.Value, 45f);
                 }
                 return;
             }
 
-            // 站定
+            // 站定 —— 已经到了, 赶路结束, 清掉标记让状态机接管
+            ClearObjectiveTravel();
             Navigator?.ClearGoal();
 
             if (!_planting)

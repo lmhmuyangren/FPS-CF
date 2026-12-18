@@ -3072,3 +3072,126 @@ radar_zoom_out phys=[93]   = ]
 分派时要按这个特点切任务：
 - 交给子智能体：读一片代码、算一批数值、核对一份文档
 - 主智能体自己留：需要反复加诊断打印、跑十几次测试才定位的问题
+
+---
+
+## AG. 【第二十一轮】防守方拆包修好了（子智能体查出的两个独立 bug）+ 团队竞技"打不死人"
+
+### AG1. 子智能体的贡献：我上一轮的诊断只说对了一半
+
+上一轮（§AE6）我写的是"距离在缩短但从没进过 3 米以内"，
+并怀疑"Reposition 状态有别的超时"。**方向对，但根因判错了 —— 实际是两个独立 bug。**
+
+**Bug 1：`PlantZ` 的坐标系我用错了**
+
+`Demolition.CompletePlant` 存的是**世界坐标**：
+```csharp
+bomb.PlantX = u.GlobalPosition.X;
+bomb.PlantZ = u.GlobalPosition.Z;      // ← 已经是世界 Z
+```
+
+而我写的 `TickDefuseIntent` 把它当**俯视坐标**，又取了一次负：
+```csharp
+Vector3 bombPos = new(bomb.PlantX, 0f, -bomb.PlantZ);   // ← 错
+```
+
+导航目标于是变成 C4 关于 z=0 的**镜像点**，机器人朝镜像点走到底就卡死，
+永远进不了 2.2m 半径 —— 这就是"距离缩到 12 米就停"的真因。
+
+**判据是仓库内部自相矛盾**：同一个 `PlantZ`，
+`WithinDefuseReachFrom`（第 1246 行）与 `Detonate`（第 1404 行）都按**世界 Z** 用，
+只有我那一处按俯视 y 用。两个消费者打架，必有一处错 ——
+玩家路径能对上，所以错的是我。
+
+> **同一个字段有两种解读时，去找"另一个消费者怎么用的"。**
+> 不要只看自己刚写的那一行 —— 它看着最顺。
+
+**Bug 2：`BeingDefused` 之谜的答案 —— 没人推进机器人的拆包进度**
+
+`TickBotAutoDefuse` → `BeginObjective` 会写 `_defuseProgress`、
+加进 `_botObjectiving`、置 `BeingDefused = true` —— **然后就没有下一步了**。
+
+`TickObjectiveActors` 只推进 `_plantHeldBy` / `_defuseHeldBy` 两个**单值槽位**，
+而那两个槽位**只由玩家路径写**（`BeginPlant` / `BeginDefuse` 从 `LocalUnit` 取单位）。
+机器人与它们**零交集**。
+
+所以 §AE6 看到的"12 米处 `BeingDefused=True`"跟距离无关：
+那个标志是在"开始拆"的瞬间置的，**置了就没人清、进度恒为 0.00，5 秒永远走不完**。
+
+修法：新增 `TickBotObjectives()`，由 `TickObjectiveActors` 末尾调用，
+遍历 `_botObjectiving` 推进进度。**注意先复制到 List 再遍历** ——
+`AdvanceObjective` → `CancelObjectiveById` 会在枚举过程中改 `_botObjectiving`。
+
+### AG2. 我独立复核了它的结论（没有直接采信）
+
+自己复跑 `bomb.tscn` 三次：
+```
+run 1: 回合=8 赤=0 苍=7 见过下包=true
+run 2: 回合=5 赤=0 苍=4 见过下包=true
+run 3: 回合=9 赤=1 苍=7 见过下包=true
+```
+**防守方真的赢回合了**，拆除生效。子智能体的证据链成立。
+
+### AG3. 【我查到的】团队竞技 480 秒**一个人都没死**
+
+新增 `tests/SmokeTest/tdmwin.gd` 验收 §8.1 第 4 项
+（"团队竞技可完整跑通一局"）。对局**确实会收尾**（480 秒 → `MatchOver=true`），
+但 C# 侧的周期采样暴露了问题：
+
+```
+[Match][诊断] 战斗: 单位 14  受伤 1  死亡 0  血量合计 1389  比分 1:0
+[Match][诊断] 战斗: 单位 14  受伤 1  死亡 0  血量合计 1396  比分 1:0
+[Match][诊断] 战斗: 单位 14  受伤 0  死亡 0  血量合计 1400  比分 1:1
+... (480 秒全程: 死亡恒为 0, 血量合计始终 ~1400 满值, 比分 1:1)
+```
+
+**14 个单位打满 480 秒，零死亡，比分只有 1:1。**
+
+按数值算，伤害应该压过回血：
+```
+理论 DPS = 10.7 发/秒 × 30 伤害 × 25% 命中 ≈ 80 HP/秒
+脱战回血 = 22 HP/秒 (脱战 6 秒后)
+净 = +58 HP/秒
+```
+理论上是**打得死**的。所以问题不在数值，在**命中率**。
+
+**这是下一轮要查的**：机器人明明在开火（弹匣在消耗），
+但几乎打不中人。可疑方向：
+- `AimPoint` 用的是 `CenterPosition`（`GlobalPosition + Up*1.05`），
+  而命中盒 `BodyHitbox` 的位置/尺寸是否对得上
+- `ApplyAimError` 的 2.4 度抖动在 12m 交火距离上的实际散布
+- `preferred_range: 12.0` 与 `fov_deg: 130` 的组合是否让机器人总是侧身
+
+**本轮没有修** —— 需要继续量化命中率，属于"深挖单一 bug"，
+按 §AF4 的分工该由主智能体做。
+
+### AG4. 子智能体的两条诚实报告（值得记下）
+
+1. **"XX 开始拆除 C4" 那行 `PublishFeed` 在 headless 日志里搜不到** ——
+   它走 `Bus.Feed` → `KillFeed` UI，不打 stdout。
+   所以它用"进度 0.17 → 0.98"和"[Demo] 回合 N 结束: C4 被拆除"作为正面断言，
+   **而不是那行播报**，并明确说明"你若想要它在日志里可见，得另加一行
+   `GD.Print` —— 那是产品日志而非临时诊断，我没擅自加"。
+   **这是对的判断。**
+
+2. **胜负天平翻到了另一个极端**：原来进攻方 4:0，现在防守方 7:0 全胜。
+   拆包 5.0 秒 vs 引信 45 秒太宽松。它**没有拍数值**，
+   而是按 §18/§AD 的先例把这条留给人工判断。
+   **这也是对的判断。**
+
+### AG5. 本轮全套验证（11 个入口，全部实跑）
+
+```
+smoke        冒烟全部通过
+test:play    15 项操作断言全部通过
+test:map2    装配通过
+test:mode2   装配通过
+test:bomb    阶段推进验证通过 (+ 防守方会拆包了)
+test:tdmwin  验收通过  ← 新增
+test:pausegate 闸门验证通过
+test:netmode 装配通过
+test:weapons 武器系统验收通过
+test:feedback 基础链路通过
+ts:check     通过
+dotnet build 0 错误
+```

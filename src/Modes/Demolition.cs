@@ -154,6 +154,9 @@ namespace IronFlow.Modes
         /// <summary>正在被机器人推进目标物的单位 id。</summary>
         private readonly HashSet<int> _botObjectiving = new();
 
+        /// <summary><see cref="TickBotObjectives"/> 遍历用的暂存表 (避免枚举中被修改)。</summary>
+        private readonly List<int> _botObjectivesScratch = new();
+
         /// <summary>各单位挂上的"受伤回调", 注销时必须用**同一个委托实例**摘掉。</summary>
         private readonly Dictionary<int, Action<float, bool, Vector3, int>> _damageHooks = new();
 
@@ -918,6 +921,63 @@ namespace IronFlow.Modes
                     _defuseHeldBy = -1;
                     _defuseProgress.Remove(id);
                 }
+            }
+
+            TickBotObjectives(delta);
+        }
+
+        /// <summary>
+        /// 推进**机器人**发起的目标物进度。完成的单位从登记里摘掉。
+        ///
+        /// <para><b>这个函数原本不存在, 是"防守方不会拆包"的第二个真因</b>
+        /// (第一个是 <c>BotBrain.TickDefuseIntent</c> 的坐标符号错, 见那里的注释)。</para>
+        ///
+        /// <para>链路是这样断的: <see cref="TickBotAutoDefuse"/> 在防守方站上 C4 后调
+        /// <see cref="BeginObjective"/>, 它会把 id 加进 <see cref="_botObjectiving"/>、
+        /// 在 <see cref="_defuseProgress"/> 里建一条 0 秒的记录、并置
+        /// <c>Bomb.BeingDefused = true</c> —— **然后就再没有人推进那条记录。**</para>
+        ///
+        /// <para><see cref="TickObjectiveActors"/> 只推进两个**单值槽位**
+        /// (<see cref="_plantHeldBy"/> / <see cref="_defuseHeldBy"/>), 而那两个槽位
+        /// **只由玩家路径写** (<see cref="BeginPlant"/> / <see cref="BeginDefuse"/>
+        /// 从 <see cref="LocalUnit"/> 取单位)。机器人走的是
+        /// <c>BeginObjective</c> → <see cref="_botObjectiving"/> 这条路,
+        /// 与那两个槽位**没有任何交集**。</para>
+        ///
+        /// <para>于是形成一个**看起来在工作、实际上什么都不做**的状态:
+        /// <c>BeingDefused=True</c> 一直是真 (所以 §AE6 观察到"12 米处 BeingDefused=True" ——
+        /// 那个距离根本不是判据, 标志是在"开始拆"的瞬间置的, 之后人还在往包点挤),
+        /// 而 <c>DefuseProgress01</c> 恒为 0.00, 5 秒后也永远不会走到
+        /// <see cref="CompleteDefuse"/>。</para>
+        ///
+        /// <para>注意 <c>BeginObjective</c> 的**下包**分支也有同样的洞: 它把 id 放进
+        /// <see cref="_botObjectiving"/> 和 <see cref="_plantProgress"/>, 期望
+        /// <c>BotBrain.TickPlantIntent</c> 每帧回调 <c>TickObjective</c> 来推进。
+        /// 那条路是通的 (所以下包一直能成功), 但前提是 BotBrain 自己站在包点里。
+        /// 这里统一由模式侧推进之后, 两条路径都不再依赖对方的调用节奏。</para>
+        /// </summary>
+        private void TickBotObjectives(float delta)
+        {
+            if (_botObjectiving.Count == 0) return;
+
+            // 先复制再遍历: AdvanceObjective → CancelObjectiveById 会改 _botObjectiving,
+            // 直接遍历 HashSet 会在枚举过程中被修改。
+            // (ImplicitUsings=disable, 这里不引入 System.Linq —— 一个 List 复制就够)
+            _botObjectivesScratch.Clear();
+            foreach (int id in _botObjectiving) _botObjectivesScratch.Add(id);
+
+            for (int i = 0; i < _botObjectivesScratch.Count; i++)
+            {
+                int id = _botObjectivesScratch[i];
+                var u = UnitById(id);
+                if (u == null || u.State != UnitState.Alive)
+                {
+                    CancelObjectiveById(id);
+                    continue;
+                }
+
+                bool plant = _plantProgress.ContainsKey(id);
+                if (AdvanceObjective(id, delta, plant)) _botObjectiving.Remove(id);
             }
         }
 
