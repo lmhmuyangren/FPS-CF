@@ -96,7 +96,12 @@ namespace IronFlow.MapUI
             }
         }
 
-        /// <summary>当前模式 (由 <see cref="RotateWithPlayer"/> 派生, 只读)。</summary>
+        /// <summary>当前平滑旋转角 (弧度, 画布旋转量)。只读, 供自检/测试断言"地图没有在转"。</summary>
+        public float SmoothedYawRad => _smoothYaw;
+
+        /// <summary>旋转平滑是否已完成首次对齐 (未对齐时 toCanvas 不旋转)。</summary>
+        public bool SmoothYawReady => _smoothYawInit;
+
         public RadarMode Mode => _rotateWithPlayer ? RadarMode.Rotating : RadarMode.NorthFixed;
 
         // ------------------------------------------------------------------
@@ -110,6 +115,18 @@ namespace IronFlow.MapUI
             _zoomMeters = DefaultZoomMeters;
             MouseFilter = MouseFilterEnum.Ignore;   // 雷达永远不抢鼠标, 否则打不了枪
             _fovDeg = ResolveFovDeg();
+
+            // 【把控件矩形摆成方框本身 + 打开裁剪】
+            //
+            // 旋转模式下整张地图会斜过来, 墙线/地面块/POI 文字很容易画到方框外
+            // (切"视野外地块"挡不住整段墙线, 而且旋转后视野对角线是 √2 倍)。
+            // 真窗口截图 02: 橙色 B 区、A 区、境界线都溢出到雷达面板外, 和击杀播报/
+            // 屏幕边缘糊在一起。Control.ClipContents 会把本控件的一切绘制裁到它
+            // 自己的矩形里 —— 所以矩形就是方框本身 (原来控件是 (0,0,0,0), 靠绘制
+            // 时加 MarginPx 偏移)。
+            Position = new Vector2(MarginPx, MarginPx);
+            Size = new Vector2(SizePx, SizePx);
+            ClipContents = true;
 
             // 常驻 HUD: 每帧都要重画, 但输入交给别人处理
             SetProcess(true);
@@ -287,38 +304,57 @@ namespace IronFlow.MapUI
             UnitIntel? local = _state?.Local;
             if (local == null) { _smoothYawInit = false; return 0f; }
 
-            // 旋转模式下"玩家永远朝上" ⇒ 整张图要绕玩家转 -Yaw。
-            // 用角度最短路径插值, 否则跨过 ±PI 时会整圈甩动。
-            float target = -local.Yaw;
+            // 旋转模式下"玩家永远朝上" ⇒ 整张图要绕玩家转 target 角。
+            //
+            // 【角度推导 (契约 §0) —— 原来少了 +PI/2, 整张图永远偏 90°】
+            //   · 契约: yaw=0 朝世界 +X, forward=(cos yaw, 0, −sin yaw);
+            //     俯视 = (x, −z) ⇒ 俯视下的前向 = (cos yaw, sin yaw)。
+            //   · toCanvas 把俯视方向绕中心转 _smoothYaw (标准逆时针 R(θ)),
+            //     R(θ)·(cos yaw, sin yaw) = (cos(yaw+θ), sin(yaw+θ))。
+            //   · 画布 = (d.X, −d.Y): 要让前向落在"屏幕上方" (画布 (0,−1)),
+            //     旋转后的俯视方向必须是 (0, +1) 即角度 PI/2
+            //     ⇒ yaw + θ = PI/2  ⇒  θ = PI/2 − yaw。
+            //   旧代码写 target = −local.Yaw: 玩家朝 +X (yaw=0) 时箭头指向画布右方,
+            //   实测真窗口截图 (02_match_start.png) 里小地图整张斜着转。
+            float target = Mathf.Pi * 0.5f - local.Yaw;
             if (!_smoothYawInit)
             {
-                _smoothYaw = target;
+                _smoothYaw = WrapPi(target);
                 _smoothYawInit = true;
-                return Mathf.Abs(target);   // 首次对齐: 转过 |target| 这么多
+                return Mathf.Abs(_smoothYaw);   // 首次对齐: 转过 |target| 这么多
             }
 
-            // 角度最短路径: 先把差值折算到 [-PI, PI)。
-            // 不用 Mathf.Wrap —— 它的重载解析在 float 实参上不稳 (报 CS1501 "没有采用
-            // 2 个参数的重载"), 而这里的折算自己写更直白也更便宜:
-            //   1) a - 2PI * floor(a / 2PI)  把 a 折到 [0, 2PI)
-            //   2) 再减 2PI                  折到 [-2PI, 0)
-            //   3) > 0 则减 2PI              最终落到 [-PI, PI)
-            float a = target - _smoothYaw;
-            a -= Mathf.Tau * Mathf.Floor(a / Mathf.Tau);
-            a -= Mathf.Tau;
-            float diff = a > 0f ? a - Mathf.Tau : a;
+            // 角度最短路径: 把差值折到 [-PI, PI)。
+            //
+            // 【原实现会让小地图"一直在转" (§用户实测)】
+            // 旧写法:
+            //     a -= Tau * Floor(a / Tau);   // → [0, Tau)
+            //     a -= Tau;                    // → [-Tau, 0)
+            //     diff = a > 0 ? a - Tau : a;  // ← 此时 a 已 ≤ 0, 这个分支只会取到
+            //                                  //   正误差/零误差的情况 → 得到 a−Tau ≈ −2PI
+            // 于是误差为 0 时 diff = −2PI (每帧被甩一整圈), 正误差时也朝反方向绕远路
+            // —— 数值上永远追不上目标, 雷达就停不下来地转。
+            // 正确做法: 一次折算 a - Tau * Floor((a + PI) / Tau) → [-PI, PI)。
+            float diff = WrapPi(target - _smoothYaw);
 
             float t = 1f - Mathf.Exp(-(float)delta * 14f);   // 帧率无关的指数平滑
             float applied = diff * t;
-            _smoothYaw += applied;
 
-            // 把 _smoothYaw 也收进 [-PI, PI), 避免长时间运行后数值无限增大
-            _smoothYaw -= Mathf.Tau * Mathf.Floor((_smoothYaw + Mathf.Pi) / Mathf.Tau);
-            _smoothYaw -= Mathf.Pi;
-            if (_smoothYaw < -Mathf.Pi) _smoothYaw += Mathf.Tau;
+            // _smoothYaw 也收进 [-PI, PI), 避免长时间运行后数值无限增大。
+            // (旧写法在 WrapPi 之后又多减了一次 PI —— 范围其实错位了, 一并换掉。)
+            _smoothYaw = WrapPi(_smoothYaw + applied);
 
             return Mathf.Abs(applied);
         }
+
+        /// <summary>
+        /// 把任意角折算到 [-PI, PI) 的标准写法:
+        /// <c>a - Tau * Floor((a + PI) / Tau)</c>。
+        /// 最短路径插值 (diff) 与角度归一化 (_smoothYaw) 共用这一个定义 ——
+        /// 原来两处各写各的, 一处对一处错。
+        /// </summary>
+        private static float WrapPi(float a)
+            => a - Mathf.Tau * Mathf.Floor((a + Mathf.Pi) / Mathf.Tau);
 
         // ------------------------------------------------------------------
         //  绘制
@@ -328,8 +364,8 @@ namespace IronFlow.MapUI
         {
             MapTheme.EnsureLoaded();
 
-            Vector2 size = new(SizePx, SizePx);
-            Rect2 frame = new(MarginPx, MarginPx, size.X, size.Y);
+            // 方框 = 本控件的整个矩形 (控件已摆在 (MarginPx, MarginPx), 见 _Ready 的裁剪说明)
+            Rect2 frame = new(Vector2.Zero, new Vector2(SizePx, SizePx));
 
             // 底板 + 边框 (先画, 后面所有图形都叠在它上面)
             DrawRect(frame, MapTheme.WithAlpha(MapTheme.PanelColor, Opacity));
@@ -511,8 +547,9 @@ namespace IronFlow.MapUI
         {
             if (_map == null || _markers == null) return false;
 
-            Vector2 size = new(SizePx, SizePx);
-            Rect2 frame = new(MarginPx, MarginPx, size.X, size.Y);
+            // viewportPos 是**视口坐标**; 方框在视口里的位置仍是 (MarginPx, MarginPx) —
+            // 控件自己的 Position 就是 MarginPx (见 _Ready), 所以两者数值一致。
+            Rect2 frame = new(MarginPx, MarginPx, SizePx, SizePx);
             if (!frame.HasPoint(viewportPos)) return false;
 
             // 屏幕坐标 → 俯视坐标: 用投影的逆变换, 而不是另写一套

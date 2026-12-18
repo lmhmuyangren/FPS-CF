@@ -6281,3 +6281,72 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
 就开火 → **隔着墙听到枪声就对着墙开枪**（且 Engage 态下听声换目标还跳过反应延迟）。
 修法：只有 `Perception.CanSee(u)` 才把声音单位锁成 `Target`；
 看不见的声音交给 `per.Memory`（Alert 会去查看那个位置），不当开火目标。
+
+---
+
+## §CR 真人试玩反馈五连：相机不在身上 / 朝向差 90° / 鼠标俯仰反 / 雷达一直在转 / 出生朝地图外（2026-12-19）
+
+用户实操反馈（Godot 真窗口，构建 8ea79d8）：
+"左上角的小地图一直在转 根本没有正确显示; 鼠标不能当方向用; 各种按键也不理 点击不动;
+刚进去的时候角色是在整个地图外面; 地图无法全部正确显示"。
+全部在 headless 探针 + 真窗口截图里复现并定位到**具体一行**：
+
+| # | 缺陷 (一行根因) | 修前实测 | 修后实测 (tests/SmokeTest/aimcamera) |
+|---|---|---|---|
+| 1 | `PlayerController._Ready`: `AddChild(Camera)` → 相机挂在普通 Node 下被 Godot 当**顶层节点** (GlobalTransform == LocalTransform, 不继承身体) | body=(24,0,−3) 时 cam.GlobalPosition=**(0,1.6,0)** (地图角落, 永远不动) | cam=(24, 1.6009, −3), parent=unit_1 (CharacterBody3D), 偏移 (0,1.6,0) |
+| 2 | 相机偏航直接 `DegToRad(YawDeg)`: Godot 相机朝 −Z, 契约 forward=(cos,0,−sin) | yaw=0 时 GetAimRay=**(0,0,−1)**, 契约 **(1,0,0)** (dot=0) | dot=**1.000000** (出生/右移后/低头后/抬头后 4 次) |
+| 3 | 俯仰 `rotation.x = −(PitchDeg+recoil)`: 鼠标上推 → 低头 (InvertY 语义也反) | 鼠标下移 40px: PitchDeg **0→−89 (clamped)**; 上移无反应 | 下移 40px: 0→−5.04° (Δ=期望), ray.y=−0.088; 上移 120px: →+10.08°, ray.y=+0.175 |
+| 4 | 后坐力两轴对调: `_recoilPitch←off.X`(水平), `_recoilYaw←off.Y`(垂直) | 垂直后坐 → 左右晃镜头; 水平 → 压枪口 | `_recoilYaw←off.X`, `_recoilPitch←off.Y` (RecoilModel: X=水平偏航, Y=垂直俯仰) |
+| 5 | `MatchMode.YawTowardMapCenter`: `Atan2(−to.Y, to.X)` 符号反 (俯视 to.Y = −Δz) | 红方 (38,8)→中心 (32,32): **−104°** (背对中心) | `Atan2(to.Y, to.X)` → **+104°** (面向中心) |
+| 6 | `CreateUnit` 初始不设朝向 → yaw=0 (=+X, 红方南缘出生区贴着东缘往外看); 相机 YawDeg 默认 0 还会在首帧覆盖 | 出生 YawDeg=**0.0**, 期望 74.58° | YawDeg=74.5778, 差 0.000004°; 相机 ResetView(Body.GlobalRotation.Y) 初始化 |
+| 7 | `RadarView.UpdateRotation`: wrap 写成 `a-=Tau*Floor(a/Tau); a-=Tau; diff=a>0?a-Tau:a` → 误差 0/正时 diff≈**−2π** 每帧甩整圈; 且 `target=−Yaw` 少 +π/2 | 真窗口截图: 小地图整张斜着转; 负控(旧 wrap 重放): 240 帧不收敛, 4 FAIL | `WrapPi(a)=a−Tau·Floor((a+π)/Tau)`; `target=π/2−Yaw`; 收敛 90°/0°, 30 帧漂移 0.046°, 跨 ±PI 走最短路径 ✓ |
+| 8 | 视图模型: 挂在 WeaponInstance (顶层) 下; 相机与武器**双写** vm.Position; 基准 z=+0.05 在相机**身后**; EquipSlots 装完 4 槽后 Cam.ViewModel 留在槽 4 投掷物 | 真窗口截图 02/03: **第一人称画面里从来没有枪** | PlayerCamera.ViewModel setter Reparent 到相机(旧隐藏); 基准 (0.17,−0.16,−0.42)/开镜 (0,−0.05,−0.30); 武器侧只写 `ViewModelExtra`; SetWeapon 后按 Current 重绑 |
+| 9 | `WallHackProbe.SelfTestDegradedCounter` 的假降级调用触发 9 条 `[AI][降级] ... Map=缺失` 日志 | 用户日志 51–59 / 1567–1575 行 (排查时被它误导成"全员降级") | `BotPerception.SuppressDegradedWarning` 自检期静音(计数照加); 自检仍报 "0 次降级; 基线 9" |
+
+- 负控（§8.33）：把旧 wrap 数学放回 RadarView → aimcamera 4 项 FAIL、exit 1；
+  旧相机挂法/出生朝向 → 第 1 次运行即 FAIL ("相机没跟着身体走" / "出生朝向不是指向地图中心")。
+- 同批自查 (大地图 "无法全部正确显示"): `TacticalMapView.ResetView` 的 fit zoom 只按
+  `Bounds.Size.X` 算 (64/0.92 = 69.6m)。地图区 (去侧栏/顶栏) 宽高比 ≈ 1.53，纵向只覆盖
+  69.6/1.53 = 45.5m < 地图高 64m → 打开大地图时上下各被裁掉 ≈ 9m (真窗口截图 05 左上角
+  "56" 被切半)。改成 `max(Size.X, Size.Y × aspect) / FitZoomFactor` (railyard: 106m)，
+  整图完整居中显示。
+- 顺带: `ViewModelFactory.MuzzleLocal(class)` — 枪口闪光从视图模型根节点移到枪管末端。
+- 真窗口截图 (新 02/03/05/06) 复查时额外抓到两处**视觉布局**问题, 一并修:
+  · 雷达旋转后地图内容/POI 文字/墙线会**溢出方框** (没有裁剪 API, 只靠"跳过视野外地块",
+    而旋转后视野对角线 √2 倍 + 墙线整段画) → `RadarView._Ready` 把控件矩形摆成方框本身
+    `(MarginPx, MarginPx, SizePx, SizePx)` 并 `ClipContents = true`; `_Draw` 的 frame 从
+    `(MarginPx, MarginPx)` 改为 `(0, 0)` (绘制坐标即控件局部)。截图确认: 方框外干净。
+  · `KillFeed` 的"整行文本播报" (`_Feed`, 如 "赤3 … 赤4 爆头") 原来从 `origin=(0, y)` 开始画,
+    整行贴着**屏幕左缘压在雷达上** → 改成按 `Size.X − RightPad` 右对齐 (与击杀行同一列)。
+  · 负控/对比: 修前 02_match_start.png 可见橙色 B 区/文字溢出到雷达框外、播报压雷达;
+    修后 02/03/06 方框外无反绘内容, 播报在右侧栏。
+
+- 新增测试 `tests/SmokeTest/aimcamera.tscn`（已入 `test:all` 与 `test:aimcamera`）。
+- 判断 "鼠标不能当方向" 的口径：相机/移动/枪口/雷达各自按自己的约定从 yaw 出发，
+  三者差 90° 时，**转身感官正常但 W 往侧面走**；相机还不在身上时整段 3D 画面是固定机位。
+
+---
+
+## §CS 测试自身的"判据读不到 / 前提不稳定"（2026-12-19，§CR 回归时发现）
+
+- **play.gd 退出码恒 0**：结尾是 `get_tree().quit()`（默认退出码 0）。上一轮日志里
+  明明写着 `[Play] 结果: 2 项失败 (共执行 17 项)`，`test:all` 的 EXIT 却是 0 —— 与
+  perf.gd §BO 同型：判据会失败，但没人体现在退出码上。改成
+  `quit(1 if (_failures > 0 or _checks < EXPECTED_CHECKS) else 0)`；四处早退 `quit()` → `quit(1)`。
+  smoke.gd 主菜单加载失败同样 `quit(1)`。
+- **play.gd 第 13 项"受击减速"三条不稳定因素**（上一轮实测就栽了两条）：
+  1. 玩家可能已阵亡 → 按 W 速度恒 0.0 → "没跑起来, 本项跳过"（脚本还把它当 1/2 项计入）；
+  2. 玩家身上正挂着机器人打出的 flinch → 基准速度 2.43 (= 5.4×0.45) 而不是 5.4 → 比值 100% 假失败；
+  3. 初始朝向改为"面向地图中心"后，从出生点直走会撞上中央高台 → 速度 0。
+  修：等复活（State==Alive）→ `GrantSpawnProtection(20)`（ApplyDamage 在保护期直接 return，
+  机器人打不动；测试自己的 ApplyHitFlinch 是直接调用不受影响）→ 最多转 4 个 90° 方向找到
+  能跑起来的路；恢复量测提前到最后一击后 20 帧（0.33s > hit_flinch_time 0.28s，避免
+  1.5s 后已经撞墙），若该方向有障碍则掉头 180° 再量。连跑 3 次：受击比值 20% / 22% / 39%
+  （阈值 <55%），恢复 4.9~4.97 / 5.4 m/s，全部通过。
+- `BotAimCamera` 创建后 `RemoveFromGroup("player_camera")` —— PlayerCamera._Ready 会把自己
+  加进该组，而设置面板实时调参走 `GetFirstNodeInGroup("player_camera")`，9 个机器人瞄准
+  相机不该混在里面（顺序一变 FOV/灵敏度就调到机器人身上）。
+- **flinchair.gd 也受"出生朝向改朝中心"影响**: 试验里按 W 直跑 40 帧会撞中央高台 →
+  空中组基线速度掉到 2.96 m/s → "基线速度应接近 5.4" 判定失败 (testall5 EXIT=1 的唯一失败项,
+  非产品缺陷)。修: 开局 `GrantSpawnProtection(20)` 挡外部 flinch; 跑不满 4.5 m/s 就转 90° 重试
+  (最多 4 个方向)。修后连跑 2 次: 地面 0.81 / 空中 0.80、0.84, 全过。

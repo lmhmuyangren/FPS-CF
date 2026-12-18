@@ -77,10 +77,16 @@ namespace IronFlow.MapUI
 
             // 把 Map 置空: 没有几何信息时 MapLosFallback 必定判定完成并计数。
             // 参数取一个远低于地面的点, 保证即使 map 非空也判不出通视。
+            //
+            // 同时静音这次调用的 [AI][降级] 告警: 它是自检注入的假降级, 不是真的
+            // 物理空间没就绪 —— 不静音的话开局会打 9 条 "[AI][降级] ... Map=缺失",
+            // 看起来像全员降级 (排障时被它误导过), 还占掉了"第 1 次"的告警额度。
             var saved = p.Map;
+            bool savedSuppress = p.SuppressDegradedWarning;
             p.Map = null;
+            p.SuppressDegradedWarning = true;
             try { p.MapLosFallback(new Vector3(0f, -50f, 0f), new Vector3(0f, -50f, 900f)); }
-            finally { p.Map = saved; }
+            finally { p.Map = saved; p.SuppressDegradedWarning = savedSuppress; }
 
             var now = DegradedCounters?.Invoke();
             if (now == null || now.Count == 0) return false;

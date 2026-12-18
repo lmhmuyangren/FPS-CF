@@ -64,12 +64,47 @@ namespace IronFlow.Player
         private Vector3 _viewmodelRecoilRot;
         private Node3D? _viewModel;
 
-        /// <summary>视图模型节点 (由 WeaponInstance 挂载), 用于施加后坐力/摆动偏移。</summary>
+        /// <summary>
+        /// 视图模型节点 (由 WeaponInstance 挂载), 用于施加后坐力/摆动偏移。
+        ///
+        /// <para><b>换手就"接管"节点</b>: 设值时把节点挂到本相机下并显示, 旧的隐藏。
+        /// 原来这个属性只存引用 —— 视图模型实际挂在 WeaponInstance (顶层 Node3D) 下,
+        /// 位置却是按**相机局部坐标**写的 ((0.16, −0.14, 0.05)), 结果枪模型在
+        /// 世界原点附近的地面下, 第一人称画面里**从来没出现过枪** (截图 02/03 可见)。</para>
+        /// </summary>
         public Node3D? ViewModel
         {
             get => _viewModel;
-            set => _viewModel = value;
+            set
+            {
+                if (_viewModel == value) return;
+
+                // 旧视图模型隐藏 (不删: 切回该槽位时还要用, 槽位自己持有引用)
+                if (_viewModel != null && GodotObject.IsInstanceValid(_viewModel))
+                    _viewModel.Visible = false;
+
+                _viewModel = value;
+                if (value == null || !GodotObject.IsInstanceValid(value)) return;
+
+                // 挂到相机下: 局部坐标 = 相机坐标 (枪口朝 −Z, 右 +X, 上 +Y),
+                // 与 ViewModelFactory 的建模约定一致。
+                if (value.GetParent() != this)
+                {
+                    Node? oldParent = value.GetParent();
+                    if (IsInsideTree() && value.IsInsideTree()) value.Reparent(this, false);
+                    else { oldParent?.RemoveChild(value); AddChild(value); }
+                }
+                value.Visible = true;
+            }
         }
+
+        /// <summary>
+        /// 武器状态机给的视图模型动作偏移 (换弹下沉 / 切枪抬起 / 挥刀 / 拉栓),
+        /// 相机局部坐标, 由 <c>WeaponInstance.UpdateViewModelMotion</c> 写入。
+        /// <para>为什么不是武器自己写 vm.Position: 两侧同时写同一个 Position 会互相覆盖
+        /// (武器侧 MoveToward 到 (0,0,0) 附近, 相机侧写腰射/开镜基准位)。</para>
+        /// </summary>
+        public Vector3 ViewModelExtra { get; set; }
 
         // ================================================================== 偏好设置接入
 
@@ -183,12 +218,15 @@ namespace IronFlow.Player
             delta = System.MathF.Min(delta, 0.1f);   // 卡顿保护
 
             // ---- 后坐力冲拳 ----
+            // 【RecoilModel 的轴约定: X = 水平偏航, Y = 垂直俯仰】 (见 NextShotOffsetDeg
+            // 返回 `new Vector2(h, v)` 与类注释)。原来这里把 off.X 当俯仰、off.Y 当偏航
+            // —— 两轴对调: 垂直后坐力跑去左右晃镜头, 水平后坐力去压枪口 (还带反号)。
             var r = Recoil;
             if (r != null)
             {
                 var off = r.CurrentOffsetRad;
-                _recoilPitch = Mathf.RadToDeg(off.X);
-                _recoilYaw = Mathf.RadToDeg(off.Y);
+                _recoilYaw = Mathf.RadToDeg(off.X);     // 水平 → 偏航
+                _recoilPitch = Mathf.RadToDeg(off.Y);   // 垂直 → 俯仰 (正值 = 枪口上抬)
             }
             else
             {
@@ -221,21 +259,41 @@ namespace IronFlow.Player
             float bobY = Mathf.Abs(Mathf.Cos(_bobPhase * 2f)) * 0.010f * _bobAmount;
 
             // ---- 应用变换 ----
-            // 注意: 父节点 (身体) 只提供 Y 轴旋转, 这里叠加俯仰与后坐力
+            //
+            // 父节点 = UnitBody (Node3D): 位置跟随 + 只提供 Y 轴旋转 (SyncBodyYaw 写
+            // body.GlobalRotation.y = yaw)。这里只写"相机相对身体"的部分:
+            //
+            //   · 俯仰: 正 = 抬头。原来写的是 −(PitchDeg + recoil): 鼠标上推 → 视角
+            //     往下 (默认 InvertY=False 时上下颠倒), 后坐力也往地下压。
+            //   · 偏航: 身体已经转了 yaw (契约 §0: 身体局部 +X = forward)。
+            //     Godot 相机朝自身 −Z, 所以要再绕 Y 转 −90° 才能让 −Z 对准 +X
+            //     (globally: 前方 = (−cos x·sin(yaw−90°), sin x, −cos x·cos(yaw−90°))
+            //              = (cos x·cos yaw, sin x, −cos x·sin yaw) ✓ 契约 forward)。
+            //     原来直接写 DegToRad(YawDeg + recoilYaw): 在旧结构 (相机顶层) 下
+            //     缺 −90°, 比移动/枪口/小地图的 yaw 永远偏 90°; 现在身体已经转了 yaw,
+            //     这里**不能再写 YawDeg** (会叠加成 2×yaw)。
             Rotation = new Vector3(
-                Mathf.DegToRad(-(PitchDeg + _recoilPitch)),
-                Mathf.DegToRad(YawDeg + _recoilYaw),
+                Mathf.DegToRad(PitchDeg + _recoilPitch),
+                Mathf.DegToRad(_recoilYaw - 90f),
                 0f);
 
-            Position = new Vector3(bobX, eyeHeight - _landingDip + bobY, 0f);
+            // 局部坐标 (父节点=身体): 身体局部 +X = 前向, +Y = 上, +Z = 屏幕右方
+            // (相机朝 −Z 经 −90° 偏航后, 相机的右 = 身体 +Z)。所以横摆 bobX 放在 Z 上。
+            Position = new Vector3(0f, eyeHeight - _landingDip + bobY, bobX);
 
             UpdateViewModel(delta, bobX, bobY);
         }
 
+        /// <summary>腰射时视图模型的基准位 (本相机局部坐标: 右 +X, 上 +Y, 前 −Z)。</summary>
+        private static readonly Vector3 ViewModelHipPos = new(0.17f, -0.16f, -0.42f);
+
+        /// <summary>开镜时收拢到屏幕正中 (照门/准星大致压在屏幕中心)。</summary>
+        private static readonly Vector3 ViewModelAdsPos = new(0f, -0.05f, -0.30f);
+
         private void UpdateViewModel(float delta, float bobX, float bobY)
         {
             var vm = _viewModel;
-            if (vm == null) return;
+            if (vm == null || !GodotObject.IsInstanceValid(vm)) return;
 
             // 视图模型后坐力: 向后 + 上抬, 然后弹回
             var r = Recoil;
@@ -250,12 +308,18 @@ namespace IronFlow.Player
                 _viewmodelRecoilPos = _viewmodelRecoilPos.MoveToward(Vector3.Zero, 3.0f * delta);
             }
 
-            // 开镜时视图模型向屏幕中心收拢
+            // 开镜时视图模型向屏幕中心收拢。
+            //
+            // 【基准深度必须在相机前方 (Z 为负)】Godot 相机朝自身 −Z。
+            // 原来写 z = 0.05 + ... → 枪在眼睛**后面** 5cm, 第一人称根本看不见;
+            // 再加上 ViewModel 之前根本没挂到相机下 (见 ViewModel 属性说明),
+            // 枪模型一直躺在世界原点附近。
             float adsPull = Ads01;
-            vm.Position = new Vector3(
-                0.16f * (1f - adsPull) + bobX * 0.5f,
-                -0.14f * (1f - adsPull) + bobY * 0.5f + _viewmodelRecoilPos.Y,
-                0.05f + _viewmodelRecoilPos.Z * 0.4f);
+            Vector3 basePos = ViewModelHipPos.Lerp(ViewModelAdsPos, adsPull);
+            vm.Position = basePos
+                + new Vector3(bobX * 0.5f, bobY * 0.5f, 0f)
+                + _viewmodelRecoilPos
+                + ViewModelExtra;
         }
 
         /// <summary>

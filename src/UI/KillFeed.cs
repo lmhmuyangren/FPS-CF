@@ -229,12 +229,18 @@ namespace IronFlow.UI
 
         private void DrawLine(KillFeedLine line, Vector2 origin, float alpha)
         {
-            // 整行文本 (非击杀类播报): 直接画, 不带图标
+            // 整行文本 (非击杀类播报): 直接画, 不带图标。
+            // 【必须右对齐】原来从 origin (x = 0) 开始画 —— 整条播报贴着**屏幕左缘**,
+            // 正好压在左上角的雷达上 (真窗口截图 02: "赤3 … 赤4 爆头" 盖住小地图)。
+            // 击杀行是靠右排的 (Size.X − RightPad), 文字播报也跟它同一列。
             if (string.IsNullOrEmpty(line.WeaponId) && string.IsNullOrEmpty(line.Victim))
             {
                 var c = line.InvolvesLocal ? HudTokens.Text : HudTokens.TextDim;
-                HudTokens.DrawText(this, line.Attacker, origin, new Color(c, alpha * 0.92f),
-                    (int)HudTokens.FontSmall);
+                int fs = (int)HudTokens.FontSmall;
+                Vector2 ts = HudTokens.Measure(this, line.Attacker, fs);
+                HudTokens.DrawText(this, line.Attacker,
+                    new Vector2(Size.X - RightPad - ts.X, origin.Y),
+                    new Color(c, alpha * 0.92f), fs);
                 return;
             }
 

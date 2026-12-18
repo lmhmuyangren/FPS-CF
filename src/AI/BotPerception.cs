@@ -178,6 +178,16 @@ namespace IronFlow.AI
         /// <summary>已警告过的次数门槛, 避免降级态下每帧刷日志。</summary>
         private int _degradedWarnLevel;
 
+        /// <summary>
+        /// 自检期静音标志: 装配期 <c>WallHackProbe.SelfTestDegradedCounter</c> 会故意把
+        /// Map 置空、调一次 <see cref="MapLosFallback"/> (用来证明计数器通路可用)。
+        /// 那一下**不是真实降级** —— 不静音的话开局日志会打 9 条
+        /// "[AI][降级] 物理视线不可用 ... Map=缺失", 看起来像真的全员降级,
+        /// 而且把"第 1 次"这条门槛告警的额度用掉了 (真实降级时不再有第一次提醒)。
+        /// 计数照常累加 (WallHackProbe 要靠它算自测基线)。
+        /// </summary>
+        public bool SuppressDegradedWarning { get; set; }
+
         // ------------------------------------------------------------------
         // 静态声音入口 —— 玩家/战斗模块直接调这里
         // ------------------------------------------------------------------
@@ -718,6 +728,9 @@ namespace IronFlow.AI
         /// </summary>
         private void MaybeWarnDegraded()
         {
+            // 自检注入的"假降级"只计数、不告警 —— 也不能吃掉"第 1 次"的告警额度。
+            if (SuppressDegradedWarning) return;
+
             int n = DegradedLosCalls;
             int level = n >= 5000 ? 4 : n >= 500 ? 3 : n >= 50 ? 2 : n >= 1 ? 1 : 0;
             if (level <= _degradedWarnLevel) return;

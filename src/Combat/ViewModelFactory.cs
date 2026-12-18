@@ -21,6 +21,23 @@ namespace IronFlow.Combat
         private static readonly Color Olive = new(0.30f, 0.34f, 0.24f);
         private static readonly Color Smoke = new(0.55f, 0.57f, 0.60f);
 
+        /// <summary>
+        /// 枪口在视图模型局部坐标里的位置 (与 <see cref="Build"/> 的各布局对应)。
+        /// 枪口闪光挂在这里, 而不是根节点 (根节点在机匣/握把处)。
+        /// </summary>
+        public static Vector3 MuzzleLocal(string classId) => classId switch
+        {
+            "assault_rifle" => new Vector3(0f, 0.02f, -0.70f),
+            "battle_rifle" => new Vector3(0f, 0.02f, -0.79f),
+            "sniper" => new Vector3(0f, 0.02f, -0.96f),
+            "smg" => new Vector3(0f, 0.02f, -0.50f),
+            "pistol" => new Vector3(0f, 0.03f, -0.29f),
+            "revolver" => new Vector3(0f, 0.04f, -0.41f),
+            "frag" => new Vector3(0f, 0.06f, -0.10f),
+            "smoke" => new Vector3(0f, 0.06f, -0.10f),
+            _ => new Vector3(0f, 0.02f, -0.45f),
+        };
+
         /// <summary>建一个视图模型根节点 (Node3D), 内部按 class 填充体块。</summary>
         public static Node3D Build(string classId)
         {

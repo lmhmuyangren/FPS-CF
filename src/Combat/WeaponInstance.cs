@@ -154,6 +154,9 @@ namespace IronFlow.Combat
 
         // ================================================================== 初始化
 
+        /// <summary>当前视图模型节点 (未建时为 null)。由 PlayerController 在装枪后绑给相机。</summary>
+        public Node3D? ViewModelNode => _viewModel;
+
         /// <summary>装载武器 (切枪时调用)。清空弹药状态并按 deploy_time 进入 deploying。</summary>
         public void Load(WeaponDef def, bool fullAmmo = true)
         {
@@ -739,11 +742,14 @@ namespace IronFlow.Combat
             _viewModel.Name = "ViewModel";
             AddChild(_viewModel);
 
-            // 枪口闪光: 一个小的自发光盒, 平时隐藏
+            // 枪口闪光: 一个小的自发光盒, 平时隐藏。
+            // 位置放在枪管末端 (ViewModelFactory.MuzzleLocal) —— 原来留在根节点 (机匣/
+            // 握把处), 视图模型挂上相机之后闪光会从枪身中间冒出来。
             _muzzleFlash = new MeshInstance3D
             {
                 Name = "MuzzleFlash",
                 Mesh = new BoxMesh { Size = new Vector3(0.06f, 0.06f, 0.12f) },
+                Position = ViewModelFactory.MuzzleLocal(cls),
                 Visible = false,
             };
             _muzzleFlash.MaterialOverride = new StandardMaterial3D
@@ -816,10 +822,26 @@ namespace IronFlow.Combat
             };
         }
 
+        /// <summary>
+        /// 当前武器状态对应的视图模型动作偏移 (换弹下沉 / 切枪抬起 / 挥刀 / 拉栓)。
+        /// 由 <see cref="Player.PlayerCamera"/> 叠加到腰射/开镜基准位上。
+        /// </summary>
+        private Vector3 _vmMotion;
+
         private void UpdateViewModelMotion(float dt, WeaponDef d)
         {
+            // 【不再直接写 vm.Position】
+            // 原来这里 `vm.Position = vm.Position.MoveToward(target, 6f * dt)` 与
+            // PlayerCamera.UpdateViewModel 写的是同一个 Position —— 两个写者每帧互相
+            // 覆盖: 武器侧把枪拖回 (0,0,0) 附近的小偏移, 相机侧又把它放回腰射基准位。
+            // 现在武器侧只产出"状态动作偏移", 交给相机统一叠加 (Cam.ViewModelExtra)。
+            var cam = Cam;
             var vm = _viewModel;
-            if (vm == null) return;
+            if (vm == null || cam == null || cam.ViewModel != vm)
+            {
+                _vmMotion = Vector3.Zero;
+                return;
+            }
 
             // 换弹/切枪/近战时给视图模型一个明显的动作, 让状态"看得见"
             float now = (float)Time.GetTicksMsec() / 1000f;
@@ -844,7 +866,8 @@ namespace IronFlow.Combat
                     break;
             }
 
-            vm.Position = vm.Position.MoveToward(target, 6f * dt);
+            _vmMotion = _vmMotion.MoveToward(target, 6f * dt);
+            cam.ViewModelExtra = _vmMotion;
         }
 
         private float ReloadProgress(float now)

@@ -25,7 +25,7 @@ func _ready() -> void:
 	var menuRes: Resource = load(MENU_SCENE)
 	if menuRes == null:
 		push_error("[Smoke] 加载主菜单场景失败")
-		get_tree().quit()
+		get_tree().quit(1)
 		return
 
 	var menu: Node = menuRes.instantiate()

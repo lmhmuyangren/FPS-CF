@@ -1645,6 +1645,12 @@ namespace IronFlow.Game
                         // 注意父节点可能是 Node2D/Node (UnitRoot 就是 Node), 所以只当 Node 用;
                         // 相机的世界位置由 LookAtFromPosition 直接给, 不依赖父节点的 3D 变换。
                         _w.GetParent()?.AddChild(_aimCam);
+
+                        // 它**不是**"玩家相机": 退出 player_camera 组。
+                        // PlayerCamera._Ready 会往该组里加自己, 而设置面板的实时调参走
+                        // GetFirstNodeInGroup("player_camera") —— 9 个 BotAimCamera 混在
+                        // 组里, 一旦顺序变化(重开/换场景) FOV/灵敏度就调到了机器人身上。
+                        _aimCam.RemoveFromGroup(Player.PlayerCamera.GroupName);
                     }
                     swapIn = _aimCam;
                     _w.Cam = swapIn;
@@ -1832,6 +1838,21 @@ namespace IronFlow.Game
                 {
                     Vector3 spawn = PickSafeSpawnFor(team);
                     body.GlobalPosition = spawn;
+
+                    // 【初始朝向: 面向地图中心 —— 与复活朝向同一约定 (契约 §0)】
+                    //
+                    // 原来这里不设朝向 → 身体/相机 yaw 默认 0 = 朝世界 +X。
+                    // 红方出生区在地图南缘 (俯视 y≈1.2~9), +X 是贴着地图东缘往**外面**看:
+                    // 一进对局 (或开局第一帧) 镜头就对着边界外的灰色虚空 ——
+                    // 用户实测反馈 "刚刚进去的时候 角色是在整个地图外面" 的来源之一
+                    // (另一处是 MatchMode.YawTowardMapCenter 的符号错, 已修)。
+                    // 俯视里 to = 中心 − 自身, 契约 yaw = atan2(−dz, dx) = atan2(to.Y, to.X)。
+                    Vector2 toCenter = Map.Bounds.GetCenter() - MapData.WorldToTopDown(spawn);
+                    float spawnYaw = toCenter.LengthSquared() > 1e-4f
+                        ? MathF.Atan2(toCenter.Y, toCenter.X)
+                        : 0f;
+                    body.GlobalRotation = new Vector3(0f, spawnYaw, 0f);
+                    intel.Yaw = spawnYaw;
 
                     intel.PosX = spawn.X;
                     intel.PosY = spawn.Y;

@@ -236,8 +236,16 @@ namespace IronFlow.MapUI
         {
             if (_map == null) { _viewInitialized = true; return; }
 
+            // 【"整图刚好铺满"必须同时照顾纵向 —— 原来只按 Bounds.Size.X 算】
+            //
+            // zoom 的语义是"视口横向覆盖多少米"。地图区 (去掉右侧栏/顶栏) 的高宽比
+            // 约 848/1300 = 0.65, 所以 zoom=64/0.92=69.6m 时纵向只看到 69.6×0.65=45.5m,
+            // 而地图高 64m → 上下各被裁掉 ≈ 9m (真窗口截图 05: 左上角"56"被切掉半截,
+            // 地图显示不全)。纵向装下整图需要 zoom ≥ Bounds.Size.Y × (宽/高)。
+            float aspect = area.Size.Y > 0.1f ? area.Size.X / area.Size.Y : 1f;
+            float needMeters = Mathf.Max(_map.Bounds.Size.X, _map.Bounds.Size.Y * aspect);
             _zoomMeters = Mathf.Clamp(
-                _map.Bounds.Size.X / Mathf.Max(0.05f, FitZoomFactor),
+                needMeters / Mathf.Max(0.05f, FitZoomFactor),
                 Mathf.Min(MinZoomMeters, MaxZoomMeters),
                 Mathf.Max(MinZoomMeters, MaxZoomMeters));
 

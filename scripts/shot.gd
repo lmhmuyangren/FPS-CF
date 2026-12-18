@@ -71,6 +71,37 @@ func _ready() -> void:
 	_press_mouse(false)
 	await _shot("03_firing.png")
 
+	# 转向 + 前进: 验证"看到的朝向 = 移动方向" (§CR: 相机在身体上 + 契约 yaw 一致)
+	var pc: Node = get_tree().root.find_child("PlayerController", true, false)
+	var body: Node = null
+	for u in get_tree().get_nodes_in_group("units"):
+		if bool(u.get("IsLocalController")): body = u
+	if pc != null and body != null:
+		var cam: Node = pc.get("Camera")
+		var pos0: Vector3 = body.global_position
+		var yaw0: float = float(cam.get("YawDeg"))
+		# 鼠标右移 300 像素 (无头/真窗口都按拉伸系数换算成 viewport 像素)
+		var s: float = get_viewport().get_visible_rect().size.x / float(max(1, get_window().size.x))
+		var mm := InputEventMouseMotion.new()
+		mm.relative = Vector2(300.0 / s, 0.0)
+		mm.position = Vector2(800.0, 450.0) / s
+		Input.parse_input_event(mm)
+		for i in 10:
+			await get_tree().physics_frame
+		_press_key(87, true)          # W = move_forward
+		for i in 45:
+			await get_tree().physics_frame
+		_press_key(87, false)
+		var pos1: Vector3 = body.global_position
+		var yaw1: float = float(cam.get("YawDeg"))
+		var moved := Vector3(pos1.x - pos0.x, 0, pos1.z - pos0.z)
+		var yawr: float = deg_to_rad(yaw1)
+		var fwd := Vector3(cos(yawr), 0, -sin(yawr))
+		var dot := moved.normalized().dot(fwd) if moved.length() > 0.05 else 0.0
+		print("[Shot] 转向+前进: yaw ", yaw0, " → ", yaw1, "  位移=", moved.length(),
+		      "m  方向·契约前向 dot=", dot)
+		await _shot("06_walk_after_turn.png")
+
 	# 计分板 (按住 Tab)
 	# 【必须发真的 InputEventKey, 不能 Input.action_press】
 	# HudRoot / Scoreboard 的处理都在 _UnhandledInput(InputEvent) 里,

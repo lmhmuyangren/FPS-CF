@@ -43,6 +43,14 @@ func _ready() -> void:
 	if ctrl == null:
 		push_error("[FlinchAir] 找不到 PlayerController"); get_tree().quit(1); return
 
+	# 出生保护 20 秒: 跑动途中被机器人打中会给基准速度乘上 0.45 (2.43 m/s),
+	# 两组试验的"受击前"基线就都不可信了。本测试的受击用 ApplyHitFlinch 直接调用,
+	# 不经过 ApplyDamage, 不受保护期影响。
+	for u in get_tree().get_nodes_in_group("units"):
+		if bool(u.get("IsLocalController")):
+			u.call("GrantSpawnProtection", 20.0)
+			break
+
 	# ---- 对照组: 地面 ----
 	await RunTrial(ctrl, false)
 	# ---- 实验组: 空中 ----
@@ -72,13 +80,31 @@ func FindCtrl() -> Node:
 # jump=true 时在施加受击前先跳起来。
 func RunTrial(ctrl: Node, jump: bool) -> void:
 	var label := "空中" if jump else "地面"
+	var cam: Node = ctrl.get("Camera")
 
-	# 1. 按住前进, 跑到稳定速度
-	Input.action_press("move_forward")
-	for i in 40:
-		await get_tree().physics_frame
+	# 1. 按住前进, 跑到稳定速度。
+	# 【先找一个能跑满速的方向 —— 原来默认朝出生朝向直跑】
+	#
+	# 初始朝向改为"面向地图中心"后 (ISSUES_LOG §CR), 从出生点直跑 40 帧就会
+	# 撞上中央高台/掩体: 空中组基线速度掉到 2.96 m/s (实测), 触发
+	# "基线速度只有 2.96 (应接近 5.4) —— 这一格无效" 的失败。
+	# 做法: 跑不满速 (>= 4.5) 就松手转 90° 再试 (最多 4 个方向)。
+	var before := 0.0
+	for attempt in 4:
+		Input.action_press("move_forward")
+		for i in 40:
+			await get_tree().physics_frame
+		before = SafeF(ctrl, "CurrentSpeedMps")
+		if before >= 4.5:
+			break
+		Input.action_release("move_forward")
+		for i in 8:
+			await get_tree().physics_frame
+		if cam != null:
+			cam.call("SetYawPitch", float(cam.get("YawDeg")) + 90.0, 0.0)
+			for i in 4:
+				await get_tree().physics_frame
 
-	var before := SafeF(ctrl, "CurrentSpeedMps")
 	if before <= 0.1:
 		push_error("[FlinchAir] ", label, " 组: 跑不起来 (速度 ", before, ") —— 试验无效")
 		_failures += 1

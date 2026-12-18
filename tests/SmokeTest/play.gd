@@ -35,7 +35,7 @@ func _ready() -> void:
 	print("[Play] 启动: 先挂主菜单 (它会载配置与地图)")
 	var menuRes: Resource = load(MENU_SCENE)
 	if menuRes == null:
-		push_error("[Play] 主菜单加载失败"); get_tree().quit(); return
+		push_error("[Play] 主菜单加载失败"); get_tree().quit(1); return
 
 	var menu: Node = menuRes.instantiate()
 	get_tree().root.add_child(menu)
@@ -51,7 +51,7 @@ func _ready() -> void:
 
 	var runner: Node = get_tree().current_scene
 	if runner == null:
-		push_error("[Play] 找不到对局场景"); get_tree().quit(); return
+		push_error("[Play] 找不到对局场景"); get_tree().quit(1); return
 
 	# 找本地单位与控制器
 	var units := get_tree().get_nodes_in_group("units")
@@ -69,7 +69,7 @@ func _ready() -> void:
 
 	if body == null or ctrl == null:
 		push_error("[Play] 找不到本地玩家/控制器")
-		get_tree().quit(); return
+		get_tree().quit(1); return
 
 	print("[Play] 找到本地单位 id=", body.UnitId)
 	await RunTests(body, ctrl)
@@ -81,7 +81,11 @@ func _ready() -> void:
 		print("[Play] 结果: 全部通过 (", _checks, " 项操作断言)")
 	else:
 		print("[Play] 结果: ", _failures, " 项失败 (共执行 ", _checks, " 项)")
-	get_tree().quit()
+	# 【退出码必须反映结果】原来写的是 get_tree().quit() —— 默认退出码 0,
+	# 于是"2 项失败"和"测试未跑完"在 test:all 里都算通过 (实测: 上一轮日志里
+	# 明明有 "结果: 2 项失败", EXIT 却是 0)。与 perf.gd §BO 同型 —— 判据能失败,
+	# 但没人读得到。
+	get_tree().quit(1 if (_failures > 0 or _checks < EXPECTED_CHECKS) else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -644,19 +648,50 @@ const FLINCH_MIN_RATIO := 0.55
 func RunFlinchTests(body: Node, ctrl: Node) -> void:
 	print("[Play] --- 13. 受击减速: 配置是否真的生效 ---")
 
+	# 【先把前提变成确定的 —— 这里原来有三条不稳定因素, 上一轮实测就栽了两条】
+	#  1) 玩家必须活着: 前面的步骤里机器人一直在交火, 玩家可能已经阵亡
+	#     (复活倒计时 3s) —— 按 W 速度恒为 0.0 → "没跑起来, 本项跳过"。
+	#  2) 玩家身上不能正挂着受击减速: 机器人一枪打中 → 基准速度变成 2.43
+	#     (= 5.4 × 0.45) 而不是 5.4, 之后 12 次受击的比值 = 100% → 假失败。
+	#  3) 前进方向不能顶着墙: 初始朝向改为"面向地图中心"后, 从出生点直走会撞到
+	#     中央高台/掩体, 速度同样变 0。
+	# 做法: 等复活 → 给 20 秒出生保护 (ApplyDamage 在保护期内直接 return,
+	# 机器人打不动 → 无外部 flinch; 本测试自己调 ApplyHitFlinch 是直接调用,
+	# 不经过 ApplyDamage, 不受影响) → 若当前朝向走不动, 转 90° 再试 (最多 4 个方向)。
+	var t_wait := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - t_wait < 8000:
+		var st = body.get("State")
+		if st == null or int(st) == 0:      # UnitState.Alive = 0
+			break
+		await get_tree().physics_frame
+	body.call("GrantSpawnProtection", 20.0)
+	var cam: Node = ctrl.get("Camera")
+
 	# 【W 必须一直按住, 不能测完基准就松】
 	#
 	# 第一版在拿到基准后 `_release(87)` —— 于是受击阶段玩家**没在跑**,
 	# 量到的是 0.0 m/s (0.0%), 断言"减速会到期恢复"必然失败。
 	# 那不是产品的问题, 是**测试自己没制造出前提**。
 	# 量一个"相对于基准"的量, 基准条件必须在整个测量期间保持一致。
-	_press(87)                                  # W —— 全程按住
-	for i in 60:
-		await get_tree().physics_frame
-	var free: float = _flatSpeed(ctrl)
+	var free := 0.0
+	for attempt in 4:
+		_press(87)                              # W —— 全程按住
+		for i in 60:
+			await get_tree().physics_frame
+		free = _flatSpeed(ctrl)
+		if free >= 3.0:
+			break                               # 真的跑起来了, 保持按住进入受击阶段
+		_release(87)
+		for i in 10:
+			await get_tree().physics_frame
+		if cam != null:                         # 顶着东西 → 换个朝向再试
+			cam.call("SetYawPitch", float(cam.get("YawDeg")) + 90.0, 0.0)
+			for i in 4:
+				await get_tree().physics_frame
 
 	if free < 1.0:
 		print("[Play]   !! 没跑起来 (速度 ", snappedf(free, 0.01), "), 本项跳过")
+		_failures += 1
 		_release(87)
 		_checks += 1
 		return
@@ -681,11 +716,26 @@ func RunFlinchTests(body: Node, ctrl: Node) -> void:
 	       "受击后速度明显下降 (比值 " + str(snappedf(ratio, 0.01)) + " < " +
 	       str(FLINCH_MIN_RATIO) + ") —— hit_flinch_multiplier 真的生效了")
 
-	# 等它恢复 (W 仍按住)
-	for i in 90:
-		await get_tree().physics_frame
-	var after: float = _flatSpeed(ctrl)
-	print("[Play]   等 1.5 秒后 (W 仍按住): ", snappedf(after, 0.01), " m/s")
+	# 等它恢复 (W 仍按住)。
+	# 【量恢复必须"在撞墙之前"】hit_flinch_time = 0.28s —— 最后一击之后 20 帧
+	# (0.33s) 到期。上一版固定等 90 帧 (1.5s): 恢复后又以 5.4m/s 走 1.5s ≈ 8m,
+	# 撞上中央高台/掩体 → 速度 0.0, 与"没恢复"长得一模一样 (实测: 受击比值
+	# 39% 已经 PASS, 却在这一条 FAIL "0.0 m/s")。
+	# 所以: 到期后立刻量; 若这个方向正好有障碍 (still 0), 掉头 180° 再量一次。
+	var after := 0.0
+	for attempt in 2:
+		for i in 20:
+			await get_tree().physics_frame
+		after = _flatSpeed(ctrl)
+		if after > free * 0.9:
+			break
+		_release(87)
+		for i in 6:
+			await get_tree().physics_frame
+		if cam != null:
+			cam.call("SetYawPitch", float(cam.get("YawDeg")) + 180.0, 0.0)
+		_press(87)
+	print("[Play]   到期后 (W 仍按住): ", snappedf(after, 0.01), " m/s (自由 ", snappedf(free, 0.01), ")")
 	_check(after > free * 0.9, "减速会到期恢复 (不会永久变慢)")
 	_release(87)
 

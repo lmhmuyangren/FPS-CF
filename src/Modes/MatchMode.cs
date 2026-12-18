@@ -868,8 +868,15 @@ namespace IronFlow.Modes
             Vector2 c = map.Bounds.GetCenter();
             Vector2 to = c - MapData.WorldToTopDown(worldPos);
             if (to.LengthSquared() < 1e-4f) return 0f;
-            // 俯视 (x,y) -> 世界 (x, -z): yaw = atan2(-dy, dx)
-            return MathF.Atan2(-to.Y, to.X);
+            // 【符号推导 —— 原来写 atan2(-to.Y, to.X), 朝向正好背对地图中心】
+            //
+            // 契约 §0: forward = (cos yaw, 0, −sin yaw), 而俯视 = (x, −z):
+            //   俯视 to = (Δx, −Δz)  ⇒  Δz = −to.Y
+            //   解 cos yaw ∝ Δx, −sin yaw ∝ Δz ⇒ yaw = atan2(−Δz, Δx) = atan2(to.Y, to.X)。
+            // 旧代码写的是 atan2(−to.Y, to.X) = −yaw 的镜像 —— 红方出生点 (38,8)
+            // 到中心 (32,32): to=(−6, 24), 应为 +104° (面向中心), 旧代码给 −104°
+            // (背对中心)。玩家一进对局镜头就朝地图边缘的灰色虚空, 以为"角色在地图外面"。
+            return MathF.Atan2(to.Y, to.X);
         }
 
         /// <summary>复活一个单位: 挑点 -> 设位置/满血 -> 清目标物标记 -> 重置受伤记录。

@@ -1954,3 +1954,24 @@ setx DOTNET_ROOT "C:\Users\lmh12\Desktop\studio\747\tools\dotnet10"
 
 删之前不查就删会把功能删掉（`melee_damage` 三个键是**核对过 weapons.yaml 那条路
 真的生效** 之后才删的）。
+
+---
+
+## 26. 相机与朝向不变量（2026-12-19，§CR 实测五连之后）
+
+- `PlayerCamera` 必须挂在 `UnitBody`(Node3D) 下 —— `PlayerController` 是普通 Node，
+  Node3D 的直接父节点若是普通 Node 会被 Godot 当作**顶层节点**
+  （GlobalTransform==LocalTransform，不继承身体位置/朝向；实测 cam 恒在 (0,1.6,0)）。
+  判定：`cam.get_parent() == body`；`cam.GlobalPosition ≈ body.GlobalPosition + (0,1.6,0)`。
+- 身体 `GlobalRotation.y = yaw`（局部 +X = 契约 forward）。相机局部 rotation =
+  `(PitchDeg + recoilPitch, recoilYaw − 90°, 0)`；`PitchDeg>0 = 抬头`（鼠标上移）。
+  相机局部 position = `(0, eye + bobY, bobX)`（bobX 在 Z 上 = 屏幕右方）。
+- `RecoilModel.CurrentOffsetDeg`: X=水平偏航, Y=垂直俯仰（正=抬枪）。
+- 出生朝向：`CreateUnit` 写 `body.GlobalRotation.y = atan2(to.Y, to.X)`
+  （俯视 to = 中心−自身），`PlayerController._Ready → Camera.ResetView(rad_to_deg(body.GlobalRotation.Y))`。
+- 雷达（随玩家旋转）：`_smoothYaw → WrapPi(π/2 − local.Yaw)`，
+  `WrapPi(a) = a − Tau·Floor((a+π)/Tau)`；`target=π/2−yaw` 已含"俯视→画布"的 Y 翻转。
+- 视图模型：`PlayerCamera.ViewModel` setter 负责 Reparent 到相机并只显示活动槽；
+  基准位腰射 (0.17,−0.16,−0.42) / 开镜 (0,−0.05,−0.30)；武器状态动作只写 `Cam.ViewModelExtra`。
+- 回归：`tests/SmokeTest/aimcamera.tscn`（相机挂载/位置/射线=契约前向/鼠标 yaw+pitch 符号/
+  出生朝向/雷达收敛+最短路径）。

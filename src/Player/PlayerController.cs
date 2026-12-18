@@ -269,11 +269,33 @@ namespace IronFlow.Player
             if (Camera == null)
             {
                 Camera = new PlayerCamera { Name = "PlayerCamera" };
-                AddChild(Camera);
             }
 
-            // 相机挂在身体下, 只继承 Y 轴旋转 (俯仰由相机自己管)
-            if (Camera.GetParent() == null) Body.AddChild(Camera);
+            // 【相机必须挂在身体 (UnitBody, Node3D) 下 —— 不能挂在本节点 (普通 Node) 下】
+            //
+            // 原来写的是 `AddChild(Camera)` → 父节点是 PlayerController (普通 Node)。
+            // Godot 的 Node3D 若直接父节点不是 Node3D, 会被当成**顶层节点**:
+            // GlobalTransform == LocalTransform, 既不继承祖先 UnitBody 的位置, 也不继承
+            // 它的朝向。下一行 `if (Camera.GetParent() == null) Body.AddChild(Camera);`
+            // 本是补救, 但上一行刚把 Camera 挂到 PlayerController 名下, GetParent()
+            // 永远非空 —— 那条是死分支。
+            //
+            // 实测 (tests/SmokeTest/aimcamera): body 在 (24, 0, −3), 而
+            // cam.GlobalPosition 恒为 (0, 1.6, 0) —— 相机永远停在世界原点 (地图角落),
+            // 玩家走多远画面都不动; 相机朝向也不跟身体 yaw。玩家看到的 3D 画面
+            // 一直在"地图外面" (PROJECT_MEMORY §CH 的截图正是这个视角)。
+            if (Camera.GetParent() != Body)
+            {
+                if (Camera.GetParent() == null)
+                    Body.AddChild(Camera);
+                else if (Camera.IsInsideTree())
+                    Camera.Reparent(Body);
+                else
+                {
+                    Camera.GetParent()!.RemoveChild(Camera);
+                    Body.AddChild(Camera);
+                }
+            }
 
             // 【Camera3D 必须有人建 —— 全仓库从来没有创建过它 (§CH)】
             //
@@ -300,6 +322,11 @@ namespace IronFlow.Player
             }
             cam3d.Current = true;
             Camera.AttachCamera(cam3d);
+
+            // 初始视角朝向 = 身体朝向 (CreateUnit 已按"面向地图中心"摆好身体)。
+            // 不初始化的话相机 YawDeg 恒为 0, 开局第一帧 SyncBodyYaw 又会把身体
+            // 转回 +X —— 把 CreateUnit 设的出生朝向整个覆盖掉。
+            Camera.ResetView(Mathf.RadToDeg(Body.GlobalRotation.Y));
 
             // 物理胶囊
             EnsureCapsule();
@@ -451,6 +478,14 @@ namespace IronFlow.Player
             if (w == null || def == null) return;
             w.Load(def, fullAmmo);
             if (def.IsGun) _lastGun = w;
+
+            // 【装配 4 个槽位时会互相抢"相机上的视图模型"】
+            // WeaponInstance.Load → RebuildViewModel 里有 `Cam.ViewModel = _viewModel` ——
+            // 每装一个槽位, 相机上挂的视图模型就被换成刚装的这一把。开局 EquipSlots
+            // 按 1→2→3→4 装完, 留在相机上的是**槽 4 投掷物**的模型, 而 Current 是槽 1。
+            // 这里每次装完都按"当前激活槽位"重新绑一次 —— 非激活槽位装完时
+            // 绑回的是 Current 的模型 (setter 见相同引用会直接 return, 不会闪烁)。
+            if (Camera != null && Current != null) Camera.ViewModel = Current.ViewModelNode;
         }
 
         private WeaponInstance? SlotFor(int slot) => slot switch
