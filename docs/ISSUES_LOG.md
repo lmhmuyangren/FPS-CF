@@ -3813,3 +3813,125 @@ if (_droppedEntries.Count > 0)
 ### AN5. 本轮验证
 
 `smoke` 通过。改动只有 `MapMaterialLibrary.cs` 一个文件。
+
+---
+
+## §AN6 物理复核一次都没跑过（2026-12-18）
+
+子智能体报告 `BotNavigator.VerifyWithPhysics` 是死代码。
+**我自己写了运行时探针复现，确认成立** —— 不是读代码读出来的。
+
+### 根因链（三个环节各错一半）
+
+1. `SharedGraphFor` 用 `BuildGraph(false)` 建共享模板；
+2. `BuildGraph` 里写的是 `_physicsVerified = !verifyWithPhysics;`
+   ⇒ 传 false 时算出 **true**，于是一份从没复核过的图**一出生就自称已复核**；
+3. 实例的 `Self` setter 把**自己**的 `_physicsVerified` 置 false（注释："换了物理空间, 需要重新复核"），
+   紧接着调 `VerifyWithPhysics()`，而它的门闩读的是
+   `target = _graphTemplate ?? this` —— **模板**那个 true ⇒ 当场 return。
+
+探针实测（修复前）：
+```
+[NavProbe] 实例  _graphBuilt=True _physicsVerified=False
+[NavProbe] 模板存在=True 模板 _physicsVerified=True
+[NavProbe] 实例邻接表总度数 = 30
+[NavProbe] 模板邻接表总度数 = 30  (相等=True)
+```
+实例说"要我复核"，门闩看模板说"不用"。**一条射线都没打。**
+
+### 第四个环节：修完门闩还是 0 次
+
+把门闩改成读实例之后，日志里**一条 `[Nav][复核]` 都没有**。
+加诊断计数才发现：`VerifyWithPhysics` **被调用了 0 次**。
+
+原因是装配顺序：
+```
+MatchRunner.cs:1264   body.AddChild(brain)   ← _EnterTree 这一刻就跑完, 而 Map 还是 null
+MatchRunner.cs:1293   brain.Configure(Map, …) ← 图是在这一刻才建的
+```
+`BotBrain` 把复核挂在 `_EnterTree`，而那时它手上还没有 Map。
+**建图和复核被拆到了两个时刻，复核只挂在前一个时刻上。**
+
+修法：在 `MatchRunner.AttachBot` 里 `Configure` 之后补一次
+`brain.Navigator?.VerifyWithPhysics();`。
+
+### 去重要按地图判，不能按实例判
+
+补上调用后打出了 **9 条一模一样的日志** —— 因为 `_physicsVerified` 是**实例**字段，
+9 个机器人打 9 遍射线。复核的对象是"这张地图的边"，与哪个机器人在看无关，
+所以去重必须**按模板**判。改成先查 `template._physicsVerified` 之后：9 次调用 → 1 条日志。
+
+### 修后实测
+
+```
+[Nav][复核] 物理射线复核完成, 未剔边 (栅格与几何一致, 度数 30)
+```
+本图栅格与真实几何一致，所以剔 0 条是**正确结果**（不是没跑）。
+剔边逻辑本身是对的，只是从没被执行到。
+
+`smoke` / `bomb` / `tdmwin` 全通过。
+
+### 教训
+
+> **一个"待办"被写成"已完成"，比缺失更糟。**
+> 缺失你会去补，标成已完成你会跳过。
+> 这里的形态是：用同一个 bool 字段同时表示
+> "建图时不复核"（调用方意图）和"已复核过"（图的客观状态）。
+
+> **门闩放开之后一定要再看一眼"它真的跑了吗"。**
+> 我改完门闩以为好了，实际是 0 次调用 ——
+> 因为真正的断点在更上游（装配顺序）。
+> 每修一处就往上游多问一句"那它被调用了吗"。
+
+> **子智能体的结论必须自己复现。**
+> 这次的报告是对的，但"对"不等于可以直接改 ——
+> 探针同时告诉了我报告里**没有**的那半截（装配顺序），
+> 而那半截才是修不好的原因。
+
+---
+
+## §AO1 注释承诺了一个不存在的接口（2026-12-18）
+
+子智能体报告 `SnapshotMerger` 的问题，**我自己核对代码确认成立**。
+
+### 问题
+
+```csharp
+private double _lastDelta;      // 声明后从未被赋值
+
+private double FrameDelta()
+{
+    //   - 宿主每帧调 Tick(delta) 时会更新 _lastDelta
+    return _lastDelta > 0.0 ? _lastDelta : 1.0 / 60.0;
+}
+```
+
+`grep -rn "_lastDelta" src/` 的结果：只有**声明**和**读取**，没有赋值。
+注释里说的那个 `Tick(delta)` 方法**全仓库不存在**（只有 `TickOffline(state)`）。
+
+于是 `FrameDelta()` 恒返回 `1/60`，而它被两处用来算 nudge 收敛系数：
+`PositionNudgeRate * FrameDelta()`（:290）、`HealthNudgeRate * FrameDelta()`（:364）。
+
+**为什么这条重要**：项目的硬指标是普通笔记本 45 FPS、最低 30 FPS。
+也就是说 **60Hz 的假设恰好在最需要它的场景里算错**，而且零日志。
+
+### 修法：直接问引擎，不靠宿主喂
+
+```csharp
+double fps = Engine.GetFramesPerSecond();
+if (fps > 0.0) return 1.0 / fps;
+// 读不到 = 降级, 必须留痕 (原来静默退回 60Hz)
+GD.PrintErr("[Net][降级] 读不到引擎帧率, nudge 收敛系数退回 60Hz 假设 ...");
+```
+
+`Engine.GetFramesPerSecond()` 是引擎自己统计的 ——
+不需要宿主配合，也就**不可能因为"忘了调某个方法"而静默退化成常量**。
+
+> **"宿主应该每帧喂我"这种设计，等于把 bug 外包给未来的调用方。**
+> 能自己从权威源读到的量（帧率、时间、delta），就不要设计成注入式。
+> 注入式的失效形态是"没人调，于是永远用默认值" —— 静默且难查。
+
+### 验证
+
+`smoke` / `play`（15 项操作断言全过）/ `netmode` 通过。
+无头环境下 FPS 读得到，所以没有触发降级告警（符合预期）。

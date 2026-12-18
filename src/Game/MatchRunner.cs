@@ -1292,6 +1292,21 @@ namespace IronFlow.Game
 
             brain.Configure(Map, session.State, session.Config?.BotRaw, session.Config?.PlayerRaw);
 
+            // ---- 物理复核: Configure 里没做, 必须在这里补 ----
+            //
+            // 【为什么装配层要管这件事 (§AN6)】
+            // BotBrain 把 VerifyWithPhysics 放在 _EnterTree 里, 但装配顺序是:
+            //   1264: body.AddChild(brain)   ← _EnterTree 在这一刻就跑完了,
+            //                                   而 Map 还是 null ⇒ 建不了图, 复核跳过
+            //   1293: brain.Configure(Map, …) ← 图是在这一刻才建的
+            // 于是"建图"和"复核"被拆到了两个时刻, 而复核只挂在前一个时刻上 ——
+            // **实测 0 次调用**, 复核从来没执行过。
+            //
+            // 复核要在 Configure 之后、且物理空间已就绪时做。Configure 里
+            // Navigator.Self = Body 已经设好了, 这里直接补一次即可
+            // (VerifyWithPhysics 内部有 _physicsVerified 门闩, 重复调无害)。
+            brain.Navigator?.VerifyWithPhysics();
+
             // ---- 首次出生: 必须调 Spawn ----
             //
             // Spawn(role, pos) 做三件事: 设 Role、把身体摆到出生点、建巡逻路线。

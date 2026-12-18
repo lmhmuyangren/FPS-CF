@@ -107,8 +107,8 @@ namespace IronFlow.Net
     public partial class SnapshotMerger : Node
     {
 
-        /// <summary>宿主每帧通过 Tick(delta) 传入的帧间隔; 未驱动时为 0。</summary>
-        private double _lastDelta;
+        // 说明: 这里原本有一个 `_lastDelta` 字段, 注释说由宿主的 Tick(delta) 喂入。
+        // 那个方法不存在, 字段从未被赋值 —— 已删除, FrameDelta 现在直接问引擎 (§AO1)。
         // ---------------------------------------------------------------------------
         // 配置
         // ---------------------------------------------------------------------------
@@ -372,15 +372,39 @@ namespace IronFlow.Net
             intel.Health01 = ch.PredictedHealth01;
         }
 
-        /// <summary>当前帧长。脱离场景树时退回 60Hz 假设。</summary>
+        /// <summary>
+        /// 当前帧长。
+        ///
+        /// <para><b>直接问引擎, 不靠宿主喂</b> (§AO1 修过的一处)。</para>
+        /// <para>原来这里读 <c>_lastDelta</c>, 注释说"宿主每帧调 <c>Tick(delta)</c>
+        /// 时会更新它" —— 但 <c>Tick(delta)</c> 这个方法**根本不存在**
+        /// (全仓库只有 <c>TickOffline(state)</c>), <c>_lastDelta</c> 声明后从未被赋值。
+        /// 于是 <c>FrameDelta()</c> 恒返回 1/60。</para>
+        ///
+        /// <para>后果: 位置/血量的 nudge 收敛系数被钉死在 60Hz 假设上。
+        /// 项目在普通笔记本上的硬指标是 45 FPS、最低 30 FPS ——
+        /// 也就是说**恰好在最需要它的场景里算错**, 而且没有任何日志。</para>
+        /// </summary>
         private double FrameDelta()
         {
-            // Godot 4.8 的 SceneTree **没有** ProcessDelta 属性 (已查 GodotSharp.xml)。
-            // 节点内没有直接读"上一帧 delta"的公开入口, 因此:
-            //   - 宿主每帧调 Tick(delta) 时会更新 _lastDelta
-            //   - 没被驱动时退回 60Hz 的假设
-            return _lastDelta > 0.0 ? _lastDelta : 1.0 / 60.0;
+            // Engine.GetFramesPerSecond() 是引擎自己统计的, 不需要宿主配合,
+            // 也不会在"忘了调某个方法"时静默退化成常量。
+            double fps = Engine.GetFramesPerSecond();
+            if (fps > 0.0) return 1.0 / fps;
+
+            // FPS 读不到 (还没开始渲染 / 无头环境) —— 这是**降级**, 必须留痕。
+            // 原来这里静默退回 60Hz, 正是 §AL3 说的静默降级。
+            if (_deltaWarned != 2)
+            {
+                _deltaWarned = 2;
+                GD.PrintErr("[Net][降级] 读不到引擎帧率, nudge 收敛系数退回 60Hz 假设 " +
+                            "—— 低帧率下位置/血量校正会偏慢");
+            }
+            return 1.0 / 60.0;
         }
+
+        /// <summary>帧率降级只告警一次, 避免每帧刷屏。</summary>
+        private int _deltaWarned;
 
         /// <summary>
         /// 把插值结果回写到远端 <see cref="Combat.UnitBody"/>。

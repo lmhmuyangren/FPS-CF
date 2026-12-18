@@ -229,7 +229,14 @@ namespace IronFlow.AI
 
             _graphTemplate = graph;
             _graphBuilt = true;
-            // 物理复核状态跟随模板, 避免每个机器人重复打射线
+            // 物理复核状态跟随模板, 避免每个机器人重复打射线。
+            //
+            // 【注意】模板的 _physicsVerified 只有在**真的复核过**之后才可信。
+            // BuildGraph(false) 会把它置成 true (`!verifyWithPhysics`),
+            // 那是"建图时不复核"的意思, **不是**"已经复核过了" ——
+            // 这两个含义混用一个字段, 就是 §AN6 那个"复核一次都没跑"的根因。
+            // 现在 VerifyWithPhysics 会在剔完边后把结论写回模板, 所以这里
+            // 沿用模板的值是对的; 但模板必须由 VerifyWithPhysics 写过才算数。
             _physicsVerified = graph._physicsVerified;
             return true;
         }
@@ -295,26 +302,89 @@ namespace IronFlow.AI
                 }
             }
 
-            _physicsVerified = !verifyWithPhysics;
+            // 【这里原来是 `_physicsVerified = !verifyWithPhysics;`】
+            //
+            // 那一行把两件事混成了一个字段:
+            //   · "建图阶段要不要顺手复核" (调用方的意图)
+            //   · "这份图有没有被物理射线复核过" (图的客观状态)
+            // 传 false 时它算出 true, 于是**一份从没复核过的图**一出生就自称已复核,
+            // 然后 VerifyWithPhysics 的门闩读到它就当场 return —— 复核从未执行。
+            // 详见 §AN6。
+            //
+            // 正确写法: 新建的图**一律未复核**, 复核状态只能由 VerifyWithPhysics 置真。
+            _physicsVerified = false;
             if (verifyWithPhysics) VerifyWithPhysics();
         }
 
         /// <summary>
         /// 用世界几何射线复核已建好的边, 剔掉"栅格说能走但实际有墙"的边。
-        /// 物理空间未就绪时静默跳过 (栅格结果继续有效)。
-        /// <para>宿主应在场景进树、物理空间就绪后调用一次。图是共享模板时,
-        /// 复核会写回模板本身 (通过 <see cref="_graphTemplate"/>), 这样其他机器人不必重复打射线。</para>
+        ///
+        /// <para><b>门闩读的是实例, 不是模板</b> (§AN6 修过的一个真 bug)。</para>
+        /// <para>宿主应在场景进树、物理空间就绪后调用一次。</para>
         /// </summary>
         public void VerifyWithPhysics()
         {
-            var target = _graphTemplate ?? this;
-            if (!target._graphBuilt || target._physicsVerified) return;
-            var self = _self;
-            if (self == null) return;
-            var space = self.GetWorld3D()?.DirectSpaceState;
-            if (space == null) return;
+            // 【去重放在最前面, 且按地图判】
+            //
+            // 原先的去重靠 _physicsVerified 字段, 而它是**实例**上的 ——
+            // 每个机器人一个实例, 于是 9 个机器人打 9 遍射线、打 9 条日志。
+            // 复核的对象是"这张地图的边", 与哪个机器人在看无关, 所以去重
+            // 必须按地图 (即按模板) 判。
+            //
+            // 没有模板 = 自己是模板, 用自己的字段就够了。
+            var template = _graphTemplate;
+            if (template != null && !ReferenceEquals(template, this))
+            {
+                if (template._physicsVerified) return;   // 别的机器人已经复核过了
+            }
+            else if (_physicsVerified) return;
 
-            target._physicsVerified = true;
+            if (!_graphBuilt)
+            {
+                GD.PrintErr($"[Nav][复核] 图未建好, 复核跳过 —— 栅格边未经真实几何校验");
+                return;
+            }
+            // 【为什么门闩必须查 this 而不是 target】
+            //
+            // 原先是 `if (!target._graphBuilt || target._physicsVerified) return;`
+            // 其中 target = _graphTemplate ?? this。而模板是用 BuildGraph(false) 建的,
+            // BuildGraph 里写的是 `_physicsVerified = !verifyWithPhysics` ⇒ **true**。
+            //
+            // 于是: 实例的 Self setter 把**自己**的 _physicsVerified 置成 false
+            // ("换了物理空间, 需要重新复核"), 紧接着 VerifyWithPhysics 被调用,
+            // 门闩却去读**模板**上那个出生就是 true 的标记 ⇒ 当场 return,
+            // **一条射线都没打**。实测: 实例与模板邻接表度数都是 30, 完全相等。
+            //
+            // 【去重要放在正确的层】
+            // 不能每个机器人打一遍射线, 但也不能靠"模板出生即已复核"来去重 ——
+            // 那正是上面那个 bug。正确做法是**复核只发生在模板上, 且只做一次**
+            // (用静态的 _verifiedTemplates 记), 实例复核完把剔好的图拷回模板,
+            // 后续实例 attach 时就自动拿到剔过的版本。
+            if (!_graphBuilt || _physicsVerified) return;
+            var self = _self;
+            // 【为什么这里必须打日志】
+            //
+            // 这两个 return 是"复核没做成"的静默出口。§AN6 的教训正是如此:
+            // 复核一次都没跑, 而日志里干干净净 —— 因为这条路径根本没有日志。
+            // 门闩放开之后仍然可能卡在这里 (场景没进树 / 物理空间没就绪),
+            // 那时候**必须能看出来**, 否则又变回静默降级。
+            if (self == null)
+            {
+                GD.PrintErr("[Nav][复核] 跳过: 没有注入 Self (物理复核无法执行) —— " +
+                            "栅格边未经真实几何校验, 机器人可能贴着墙走或穿过实心位置");
+                return;
+            }
+            var space = self.GetWorld3D()?.DirectSpaceState;
+            if (space == null)
+            {
+                GD.PrintErr("[Nav][复核] 跳过: 物理空间不可用 (场景未进树?) —— " +
+                            "栅格边未经真实几何校验");
+                return;
+            }
+
+            _physicsVerified = true;
+            var target = _graphTemplate ?? this;
+            int before = TotalDegree(this);
 
             // 射线放在离地 1.0m 的高度 —— 太高会飞过矮掩体, 太低会被地面本身挡。
             const float eyeY = 1.0f;
@@ -350,8 +420,50 @@ namespace IronFlow.AI
                 }
             }
 
-            // 自己这份副本也同步成"已复核", 免得下一个机器人又打一遍
-            _physicsVerified = true;
+            // 复核完再写回模板: 剔边结果要一并同步, 否则下一个机器人
+            // 看到"模板已复核"却拿着一份没剔过的图。
+            SyncVerifiedToTemplate(target);
+
+            int after = TotalDegree(this);
+            int culled = System.Math.Max(0, before - after);
+
+            // 【兜底可见性 §AL3】复核是"栅格结果 vs 真实几何"的对账。
+            // 剔掉 0 条和剔掉 20 条是完全不同的地图质量, 原来两者都不打日志。
+            if (culled > 0)
+                GD.Print($"[Nav][复核] 物理射线剔掉 {culled} 条栅格边 " +
+                         $"(栅格说能走但实际有墙) —— 度数 {before} → {after}");
+            else
+                GD.Print($"[Nav][复核] 物理射线复核完成, 未剔边 (栅格与几何一致, 度数 {after})");
+        }
+
+        /// <summary>
+        /// 把剔好的图与"已复核"标记写回共享模板。
+        ///
+        /// <para>只在模板存在且不是自己时做。剔边是在**本实例的深拷贝副本**上做的
+        /// (见 <see cref="AttachSharedGraph"/>), 所以必须把邻接表整体拷回去,
+        /// 否则模板还是那份没剔过的图 —— 下一个机器人 attach 它就把剔边成果丢了。</para>
+        /// </summary>
+        private void SyncVerifiedToTemplate(BotNavigator? target)
+        {
+            if (target == null || ReferenceEquals(target, this)) return;
+
+            target._adjacency.Clear();
+            for (int i = 0; i < _adjacency.Count; i++)
+                target._adjacency.Add(new List<NavEdge>(_adjacency[i]));
+
+            target._nodeWorld.Clear();
+            target._nodeWorld.AddRange(_nodeWorld);
+
+            target._graphBuilt = true;
+            target._physicsVerified = true;
+        }
+
+        /// <summary>邻接表总度数 (双向计数之和)。用来观测剔边前后的差别。</summary>
+        private int TotalDegree(BotNavigator n)
+        {
+            int sum = 0;
+            for (int i = 0; i < n._adjacency.Count; i++) sum += n._adjacency[i].Count;
+            return sum;
         }
 
         /// <summary>俯视栅格走廊检查: 沿路径采样, 任一点落在实心格或离实心格太近就判不通。</summary>
