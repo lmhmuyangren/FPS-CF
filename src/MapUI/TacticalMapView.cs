@@ -44,6 +44,9 @@ namespace IronFlow.MapUI
         // ------------------------------------------------------------------
 
         private RuntimeState? _state;
+
+        /// <summary>只读暴露当前使用的 RuntimeState, 供数据同源自检使用 (同 RadarView.State)。</summary>
+        public RuntimeState? State => _state;
         private MapData? _map;
         private MapMarkerStore? _markers;
         private TacticalInput? _input;

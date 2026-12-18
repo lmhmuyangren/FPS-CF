@@ -201,6 +201,14 @@ namespace IronFlow.Game
             // 机器人照常开火、弹匣照常消耗、装配日志照常打"完成",
             // 只有子弹打不中人。团队竞技 480 秒零死亡就是这么来的 (§AH)。
             AddChild(new HitboxProbe { Name = "HitboxProbe" });
+            var whProbe = new MapUI.WallHackProbe
+            {
+                Name = "WallHackProbe",
+                Markers = _markers,
+                Radar = _radarView,
+                TacticalMap = _tacticalView,
+            };
+            AddChild(whProbe);
 
         }
 
@@ -612,6 +620,12 @@ namespace IronFlow.Game
         /// 标点仓库 (雷达与大地图共用)。装配时创建, 这里留一份引用供自检数波纹。
         /// </summary>
         private MapUI.MapMarkerStore? _markers;
+
+        // 雷达与大地图的引用: 只为"数据同源"自检服务 (§8.2 第 1/2 项)。
+        // 装配层手上本来就有这两个对象, 存一份比让自检去树里找可靠 ——
+        // GetTree().Root.GetChildren(true) 不递归 (§Z1 踩过)。
+        private MapUI.RadarView? _radarView;
+        private MapUI.TacticalMapView? _tacticalView;
 
         // ------------------------------------------------------------------
 
@@ -1599,6 +1613,9 @@ namespace IronFlow.Game
             var tacticalHost = FindHost("TacticalMapHost");
             if (radarHost != null) radarHost.AddChild(radar);
             if (tacticalHost != null) tacticalHost.AddChild(tactical);
+
+            _radarView = radar;
+            _tacticalView = tactical;
 
             radar.Attach(session.State, Map, markers);
             tactical.Attach(session.State, Map, markers);

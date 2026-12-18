@@ -52,6 +52,15 @@ namespace IronFlow.MapUI
         // ------------------------------------------------------------------
 
         private RuntimeState? _state;
+
+        /// <summary>
+        /// 只读暴露当前使用的 RuntimeState, 供数据同源自检使用。
+        ///
+        /// <para>为什么需要: <c>WallHackProbe.CheckSameState</c> 要验
+        /// "雷达与大地图读的是同一个 RuntimeState 实例" (DESIGN §8.2 第 1/2 项)。
+        /// 字段是 private, 外部读不到 —— 加一个只读属性比开反射干净。</para>
+        /// </summary>
+        public RuntimeState? State => _state;
         private MapData? _map;
         private MapMarkerStore? _markers;
 
