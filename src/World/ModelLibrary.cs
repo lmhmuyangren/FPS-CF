@@ -58,6 +58,17 @@ namespace IronFlow.World
         /// <summary>解析失败过的逻辑 id 数 (自检用: 大于 0 说明有模型缺失)。</summary>
         public static int MissingCount { get; private set; }
 
+        /// <summary>
+        /// 缺过模型的逻辑 id 列表 (格式 <c>category:id</c>)。
+        ///
+        /// <para><c>MissingCount</c> 只说"缺了几个", 不说**缺的是哪几个** ——
+        /// 而"缺 5 个"这个数字对修模型的人毫无用处。明细原先藏在
+        /// <see cref="Verbose"/> 后面 (默认关), 于是自检报出来的永远只是个计数。</para>
+        /// </summary>
+        public static IReadOnlyList<string> MissingIds => _missingIds;
+
+        private static readonly List<string> _missingIds = new();
+
         // ------------------------------------------------------------------
         //  角色
         // ------------------------------------------------------------------
@@ -100,6 +111,9 @@ namespace IronFlow.World
             if (found == null)
             {
                 MissingCount++;
+                // 同一 id 只记一次 (14 个单位可能各查一次同一个键 ——
+                // 虽然上面有缓存, 但 ClearCache 之后会重来)。
+                if (!_missingIds.Contains(logicalKey)) _missingIds.Add(logicalKey);
                 if (Verbose)
                     GD.Print($"[Model] 缺模型: {logicalKey} (已扫 {dirs.Length} 个目录, 退回灰盒)");
                 return null;
@@ -194,6 +208,7 @@ namespace IronFlow.World
             SceneCache.Clear();
             ResolvedCache.Clear();
             MissingCount = 0;
+            _missingIds.Clear();
         }
     }
 }

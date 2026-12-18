@@ -539,7 +539,13 @@ namespace IronFlow.Game
 
             string detail = $"角色 {chars.Count} / 道具 {props.Count} / 武器 {weapons.Count}";
             if (missing > 0)
-                detail += $", 本局缺失 {missing} 个 (已退回灰盒)";
+            {
+                // 光报"缺 5 个"对修模型的人没用 —— 要报**缺的是哪几个**
+                // (id 就是 assets/models/README.md 命名约定里的文件名)。
+                var ids = World.ModelLibrary.MissingIds;
+                string list = ids.Count > 0 ? string.Join(", ", ids) : "?";
+                detail += $", 本局缺失 {missing} 个 (已退回灰盒): {list}";
+            }
 
             return $"模型→已加载 {loaded} 个 ({detail})";
         }
@@ -571,6 +577,12 @@ namespace IronFlow.Game
         ///
         /// <para>用一个**临时**实例试连, 连上立刻关掉 —— 不动对局里那个
         /// (那个是否创建取决于玩家的勾选)。</para>
+        ///
+        /// <para><b>它只验传输层</b>。§AQ4 查过: <c>NetTransport.OnPacket</c>
+        /// 全仓库**零订阅者**, <c>SnapshotMerger.ApplySnapshot</c> /
+        /// <c>AntiCheatHooks.ValidateShot</c> 也**零调用方** ——
+        /// 也就是说快照合并、事件合并、反作弊三段管线整段没接线。
+        /// 所以这条结果**不能**读成"联机功能可用", 文案里已写明。</para>
         /// </summary>
         private string ProbeLoopback()
         {
@@ -583,7 +595,7 @@ namespace IronFlow.Game
             {
                 t.Close();
                 t.QueueFree();
-                return "网络→回环 可连接";
+                return "网络→回环 可连接 (仅传输层; 快照/反作弊管线未接线)";
             }
 
             t.QueueFree();
