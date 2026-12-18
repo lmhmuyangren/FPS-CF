@@ -433,7 +433,18 @@ namespace IronFlow.Combat
         }
 
         /// <summary>头部碰撞点 (给命中判定用)。</summary>
-        public virtual Vector3 HeadPosition => GlobalPosition + Vector3.Up * 1.55f;
+        /// <summary>
+        /// 头部瞄准点 (给 <c>BotBrain.AimPoint</c> 用)。
+        ///
+        /// <para><b>必须与头部命中盒的中心一致 (§BV)</b>。
+        /// 原来这里是 1.55, 而躯干盒覆盖 0.40..1.60 —— 头部瞄准点
+        /// 落在躯干盒**里面**, 于是近距(2~5m)瞄头射击 100% 打在躯干上,
+        /// 头部盒被躯干几何遮住, 爆头率恒 0。</para>
+        ///
+        /// <para>现在抬到 1.62 (与 HeadHitbox 中心一致), 同时把躯干盒上边界
+        /// 压到 1.42。**两个必须一起改** —— 只改一个会制造新的错位。</para>
+        /// </summary>
+        public virtual Vector3 HeadPosition => GlobalPosition + Vector3.Up * 1.62f;
 
         /// <summary>躯干中心 (给命中判定用)。</summary>
         public virtual Vector3 CenterPosition => GlobalPosition + Vector3.Up * 1.05f;

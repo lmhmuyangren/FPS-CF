@@ -34,6 +34,18 @@ namespace IronFlow.UI
         public static readonly Color PanelBg = new(0.04f, 0.05f, 0.07f, 0.72f);
         /// <summary>面板底 (更实, 用于计分板这种大面积底)。</summary>
         public static readonly Color PanelSolid = new(0.03f, 0.04f, 0.06f, 0.93f);
+        /// <summary>
+        /// 文字底板 (§CR) —— 给"直接画在场景上、但必须读得到"的字兜底。
+        ///
+        /// <para>为什么不用 <see cref="PanelBg"/> (alpha 0.72) 或 hudBg (0.62):
+        /// 实算过, 这两个透明度挡不住亮场景。以 alpha 0.62 为例, 亮场 (L=0.60) 下
+        /// "按 R 装填"的 <c>AmmoEmpty</c> 对底板只剩 CR 2.26, 亮白场景 2.06 —— 糊掉。
+        /// alpha 0.85 才把最坏情况抬到 3.91, 正文色 <see cref="Text"/> 抬到 13.64。</para>
+        ///
+        /// <para>判据是算出来的不是看出来的: 底板把"场景亮度"这个不可控变量
+        /// 挡在外面, 之后文字对比度就成了**与场景无关的定值**, 可以逐档核算。</para>
+        /// </summary>
+        public static readonly Color TextBg = new(0.02f, 0.03f, 0.05f, 0.85f);
         /// <summary>面板描边。</summary>
         public static readonly Color PanelEdge = new(0.42f, 0.48f, 0.58f, 0.30f);
         /// <summary>主文字。</summary>
@@ -84,18 +96,41 @@ namespace IronFlow.UI
 
         // ------------------------------------------------------------------
         //  字号 / 间距
+        //
+        //  【字号常量是 canvas 单位, 不是屏幕像素】
+        //
+        //  project.godot: canvas_items + expand, 基准 1600x900
+        //  ⇒ 缩放 s = min(屏幕W/1600, 屏幕H/900), 实际物理像素 = size * s。
+        //
+        //  本项目性能目标是"普通笔记本 45 FPS", 所以 **1366x768 (s=0.853) 是
+        //  必须照顾的主流分辨率**, 不是极端情况。下面每一档都按 s=0.853 核对过。
+        //
+        //        token       canvas   @1366x768   用途 / 阈值 (墨高 ≥ 多少 px)
+        //        FontXLarge    40       34.1px    弹匣数 —— 关键数字 ≥ 20px
+        //        FontLarge     26       22.2px    血量/备弹 —— 关键数字 ≥ 20px
+        //        FontMedium    17       14.5px    计时/回合/C4 徽标 —— 状态字 ≥ 13px
+        //        FontBody      15       12.8px    正文 (原 13 → 11.1px, 偏小)
+        //        FontSmall     14       11.9px    标签/提示 (原 11 → 9.4px, 笔画粘连)
+        //
+        //  【为什么 FontSmall / FontBody 上调 (§CR)】
+        //  原值 11 / 13 在 1366x768 下只有 9.4px / 11.1px。而 FontSmall 承载的是
+        //  **要主动读的信息**: "按 R 装填"、"换弹中"、护甲数、下包百分比、
+        //  计分板的玩家名与击杀/死亡列。9.4px 的汉字只有约 9 像素高, 笔画已经粘连,
+        //  战斗中读不出来。上调到 14 / 15 后是 11.9px / 12.8px, 逼近 13px 阈值。
+        //  注意: 这两档**仍低于 13px 阈值**, 所以"最需要读的那几句"
+        //  (按 R 装填 / 换弹中 / 下包百分比) 在 HudRoot 里额外升到 FontMedium。
         // ------------------------------------------------------------------
 
         /// <summary>特大数字 (弹匣数、比分)。</summary>
         public const int FontXLarge = 40;
         /// <summary>大数字 (血量、备弹)。</summary>
         public const int FontLarge = 26;
-        /// <summary>常规强调 (计时、回合)。</summary>
+        /// <summary>常规强调 (计时、回合、"按 R 装填"这类必须读到的状态)。</summary>
         public const int FontMedium = 17;
-        /// <summary>正文。</summary>
-        public const int FontBody = 13;
-        /// <summary>小字 (提示、标签)。</summary>
-        public const int FontSmall = 11;
+        /// <summary>正文。原 13 → 15: 1366x768 下 11.1px 偏小。</summary>
+        public const int FontBody = 15;
+        /// <summary>小字 (标签、次要提示)。原 11 → 14: 1366x768 下 9.4px 读不出来。</summary>
+        public const int FontSmall = 14;
 
         /// <summary>面板内边距。</summary>
         public const float Pad = 10f;
@@ -183,12 +218,23 @@ namespace IronFlow.UI
             // 全部看不清 (黑字配暗场景, 对比度比不加描边还差)。
             // 而 `color` 实参被整个丢弃 —— 传对了也没用。
             //
-            // Godot 4 的 DrawStringOutline 没有"描边颜色"参数:
-            // 它用 modulate 乘算整体色, 描边颜色由主题的 outline_color 决定。
-            // 所以这里传 null (= 用默认白色, 即不改变 color)。
+            // Godot 4 的 DrawStringOutline **没有颜色参数** ——
+            // 它只有 modulate, 而文字本身是白色, 最终色 = 白 × modulate。
+            //
+            // 【所以 modulate 必须传真正的颜色, 不能传 null (§BT)】
+            //
+            // 演进过程, 两个坑连在一起:
+            //   第一版: 传 Color(0,0,0,0.85), 本意"描边用深黑"
+            //           → 乘算把所有文字变成 85% 黑 (§BR)
+            //   第二版: 传 null (= 默认白, 不改变颜色)
+            //           → 黑字是没了两半, 但**红蓝比分/红字倒计时/血量三档色
+            //             全部变成白色, 区分不出来了**
+            //
+            // 既然最终色 = 白 × modulate, 那 modulate 就**就是**颜色。
+            // 传 color 才是对的: 白色基底下乘什么得什么。
             ci.DrawStringOutline(font, pos + new Vector2(0f, baseline), s,
                 HorizontalAlignment.Left, -1f, size, outline,
-                null);
+                color);
         }
 
         /// <summary>带描边的居中文本。</summary>

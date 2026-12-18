@@ -1741,6 +1741,26 @@ namespace IronFlow.Game
             // 命中盒略小于视觉体 (子弹"擦边不算中"比"隔空吸弹"手感好),
             // 但**必须和瞄准点对得上** —— BotBrain.AimPoint 用的是
             // CenterPosition (y=1.05) 与 HeadPosition (y=1.55)。
+            //
+            // 【躯干盒的上边界必须低于 HeadPosition (§BV)】
+            //
+            // 原来躯干是"高 1.2 / 中心 y=1.0" ⇒ 覆盖 **0.40 .. 1.60**,
+            // 而 HeadPosition = **1.55** —— 落在躯干盒**里面**。
+            //
+            // 后果 (子智能体用受控实验量出来的, 4000 发/格):
+            //   距离 2/3/5m  爆头率 **0.00%**, 躯干 100%
+            //   距离 8m      3.67%
+            //   距离 12m     16.07%
+            //   距离 20m     26.35%
+            // 近距完全打不中头 —— 因为**头部盒被躯干盒挡住了**:
+            // 射线先碰到更近的躯干表面, IntersectRay 就返回躯干。
+            //
+            // 对照实验证明头部盒本身是可打中的: 瞄盒中心而非 HeadPosition 时,
+            // 3m 处爆头率 **100%**。所以链路没断, 是**几何错位**。
+            //
+            // 修法: 躯干上边界压到 1.42 (给头部留出 1.42..1.68 的暴露区),
+            // 同时把 HeadPosition 抬到 1.62 —— **两个必须一起改**,
+            // 只改一个会制造新的错位 (报告明确警告过这一点)。
             var bodyHitbox = new Area3D
             {
                 Name = "BodyHitbox",
@@ -1749,9 +1769,10 @@ namespace IronFlow.Game
             };
             bodyHitbox.AddChild(new CollisionShape3D
             {
-                // 躯干: 宽 0.5 / 高 1.2 / 厚 0.35, 中心放在 y=1.0 (覆盖 0.4..1.6)
-                Shape = new BoxShape3D { Size = new Vector3(0.5f, 1.2f, 0.35f) },
-                Position = new Vector3(0f, 1.0f, 0f),
+                // 躯干: 宽 0.5 / 高 1.02 / 厚 0.35, 中心 y=0.91
+                // => 覆盖 0.40 .. 1.42 (上边界低于 HeadPosition 的 1.62)
+                Shape = new BoxShape3D { Size = new Vector3(0.5f, 1.02f, 0.35f) },
+                Position = new Vector3(0f, 0.91f, 0f),
             });
             body.AddChild(bodyHitbox);
 
@@ -1764,10 +1785,10 @@ namespace IronFlow.Game
             };
             headHitbox.AddChild(new CollisionShape3D
             {
-                // 头部: 0.26 见方的小盒, 中心对齐 HeadPosition 的 y=1.55
-                // (Area 自己在 1.62, 所以局部 y = 1.55 - 1.62 = -0.07)
+                // 头部: 0.26 见方的小盒, 中心对齐 HeadPosition 的 y=1.62
+                // (Area 自己在 1.62, 所以局部 y = 1.62 - 1.62 = 0)
                 Shape = new BoxShape3D { Size = new Vector3(0.26f, 0.26f, 0.26f) },
-                Position = new Vector3(0f, -0.07f, 0f),
+                Position = new Vector3(0f, 0f, 0f),
             });
             body.AddChild(headHitbox);
 
@@ -2009,6 +2030,24 @@ namespace IronFlow.Game
 
             // ---- 弹药 / 换弹 / 准星散布 ----
             _hud.SetAmmo(ctrl.MagAmmo, ctrl.ReserveAmmo);
+
+            // 【弹匣容量必须显式喂 (§BS)】
+            //
+            // HudRoot.SetMagSize 是**零调用方**的 setter —— 而 HudRoot 里
+            // 有个注释写着"装配层知道武器表, 由它给准确值", 装配层从来没给。
+            // 于是走的是 `if (mag > _magSize) _magSize = mag` 的**单向棘轮**:
+            //
+            //   步枪满弹 30 发 -> _magSize 棘轮到 30
+            //   切到手枪 13/13 -> 比例条画成 13/30 = 43%
+            //
+            // 玩家看到一条"快打光了"的条, 而**枪是满的**。
+            // 比例条与颜色判据 (AmmoColorFor) 全都跟着失真 ——
+            // 满弹匣会被判成"该换弹了"的黄/红色。
+            //
+            // MagSize 在弹药不适用 (近战/投掷) 时返回 -1, HudRoot 那边
+            // 已经处理了 -1, 所以这里无条件喂是安全的。
+            _hud.SetMagSize(ctrl.MagSize);
+
             _hud.SetReloading(ctrl.IsReloading);
             // 切出期间给视觉反馈 —— 否则那 0.30~0.80 秒里玩家按什么都没反应,
             // 而界面上一片正常 (见 HudRoot.SetDeploying 的说明)。

@@ -666,6 +666,16 @@ namespace IronFlow.UI
             float x = m;
             float y = Size.Y - m - 46f;
 
+            // 【生命/护甲区加底板 (§CR)】
+            //
+            // 与弹药区同一个毛病: 血量数字、"/ 100"、"生命"标签、"护甲 n"
+            // 全部直接画在 3D 场景上, 只有 13px 的血条自己有底。
+            // 实算 (无底板): "生命"标签 TextFaint@0.8 在中间调 0.35 下 CR=1.57,
+            // 亮场 0.60 下 2.26 —— 标签等于没画。
+            // 加 TextBg(0.85) 底板后与场景解耦: 正文色 13.17~16.94, TextDim 4.27~6.19。
+            // 底板从数字上沿 (y-26) 盖到护甲行下沿 (y+31)。
+            DrawRect(new Rect2(x - 6f, y - 30f, w + 42f, 63f), HudTokens.TextBg);
+
             // ---- 生命 ----
             float hp = _maxHealth > 0f ? Math.Clamp(_health / _maxHealth, 0f, 1f) : 0f;
             Color hpCol = HudTokens.HealthColorFor(hp);
@@ -683,8 +693,11 @@ namespace IronFlow.UI
             HudTokens.DrawText(this, $"/ {(int)_maxHealth}",
                 new Vector2(x + HudTokens.Measure(this, $"{(int)Math.Ceiling(_health)}",
                     HudTokens.FontLarge).X + 4f, y - 18f), HudTokens.TextDim, HudTokens.FontBody);
+            // "生命" 标签: 从 TextFaint@0.8 (合成后 CR 1.57~2.26) 升到 Text 不透明。
+            // 它只是标签不是数据, 字号不升, 但**颜色必须过线** ——
+            // 有底板兜底之后它是 CR 13 以上, 不再是"画了但看不见"。
             HudTokens.DrawText(this, "生命", new Vector2(x + w - 24f, y - 18f),
-                new Color(HudTokens.TextFaint, 0.8f), HudTokens.FontSmall);
+                HudTokens.Text, HudTokens.FontSmall);
 
             // ---- 护甲 ----
             if (_maxArmor > 0f)
@@ -724,6 +737,24 @@ namespace IronFlow.UI
                 ? HudTokens.TextDim
                 : HudTokens.AmmoColorFor(_magAmmo, _magSize);
 
+            // 【弹药区整块加底板 (§CR)】
+            //
+            // 原来这块**一个底板都没有**: 弹匣数字、备弹 "/ 120"、"护甲 n"、
+            // "换弹中"、"按 R 装填" 全部直接画在 3D 场景上。亮场景 (雪地/天空/白墙)
+            // 下实算的对比度:
+            //     中间调 0.35: "按 R 装填" AmmoEmpty = 1.32, 备弹 TextDim = 1.12
+            //     亮场   0.60: "按 R 装填" = 2.14,          备弹 = 1.44
+            // 即"弹匣空了必须按 R"这条**空手等死级**信息在亮场景下几乎不可见。
+            //
+            // 加一块 TextBg(alpha 0.85) 底板后对比度与场景亮度解耦:
+            //     AmmoEmpty 3.91~5.50,  TextDim 4.27~6.19,  Text 13.17~16.94
+            // 底板只覆盖弹药真正要画的那块 (数字上沿 y-44 到提示下沿 y+48),
+            // 近战/投掷物整块跳过 —— 那里没有弹药可显示, 画个空板是噪声。
+            if (!ammoNA)
+            {
+                DrawRect(new Rect2(right - 170f, y - 44f, 176f, 92f), HudTokens.TextBg);
+            }
+
             if (!ammoNA)
             {
                 Vector2 magSz = HudTokens.Measure(this, magText, HudTokens.FontXLarge);
@@ -750,15 +781,24 @@ namespace IronFlow.UI
 
             if (_reloading)
             {
+                // 字号与"按 R 装填"保持一致 (§BS 已把它升到 FontBody, 这里跟到 FontMedium):
+                // 两条提示都是"我该按键", 大小必须一样, 否则换弹那条又缩回小字。
                 HudTokens.TextRight(this, "换弹中", new Vector2(right, y + 34f),
-                    HudTokens.AmmoLow, HudTokens.FontSmall);
+                    HudTokens.AmmoLow, HudTokens.FontMedium);
             }
             else if (_magAmmo == 0 && !ammoNA)
             {
                 // 空仓是最需要提醒的状态 —— 用大字直接说。
                 // ammoNA 时不喊: 近战没有"空仓", 对着刀喊"按 R 装填"是噪声。
+                //
+                // 【字号: FontBody → FontMedium (§CR)】
+                // §BS 把它从 FontSmall(11) 升到 FontBody(13), 但 FontBody 在目标机型
+                // 1366x768 下只有 13*0.853 = **11.1px**, 仍低于"需要主动读的状态文字"
+                // 的 13px 阈值。而这条是空手等死级的信息, 必须过线。
+                // FontMedium(17) → 17*0.853 = **14.5px**, 过线。
+                // 没用 FontLarge(26): 旁边就是 FontXLarge 的弹匣数字, 再大就压过去了。
                 HudTokens.TextRight(this, "按 R 装填", new Vector2(right, y + 34f),
-                    HudTokens.AmmoEmpty, HudTokens.FontSmall);
+                    HudTokens.AmmoEmpty, HudTokens.FontMedium);
             }
         }
 
@@ -890,6 +930,18 @@ namespace IronFlow.UI
             float cx = Size.X * 0.5f;
             float y = Size.Y - HudTokens.Margin - 118f;
 
+            // 【进度文字与 C4 徽标的纵向让位 (§CR)】
+            //
+            // 徽标底边在 y-4+24 = y+20, 进度条顶边在 y+28。
+            // 原来进度文字画在 r.Y-18 = y+10 —— **落在徽标矩形内部**, 两者直接压字。
+            // 只有"徽标+进度同时显示"时才撞 (下包/拆包期间包一定在场, 所以这个组合
+            // 是爆破模式的常态, 不是边角情况)。
+            //
+            // 让位: 徽标可见时把进度条整体下移到 y+46 (文字 y+24, 正好在徽标底边 y+20
+            // 之下 4px), 徽标不可见时保持原位 y+28。
+            // 下移后进度条底边 = y+56, 仍距屏幕底边 Margin 有余量, 不越界。
+            float progY = y + (showBanner ? 46f : 28f);
+
             // ---- C4 徽标 ----
             if (showBanner)
             {
@@ -920,14 +972,25 @@ namespace IronFlow.UI
             if (showProgress)
             {
                 float bw = 240f, bh = 10f;
-                var r = new Rect2(cx - bw * 0.5f, y + 28f, bw, bh);
+                var r = new Rect2(cx - bw * 0.5f, progY, bw, bh);
                 Color pc = b.Defusing ? HudTokens.DefuseProgress : HudTokens.PlantProgress;
                 string label = b.Defusing ? "拆包中" : "下包中";
 
+                // 【进度文字: 加底板 + 升字号 (§CR)】
+                // "下包中 63%" 是爆破模式的胜负关键 —— 差 1% 就是赢或输,
+                // 玩家必须能读到它, 而它原来是 FontSmall(11) → 1366x768 下 9.4px,
+                // 且直接画在场景上 (进度条自己有底, 它上面的字没有)。
+                // 加 TextBg 底板 + FontSmall → FontMedium: 1366x768 下 14.5px,
+                // 且 PlantProgress/DefuseProgress 对底板的 CR 是场景无关的定值。
+                string pctText = $"{label} {(int)(b.Progress01 * 100f)}%";
+                Vector2 ps = HudTokens.Measure(this, pctText, HudTokens.FontMedium);
+                float py = r.Position.Y - 22f;
+                DrawRect(new Rect2(cx - ps.X * 0.5f - 6f, py - 3f,
+                    ps.X + 12f, HudTokens.FontMedium + 6f), HudTokens.TextBg);
+                HudTokens.DrawText(this, pctText,
+                    new Vector2(cx - ps.X * 0.5f, py), pc, HudTokens.FontMedium);
+
                 DrawBar(r, b.Progress01, hudBg(), pc);
-                // 进度条上方的标签 + 百分比
-                HudTokens.TextCentered(this, $"{label} {(int)(b.Progress01 * 100f)}%",
-                    new Vector2(cx, r.Position.Y - 18f), pc, (int)HudTokens.FontSmall);
             }
         }
 
@@ -937,19 +1000,38 @@ namespace IronFlow.UI
 
         private void DrawHints()
         {
-            // "按 M 看大地图" —— 只在没展开时显示, 展开了就没必要提示了
-            if (!_mapExpanded)
-            {
-                HudTokens.DrawText(this, "M 战术地图   TAB 计分板",
-                    new Vector2(HudTokens.Margin, Size.Y - HudTokens.Margin - 12f),
-                    new Color(HudTokens.TextFaint, 0.55f), (int)HudTokens.FontSmall);
-            }
-            else
-            {
-                HudTokens.TextCentered(this, "按 M 收起战术地图",
-                    new Vector2(Size.X * 0.5f, Size.Y - HudTokens.Margin - 12f),
-                    HudTokens.TextFaint, (int)HudTokens.FontSmall);
-            }
+            // 【"按 M / TAB" 必须看得见 (§CR)】
+            //
+            // 原来是 `new Color(TextFaint, 0.55f)` 直接画在 3D 场景上, 没有任何底板。
+            // 实算 (WCAG 相对亮度比, 半透明先按 src*a+dst*(1-a) 合成再算):
+            //     暗场 0.05 → CR 1.59 / 中间调 0.35 → 1.36 / 亮场 0.60 → 1.71
+            // 连 3.0 下限的一半都不到 —— 这两条功能提示等于不存在。
+            //
+            // 现在: 加一块 TextBg 底板 (alpha 0.85) + 文字升到 Text(不透明) + FontMedium。
+            // 底板把"场景亮度"这个不可控变量挡在外面, 文字对比度就变成可算的定值:
+            //     暗场 16.94 / 中间调 14.71 / 亮场 13.64 / 亮白 13.17 —— 全部远高于 4.5。
+            // 字号 FontSmall → FontMedium: 1366x768 下 11.9px → 14.5px。
+            string hint = !_mapExpanded
+                ? "M 战术地图   TAB 计分板"
+                : "按 M 收起战术地图";
+
+            // 【放底部居中, 不放左下角 (§CR)】
+            //
+            // 原来贴左下角 (x=Margin)。加了底板之后那个位置**会压住生命/护甲块**:
+            //   生命块竖带 [y-26, 护甲字底] = [810, 879] @900 高, 底板要 [806, 883];
+            //   提示贴左下则底板 [862, 885] —— **两者重叠 21px**。
+            // 实算过三档分辨率, 底部居中横向都空得开 (1366: 板 [577,789],
+            // 生命块右界 270, 弹药块左界 1178 —— 两侧各余 300px 以上)。
+            // 位置意图不变: 仍然在屏幕底部、不抢中央准星视线。
+            float y = Size.Y - HudTokens.Margin - HudTokens.FontMedium;
+            Vector2 hs = HudTokens.Measure(this, hint, HudTokens.FontMedium);
+            float x = Size.X * 0.5f - hs.X * 0.5f;
+
+            var plate = new Rect2(new Vector2(x, y) - new Vector2(6f, 3f),
+                new Vector2(hs.X + 12f, HudTokens.FontMedium + 6f));
+            DrawRect(plate, HudTokens.TextBg);
+            HudTokens.DrawText(this, hint, new Vector2(x, y),
+                HudTokens.Text, HudTokens.FontMedium);
         }
 
         private void DrawRespawnOverlay()

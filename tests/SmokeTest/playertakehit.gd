@@ -11,6 +11,32 @@ const MENU_SCENE := "res://scenes/main_menu.tscn"
 
 var _failures := 0
 
+# 【hud 可能在循环途中被释放 (§BU)】
+#
+# 原来写的是 `float(hud.get("HealthNow")) if hud != null else -1.0`。
+# GDScript 的 `!= null` 判的是**引用还在不在**, 而节点被 QueueFree 之后
+# 引用**仍然是非 null 的** —— 于是 `get()` 打在已释放实例上, 报
+# "Cannot call method 'get' on a previously freed instance"。
+#
+# 实测: 全量跑时偶发一次, 单跑 3 次都没复现 —— 典型竞态。
+# 用 is_inside_tree() 判"还挂在树上吗"才是对的判据。
+func SafeHudHp(h: Node) -> float:
+	return SafePropF(h, "HealthNow")
+
+
+# 【通用版: 任何"循环里读一个可能随时被释放的节点"都要走它 (§BU)】
+#
+# 报过的两处是同一个竞态的两个变量:
+#   hud  (HUD 节点) 和 local (本地单位节点)。
+# 单位会因复活/重建被释放, HUD 会因场景切换被释放 ——
+# 而 60 秒的采样循环里两者随时可能消失。
+func SafePropF(n: Node, prop: String) -> float:
+	if n == null or not is_instance_valid(n) or not n.is_inside_tree():
+		return -1.0
+	var v: Variant = n.get(prop)
+	return float(v) if v != null else -1.0
+
+
 func _ready() -> void:
 	await get_tree().process_frame
 	var menuRes: Resource = load(MENU_SCENE)
@@ -45,20 +71,20 @@ func _ready() -> void:
 	# 站住不动 60 秒 (加速 4 倍), 看会不会掉血
 	# 加速 4 倍: 25 秒真实时间 = 100 秒游戏时间, 否则机器人在 25 秒里根本打不到人
 	var t0 := Time.get_ticks_msec()
-	var minHp := float(local.get("Health"))
+	var minHp := SafePropF(local, "Health")
 	var hurtTimes := 0
 	var hudLagWorst := 0.0
 	var hudLagWorstAfter := 0.0
 	var hudLagSamples := 0
-	var lastHp := float(local.get("Health"))
+	var lastHp := SafePropF(local, "Health")
 	Engine.time_scale = 4.0
 	while Time.get_ticks_msec() - t0 < 60000:
 		await get_tree().physics_frame
-		var hp: float = float(local.get("Health"))
+		var hp: float = SafePropF(local, "Health")
 		if hp < lastHp - 0.5:
 			hurtTimes += 1
 			# 掉血瞬间同时记两个量, 比对 HUD 是否跟得上
-			var hudHp: float = float(hud.get("HealthNow")) if hud != null else -1.0
+			var hudHp: float = SafeHudHp(hud)
 			var diff: float = absf(hudHp - hp)
 			if diff > hudLagWorst:
 				hudLagWorst = diff
@@ -75,12 +101,12 @@ func _ready() -> void:
 				# 等一帧再比, 差值应该收敛到 0。
 				for i in 3:
 					await get_tree().physics_frame
-				var hudHp2: float = float(hud.get("HealthNow")) if hud != null else -1.0
-				var diff2: float = absf(hudHp2 - float(local.get("Health")))
+				var hudHp2: float = SafeHudHp(hud)
+				var diff2: float = absf(hudHp2 - SafePropF(local, "Health"))
 				if diff2 > hudLagWorstAfter:
 					hudLagWorstAfter = diff2
 				print("[PlayerHit]   掉血后等一帧: 身体=",
-				      snappedf(float(local.get("Health")), 1.0),
+				      snappedf(SafePropF(local, "Health"), 1.0),
 				      "  HUD=", snappedf(hudHp2, 1.0),
 				      "  差=", snappedf(diff2, 0.1),
 				      "  (同帧差=", snappedf(diff, 0.1), ")")
@@ -91,12 +117,12 @@ func _ready() -> void:
 		if int(local.get("State")) == 2:
 			for i in 120:
 				await get_tree().physics_frame
-			lastHp = float(local.get("Health"))
+			lastHp = SafePropF(local, "Health")
 	Engine.time_scale = 1.0
 
 	print("[PlayerHit] 观察结束: 最低血量=", minHp,
 	      "  掉血次数=", hurtTimes,
-	      "  结束时血量=", float(local.get("Health")))
+	      "  结束时血量=", SafePropF(local, "Health"))
 
 	# 【HUD 同步必须在"正在掉血"的那一刻比对, 不是结束时】
 	#
