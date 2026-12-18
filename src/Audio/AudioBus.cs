@@ -658,13 +658,20 @@ namespace IronFlow.Audio
             Play3D(AudioSynth.C4Beep(), pos, urgency, 1.0f, 1.2f, 50f);
         }
 
-        /// <summary>C4 世界坐标。PlantX/PlantZ 是俯视坐标, 转回世界 (y=地面+0.4 与爆炸点一致)。</summary>
+        /// <summary>
+        /// C4 世界坐标。PlantX/PlantZ 就是**世界坐标** (Demolition 用 u.GlobalPosition 写进去的),
+        /// 直接当 Vector3 用即可 —— 不需要任何坐标变换。
+        /// </summary>
         private Vector3 FusePosition()
         {
             var bomb = GameSession.Instance?.State?.Bomb;
             if (bomb == null) return _listenerPos;
-            Vector3 top = new(bomb.PlantX, 0f, -bomb.PlantZ);
-            return top + Vector3.Up * 0.4f;
+            // 【原来这里多取了一次负号 (§CM)】
+            // 写的是 `new Vector3(bomb.PlantX, 0f, -bomb.PlantZ)` —— 把世界 Z 当成了俯视 y。
+            // 结果 C4 的滴答声播在关于 z=0 镜像的错误位置 (玩家听到的方向是反的)。
+            // 与 MapDrawLayers.DrawBomb 是同一个坐标误读, 两边一起修。
+            Vector3 world = new(bomb.PlantX, 0f, bomb.PlantZ);
+            return world + Vector3.Up * 0.4f;
         }
 
         // ================================================================ 对外播放接口

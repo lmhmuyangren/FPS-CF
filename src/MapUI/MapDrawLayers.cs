@@ -348,7 +348,12 @@ namespace IronFlow.MapUI
             if (!bomb.Planted) return;
 
             float blink = 0.5f + 0.5f * MathF.Sin(now * 9f);
-            Vector2 pos = new(bomb.PlantX, bomb.PlantZ);
+
+            // 【PlantX/PlantZ 是**世界坐标**, 俯视 y = -worldZ (§CM)】
+            // 原来写的是 `new(bomb.PlantX, bomb.PlantZ)` —— 把世界 Z 直接当俯视 y,
+            // 画出来的 C4 关于 z=0 镜像 (railyard_cut 下包后跑到地图外)。
+            // 对照: 单位一律走 MapTheme.TopDownOf(u) → WorldToTopDown = (X, -Z)。
+            Vector2 pos = new(bomb.PlantX, -bomb.PlantZ);
 
             string cd = bomb.TimeToExplode >= 0f ? MapTheme.FormatClock(bomb.TimeToExplode) : "";
             MapTheme.DrawBombMarker(ci, p, pos, true, blink, cd, 7f);

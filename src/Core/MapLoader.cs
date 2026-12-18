@@ -148,8 +148,16 @@ namespace IronFlow.Core
             if (HasKey(g, "safe_rect")) safe = ReadRect(g, "safe_rect");
         }
 
-        /// <summary>用实心墙 (blocks_bullet 且高度足以阻挡视线) 烘一张粗栅格。</summary>
-        private static void BuildSolidGrid(MapData map)
+        /// <summary>
+        /// 用实心墙 (blocks_bullet 且高度足以阻挡视线) 烘一张粗栅格。
+        ///
+        /// <para><b>public 是因为它必须在材质覆盖之后再跑一次 (§CN)</b>:
+        /// 这里 (LoadFromFile 末尾) 调用时, 各 box 的 <c>BlocksSight</c> 还是默认的 true ——
+        /// 材质表里的 <c>blocks_sight: false</c> 要到 <see cref="IronFlow.World.MapBuilder"/>
+        /// 的 ApplyMaterialOverrides 才被写上去。所以那份覆盖之后还要再 rebuild 一次,
+        /// 否则半高掩体/玻璃会被错误地烘成"遮视线"的实心格 (降级视线 MapLosFallback 用这张栅格)。</para>
+        /// </summary>
+        public static void BuildSolidGrid(MapData map)
         {
             const float cell = 1.0f;
             int w = (int)Math.Ceiling(map.Bounds.Size.X / cell) + 1;

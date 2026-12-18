@@ -166,6 +166,7 @@ namespace IronFlow.AI
         private readonly Dictionary<int, EnemyMemory> _memoryById = new();
         private readonly Dictionary<long, float> _recentSounds = new();
         private static readonly Dictionary<Type, PropertyInfo?> BlocksSightPropCache = new();
+        private static readonly Dictionary<Type, PropertyInfo?> SightRadiusPropCache = new();
         private static readonly List<BotPerception> All = new();
 
         /// <summary>
@@ -274,7 +275,9 @@ namespace IronFlow.AI
             // 友队声音不产生敌情 (原型里同队不开共享报点)
             if (sourceTeam == Team.None || sourceTeam == ObserverTeam) return;
 
-            var cue = EvaluateHearing(pos, radius, sourceTeam, source, uncertainty, loudnessOverride);
+            // 源头单位 id 要一直带到穿墙判定: 射线必须排除发声者自己的身体。
+            var cue = EvaluateHearing(pos, radius, sourceTeam, source, uncertainty, loudnessOverride,
+                sourceUnitId);
             if (!cue.IsValid) return;
 
             // 去重: 同一枪 / 同一串脚步在窗口内只报一次 (武器模块可能重复上报)
@@ -409,15 +412,18 @@ namespace IronFlow.AI
             if (!s.Units.TryGetValue(unitId, out var intel) || intel == null) return false;
 
             float now = NowSeconds();
-            bool isNew = intel.Known == IntelSource.None;
-            bool bySound = source is IntelSource.Footstep or IntelSource.Gunshot;
 
-            // 时间戳单调刷新: 只有"第一次知道"或"来源位首次出现"时才更新。
-            if (isNew || (intel.Known & source) == 0)
-            {
+            // 每次成功感知都必须刷新对应时间戳。
+            //
+            // 旧代码只在 `isNew || (Known & source) == 0` 时刷新 —— 而 Known 全仓
+            // 从不清零, 于是同一敌人第二次及以后的所有视野/枪声/脚步都不再更新时间戳:
+            // 过期窗口 (Sight 6s / Sound 4s / Radio 10s) 一过, 情报就永远被判"过期"。
+            // 不能这样写。Sight/RadioCall/BombBeep 刷 LastSeenTime,
+            // Footstep/Gunshot/HitTaken 刷 LastHeardTime (按位判断, 允许组合来源位)。
+            if ((source & (IntelSource.Sight | IntelSource.RadioCall | IntelSource.BombBeep)) != 0)
                 intel.LastSeenTime = now;
-                if (bySound) intel.LastHeardTime = now;
-            }
+            if ((source & (IntelSource.Footstep | IntelSource.Gunshot | IntelSource.HitTaken)) != 0)
+                intel.LastHeardTime = now;
             intel.Known |= source;
 
             // 声音情报的不确定度显著大于视野 —— 雷达据此画误差圈,
@@ -576,13 +582,21 @@ namespace IronFlow.AI
                 if (nodes[i] is not Node3D n3 || !IsNodeValid(n3)) continue;
                 if (!ReadBlocksSight(n3)) continue;
 
-                // 粗测: 用节点局部 AABB 的外接球代表烟雾体积。宁可略微高估 (多挡一点),
-                // 也不要低估 —— 低估会让机器人走进烟里还能开枪, 手感很差。
-                // Godot 4 的 Node3D 没有 GetAabb(); 这里用节点缩放构造一个局部 AABB 等效体。
-                Vector3 smokeScale = n3.Scale.Abs();
-                Aabb aabb = new Aabb(-smokeScale, smokeScale * 2f);
-                Vector3 center = n3.GlobalPosition + n3.GlobalTransform.Basis * aabb.GetCenter();
-                float radius = System.MathF.Max(0.5f, aabb.Size.Length() * 0.5f);
+                // 用节点真实半径, 不要用 AABB 外接球 ——
+                // SmokeVolume 是半径 1 的球按 Scale 缩放, 旧代码用 Size=(2s,2s,2s) 的
+                // AABB 取 Size.Length()*0.5 = √3·s, 把半径放大了 1.732 倍
+                // (4.2m 的烟被当成 7.28m, 烟外 3m 的人也看不见)。
+                // SmokeVolume 暴露 CurrentRadius (含膨胀过程的实时半径), 反射读取;
+                // 拿不到该属性的未知遮挡物退化为按缩放最大轴取球半径。
+                Vector3 center = n3.GlobalPosition;
+                float realRadius;
+                if (!TryReadSightRadius(n3, out realRadius))
+                {
+                    Vector3 smokeScale = n3.Scale.Abs();
+                    realRadius = System.MathF.Max(smokeScale.X,
+                        System.MathF.Max(smokeScale.Y, smokeScale.Z));
+                }
+                float radius = System.MathF.Max(0.5f, realRadius);
 
                 // 线段参数化 [0, len] 上求最近点距离
                 Vector3 oc = center - from;
@@ -619,6 +633,26 @@ namespace IronFlow.AI
                 }
             }
             return pi!.GetValue(n) as bool? ?? true;
+        }
+
+        /// <summary>
+        /// 读遮挡体积的"当前真实半径"(米)。<c>SmokeVolume</c> 暴露 <c>CurrentRadius</c>,
+        /// 这里用反射读取 (避免 AI 模块编译期依赖 World 模块); 返回 false = 该类型没有
+        /// 可用半径属性, 调用方按节点缩放退化。
+        /// </summary>
+        private static bool TryReadSightRadius(Node3D n3, out float radius)
+        {
+            Type t = n3.GetType();
+            if (!SightRadiusPropCache.TryGetValue(t, out PropertyInfo? pi))
+            {
+                pi = t.GetProperty("CurrentRadius", BindingFlags.Public | BindingFlags.Instance);
+                if (pi != null && pi.PropertyType != typeof(float)) pi = null;
+                SightRadiusPropCache[t] = pi;
+            }
+            if (pi == null) { radius = 0f; return false; }
+            if (pi.GetValue(n3) is float f && f > 0f) { radius = f; return true; }
+            radius = 0f;
+            return false;   // 0 = 还没开始膨胀 (第一帧之前) → 走缩放退化
         }
 
         /// <summary>
@@ -730,8 +764,10 @@ namespace IronFlow.AI
         /// <summary>
         /// 听觉评估: 距离 + 穿墙衰减 + 归因。不发布情报 (由 <see cref="HandleIncomingSound"/> 做)。
         /// </summary>
+        /// <param name="sourceUnitId">发声单位 id (-1 = 未知); 用于把发声者自身从穿墙射线里排除。</param>
         public SoundCue EvaluateHearing(Vector3 worldPos, float radius, Team sourceTeam,
-            IntelSource source, float uncertainty, float loudnessOverride = -1f)
+            IntelSource source, float uncertainty, float loudnessOverride = -1f,
+            int sourceUnitId = -1)
         {
             var obs = Observer;
             var cue = default(SoundCue);
@@ -743,8 +779,11 @@ namespace IronFlow.AI
             float dist = worldPos.DistanceTo(listener);
             if (dist < 1e-3f) return cue;
 
+            // 发声者优先用调用方给的 id; 没给就按位置归因 (3m 内最近的同队单位)。
+            int attributedId = sourceUnitId >= 0 ? sourceUnitId : AttributeToUnit(worldPos, sourceTeam);
+
             // 墙外听墙内: 有效距离按衰减系数缩水
-            bool throughWall = IsSegmentWalled(listener, worldPos);
+            bool throughWall = IsSegmentWalled(listener, worldPos, attributedId, sourceTeam);
             float reach = System.MathF.Min(radius, HearRange);
             if (throughWall) reach *= WallAttenuation;
             if (dist > reach) return cue;
@@ -756,7 +795,7 @@ namespace IronFlow.AI
             cue.Loudness01 = loudnessOverride >= 0f
                 ? System.Math.Clamp(loudnessOverride, 0.05f, 1f)
                 : System.Math.Clamp(1f - dist / System.MathF.Max(0.001f, reach), 0.05f, 1f);
-            cue.SourceUnitId = AttributeToUnit(worldPos, sourceTeam);
+            cue.SourceUnitId = attributedId;
             return cue;
         }
 
@@ -784,9 +823,16 @@ namespace IronFlow.AI
         }
 
         /// <summary>
-        /// 穿墙判定 (听觉用): 世界层射线。命中实体几何 = 穿墙。
+        /// 穿墙判定 (听觉用): 世界层 + 单位胶囊层射线。命中实体几何 = 穿墙。
+        ///
+        /// <para><b>必须排除发声者自身</b>: 枪口 (y=1.60) 在发声者 1.75m 胶囊内部,
+        /// 脚步点在脚底 (y≈0) —— 不排除时射线会先命中射手/移动者自己的胶囊,
+        /// 空地开枪也恒判穿墙, 有效听距被 0.45 衰减砍到 34×0.45=15.3m。</para>
         /// </summary>
-        public bool IsSegmentWalled(Vector3 from, Vector3 to)
+        /// <param name="sourceUnitId">发声单位 id (-1 = 未知; 未知时按位置归因)。</param>
+        /// <param name="sourceTeam">发声者队伍 (归因时用; None = 不归因)。</param>
+        public bool IsSegmentWalled(Vector3 from, Vector3 to, int sourceUnitId = -1,
+            Team sourceTeam = Team.None)
         {
             var obs = Observer;
             if (obs == null) return false;
@@ -797,9 +843,27 @@ namespace IronFlow.AI
                 return !MapLosFallback(from, to);
             }
 
-            var selfRid = ColliderRidOf(obs);
             var exclude = new Godot.Collections.Array<Rid>();
+            var selfRid = ColliderRidOf(obs);
             if (selfRid.IsValid) exclude.Add(selfRid);
+
+            // 发声者自身也排除。优先用调用方给的 id, 没有就按位置归因 ——
+            // 否则旧的重载 (不带 id 的 ReportGunshot / ReportFootstep) 依然会自挡。
+            UnitBody? source = sourceUnitId >= 0 ? FindPeerUnit(sourceUnitId) : null;
+            if (source == null)
+            {
+                // 调用方没给 id: 按位置归因 (3m 内最近单位)。有 sourceTeam 就只认同队,
+                // 没有 (旧的 2 参数签名) 就认最近的存活单位 —— 否则老调用仍会自挡。
+                int attributed = sourceTeam != Team.None
+                    ? AttributeToUnit(to, sourceTeam)
+                    : AttributeNearestUnit(to);
+                if (attributed >= 0) source = FindPeerUnit(attributed);
+            }
+            if (source != null && source != obs)
+            {
+                var sourceRid = ColliderRidOf(source);
+                if (sourceRid.IsValid && !exclude.Contains(sourceRid)) exclude.Add(sourceRid);
+            }
 
             var q = PhysicsRayQueryParameters3D.Create(from, to, SoundRayMask, exclude);
             q.CollideWithBodies = true;
@@ -809,6 +873,46 @@ namespace IronFlow.AI
 
             Godot.Collections.Dictionary hit = space.IntersectRay(q);
             return hit != null && hit.Count > 0;
+        }
+
+        /// <summary>按 UnitId 找可观察单位 (先用宿主注入的 PeerUnits; 没有则查 "units" 组)。</summary>
+        private UnitBody? FindPeerUnit(int unitId)
+        {
+            if (unitId < 0) return null;
+            foreach (UnitBody u in EnumerateUnits())
+            {
+                if (u == null || !IsNodeValid(u)) continue;
+                if (u.UnitId == unitId) return u;
+            }
+            var obs = Observer;
+            if (obs == null || !IsNodeValid(obs)) return null;
+            var tree = obs.GetTree();
+            if (tree == null) return null;
+            foreach (Node n in tree.GetNodesInGroup("units"))
+            {
+                if (n is UnitBody ub && IsNodeValid(ub) && ub.UnitId == unitId) return ub;
+            }
+            return null;
+        }
+
+        /// <summary>按位置找 3m 内最近的存活单位 (不限队伍); 找不到返回 -1。</summary>
+        private int AttributeNearestUnit(Vector3 worldPos)
+        {
+            var obs = Observer;
+            if (obs == null) return -1;
+            float best = AttributionRadius;
+            int bestId = -1;
+            foreach (UnitBody u in EnumerateUnits())
+            {
+                if (u == null || !IsNodeValid(u)) continue;
+                if (u.UnitId == obs.UnitId) continue;
+                if (u.State != UnitState.Alive) continue;
+                float d = u.GlobalPosition.DistanceTo(worldPos);
+                if (d > best) continue;
+                best = d;
+                bestId = u.UnitId;
+            }
+            return bestId;
         }
 
         /// <summary>

@@ -62,6 +62,13 @@ namespace IronFlow.AI
         /// <summary>是否在世界几何就绪时用物理射线复核每条候选边。</summary>
         public bool UsePhysicsVerification = true;
 
+        /// <summary>
+        /// 物理复核射线离"节点脚下地面"的高度 (米)。
+        /// 取 0.9 而不是 1.0: 1.0m 高的路障/护栏顶面正好在 1.0, 贴顶射线会浮点擦边
+        /// (命中与否取决于精度); 压低 0.1m 让这类矮掩体稳定被判为阻挡。
+        /// </summary>
+        private const float VerifyRayClearance = 0.9f;
+
         // ------------------------------------------------------------------
         // 运行时参数
         // ------------------------------------------------------------------
@@ -319,7 +326,8 @@ namespace IronFlow.AI
         /// <summary>
         /// 用世界几何射线复核已建好的边, 剔掉"栅格说能走但实际有墙"的边。
         ///
-        /// <para><b>门闩读的是实例, 不是模板</b> (§AN6 修过的一个真 bug)。</para>
+        /// <para>去重按共享模板判 (一张地图只复核一次); 剔除发生在 <c>this._adjacency</c>
+        /// 上, 完成后整体写回模板, 后续 attach 模板的机器人都拿到剔好的图。</para>
         /// <para>宿主应在场景进树、物理空间就绪后调用一次。</para>
         /// </summary>
         public void VerifyWithPhysics()
@@ -383,24 +391,34 @@ namespace IronFlow.AI
             }
 
             _physicsVerified = true;
+
+            // 【复核的是 this 的邻接表副本, 不是共享模板】
+            //
+            // AttachSharedGraph 把模板深拷贝进 this._adjacency, 模板本身是所有机器人
+            // 共享的底稿。原先这里在 target(=模板) 上剔边, 再调 SyncVerifiedToTemplate
+            // 把 this (未剔除的原版) 覆盖写回模板 —— 剔掉的边被原样写回, 物理复核 100%
+            // 失效; 而 before/after 都在 this 上量, 差值恒为 0, 日志还谎报"未剔边"。
+            // 正确顺序: 剔 this._adjacency → 量 this 的度数 → 把剔好的 this 写回模板。
             var target = _graphTemplate ?? this;
             int before = TotalDegree(this);
 
-            // 射线放在离地 1.0m 的高度 —— 太高会飞过矮掩体, 太低会被地面本身挡。
-            const float eyeY = 1.0f;
+            // 排除自身碰撞体 (所有射线共用一份)。
+            var exclude = new Godot.Collections.Array<Rid>();
+            var selfRid = BotPerception.ColliderRidOf(self);
+            if (selfRid.IsValid) exclude.Add(selfRid);
 
-            for (int i = 0; i < target._adjacency.Count; i++)
+            for (int i = 0; i < _adjacency.Count; i++)
             {
-                var list = target._adjacency[i];
+                var list = _adjacency[i];
                 for (int k = list.Count - 1; k >= 0; k--)
                 {
                     int j = list[k].ToIndex;
-                    Vector3 a = ToWorld(target._nodeWorld[i], eyeY);
-                    Vector3 b = ToWorld(target._nodeWorld[j], eyeY);
 
-                    var exclude = new Godot.Collections.Array<Rid>();
-                    var selfRid = BotPerception.ColliderRidOf(self);
-                    if (selfRid.IsValid) exclude.Add(selfRid);
+                    // 射线高度 = 该节点脚下的地面高度 + 离地余量。
+                    // 不能写死世界 y=1.0: 双层图上层 (y=3.2) 和高台 (1.35 / 1.6) 的
+                    // 节点会把射线打在楼板下方 / 平台内部, 误删合法的上层与高台连边。
+                    Vector3 a = ToWorld(_nodeWorld[i], GroundHeightAt(_nodeWorld[i]) + VerifyRayClearance);
+                    Vector3 b = ToWorld(_nodeWorld[j], GroundHeightAt(_nodeWorld[j]) + VerifyRayClearance);
 
                     var q = PhysicsRayQueryParameters3D.Create(a, b, BotPerception.LayerWorld, exclude);
                     q.CollideWithBodies = true;
@@ -413,7 +431,7 @@ namespace IronFlow.AI
                     {
                         // 实际有几何挡住 -> 删掉这条边 (双向)
                         list.RemoveAt(k);
-                        var rev = target._adjacency[j];
+                        var rev = _adjacency[j];
                         for (int r = rev.Count - 1; r >= 0; r--)
                             if (rev[r].ToIndex == i) rev.RemoveAt(r);
                     }

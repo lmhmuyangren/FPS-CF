@@ -898,10 +898,54 @@ namespace IronFlow.Modes
             // 走 Godot 的 call 机制找 PlayerController, 避免模式模块硬依赖具体控制器类型。
             if (u.IsLocalController)
                 TryCallRespawnOnController(u, pos, yaw);
+            else
+                TryResetBotOnRespawn(u, pos, yaw);
 
             OnRespawned(u, pos);
             return pos;
         }
+
+        /// <summary>
+        /// 唤醒/复位非本地单位 (机器人) 的 <c>BotBrain</c> 与武器 —— 统一复活出口。
+        ///
+        /// <para><b>为什么必须在这里</b>: 复活已收敛到模式层后, 机器人死亡时
+        /// BotBrain 进入 <c>BotState.Dead</c>, 而它的 <c>Think()</c> 里
+        /// <c>case BotState.Dead: break;</c> 没有任何出口; 模式层原来只调了
+        /// <c>UnitBody.Respawn</c> (身体活了) 从没通知 BotBrain —— 于是 TDM 复活后的
+        /// 机器人、爆破第 2 回合起所有机器人站在出生点一动不动,
+        /// 第 1 回合幸存的机器人也带着上一回合的状态/巡逻路线/赶路锁存进入新回合。</para>
+        ///
+        /// <para>放在 <see cref="RespawnUnit"/> 这一个出口, TDM 的 <c>TickRespawns</c>
+        /// 与爆破的 <c>SpawnAllForRound</c> 都自动覆盖。武器也在这里补弹:
+        /// <c>WeaponInstance.ResetForRespawn</c> 内部调 <c>RefillAmmo</c>
+        /// (原来机器人 150 发打完就整局永久空枪)。</para>
+        /// </summary>
+        private void TryResetBotOnRespawn(UnitBody u, Vector3 pos, float yaw)
+        {
+            var brain = FindBotBrain(u);
+            if (brain == null)
+            {
+                // 非本地单位却没有 BotBrain = 装配缺失, 要能被发现。
+                // 只对 "bots" 组内的单位报错: 避免测试里手工注册、本来就没有 AI 的单位刷假警告。
+                if (u.IsInGroup("bots"))
+                    GD.PrintErr($"[Mode] 机器人单位 {u.UnitId} 复活, 但没找到 BotBrain 子节点 —— 它将卡在旧状态不动");
+                return;
+            }
+
+            brain.ResetForRespawn(pos, yaw);
+
+            // 机器人武器是 UnitBody 的子节点 (MatchRunner.AttachBot 命名为 BotWeapon)。
+            var wpn = FindNodeByPartialName(u, "BotWeapon") as WeaponInstance;
+            wpn?.ResetForRespawn();
+        }
+
+        /// <summary>
+        /// 在单位的子树里找 BotBrain (MatchRunner.AttachBot 把它挂成 UnitBody 的子节点,
+        /// 命名 <c>BotBrain_{UnitId}</c>)。与 <see cref="TryCallRespawnOnController"/>
+        /// 一样按名字片段找, 避免模式模块硬依赖 AI 模块的具体装配方式。
+        /// </summary>
+        protected static AI.BotBrain? FindBotBrain(UnitBody u)
+            => u == null ? null : FindNodeByPartialName(u, "BotBrain") as AI.BotBrain;
 
         /// <summary>
         /// 通知本地控制器执行复活 (重置武器/相机)。

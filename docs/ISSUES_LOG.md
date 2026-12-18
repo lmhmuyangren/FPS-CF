@@ -6086,3 +6086,198 @@ Godot 把新节点自动改名 → `GetNodeOrNull("HudLayer/HudRoot")` 找不到
 `assets/reference/screenshots/live/`。
 注意：handling 在 `_UnhandledInput(InputEvent)`，所以**必须发真的 InputEventKey**，
 `Input.action_press()` 只改动作状态、不产生事件。
+
+---
+
+## §CI 碰撞层错配：单位全在 LayerWorld 上，挡住视线射线（2026-12-18，审计 P0 #5a）
+
+`BuildUnitFallback` 从来没设过 `CollisionLayer` → CharacterBody3D 默认 layer=1 = **LayerWorld**。
+fallback 路径（无头测试走的就是它）下所有单位都挂在"世界"层上：
+- `BotPerception.SightRayMask = LayerWorld|LayerHitbox (1|8)` → 视线射线打到单位胶囊
+  → 队友/路人站着就挡视线；
+- 也解释了为什么"把 SoundRayMask 改成只含 LayerWorld"也还是挡声 —— 单位本身就在 LayerWorld。
+
+修法：`CreateUnit` 里设 `CollisionLayer = isLocal ? LayerPlayer : LayerBot`，
+`CollisionMask = LayerWorld|LayerPlayer|LayerBot`（保持原先"单位互为实体"的行为）。
+
+---
+
+## §CJ 不按左键枪也会自己开火 —— TryFire(false) 一路走到 TryGunFire（2026-12-18）
+
+**真窗口截图 + play.gd 日志一起抓到的**（`§CH` 之后的第一批）。
+
+- `PlayerController.HandleWeaponInput` 每帧在没按左键时调 `cur.TryFire(false, ads)`
+  （本意：清掉扳机标记，让后坐力回中）。
+- 而 `WeaponInstance.TryFire` 在 `freshPull` 记账之后**直接** `return TryGunFire(triggerHeld, ...)`，
+  **TryGunFire 从不检查 triggerHeld** ⇒ 不按左键也会开火（按 `d.Interval` 一直打到弹匣空）。
+  近战 `TryMelee()` / 投掷 `TryThrow()` 同病（都是 `IsMelee`/`IsThrowable` 分支，不判 trigger）。
+- 实测证据：
+  - 真窗口截图 02_match_start：开局 2 秒、没碰鼠标，弹匣 **30 → 13**；
+  - `play.gd`："开火前"弹匣已是 **17**（移动的 1.4 秒里自己打掉 13 发）；
+    "武器静止"后又从 14 掉到 0（`重试换弹 (弹匣=0/30)`）。
+  - 以前的测试全绿，是因为**只断言"按了会减少"，没人断言"没按不会减少"**。
+
+修法：`TryFire` 在 latch 记账（`_triggerHeldPrev = triggerHeld`）之后加
+`if (!triggerHeld) return false;` —— `_triggerHeld=false` 与 `_triggerHeldPrev=false`
+仍会被写，松手清零/后坐力回中的既定行为不变。
+
+修后实测（同一条 play.gd）：弹匣 **30 → 28**、`换弹前弹匣=28/30`、`重试换弹 (弹匣=28/30)`。
+
+### 连带：BotWeaponAdapter 的两个毛病一起修了
+
+- 每发 `new PlayerCamera` + QueueFree → `_Ready` 的 LoadFromUserPrefs 每发打一行日志
+  （几千行刷屏）。改成 adapter 内缓存一个 `_aimCam`。
+- 恒传 `TryFire(true,false)` → `_triggerHeldPrev` 第一发后就为 true →
+  `freshPull` 恒 false → **semi/bolt 武器机器人打完第一发永久哑火**。
+  现在非 auto 武器先 `TryFire(false,false)` 松一下，再 `TryFire(true,false)`。
+
+---
+
+## §CK ESC 暂停不冻 AI（2026-12-18，审计 P1 #9）
+
+`SetupPauseMenu` 只 `RegisterFreezable(ModeNode)` —— 机器人（BotBrain）挂在
+`UnitRoot/unit_N` 下，暂停时照常 `_Process/_PhysicsProcess`：玩家站着不能动，
+对面 9 个机器人继续过来把玩家打死。
+
+修法：`UnitRoot` 也 `RegisterFreezable`（恢复时 FreezeWorld(false) 设回 Inherit）。
+UnitRoot 下还有 PlayerController，一并冻住正好。
+
+---
+
+## §CL 玩家自己的 intel.Known 被写上了 Footstep（2026-12-18，审计 P0 #4 的附带）
+
+`PlayerController.EmitFootstep` 把 `IntelSource.Footstep` 写进了 **`body.Intel.Known`** ——
+那是**本地玩家自己**的 UnitIntel。而 `Known` 的语义是"这个单位被本队用哪些来源知道了"
+（BotPerception 只对 Team != ObserverTeam 的敌人写）。写到自身 = 语义不成立，
+且 `PickSafeSpawnFor` 的 `u.Team != team && u.Known != None` 判据会把玩家从第一步起
+当成"已知敌人"（轻微透视选出生点）。
+
+删掉那段对自身的写入（ReportFootstep 与 FootstepEvent 两条正路照常走）。
+
+---
+
+## §CM BombIntel.PlantX/PlantZ 的坐标被读反（2026-12-18，审计 P2 #12）
+
+`PlantX/PlantZ` 存的是**世界坐标**（Demolition 用 `u.GlobalPosition` 写）。
+但两个读者当它是俯视坐标：
+
+- `MapDrawLayers.DrawBomb`：`new(bomb.PlantX, bomb.PlantZ)` —— 俯视 y 应为 −worldZ
+  → C4 图标关于 z=0 镜像（railyard_cut 下包后跑到地图外）。
+- `AudioBus.FusePosition`：`new(bomb.PlantX, 0f, -bomb.PlantZ)` → 多取一次负号
+  → C4 滴答声播在镜像位置。
+
+两处都改成直接用世界坐标（地图侧取 −Z）。对照：单位一律走
+`MapTheme.TopDownOf → WorldToTopDown = (X, -Z)`。
+
+---
+
+## §CN 本轮没做完的审计项（下一轮接着做，别丢）
+
+审计（用户 2026-12-18 贴的全文）里本轮**没修**的：
+
+### 已交给子智能体（本轮在修）
+- P0 `BotNavigator.VerifyWithPhysics` 反向覆盖（→ docs/fix_verifywithphysics.md）
+- P0 复活/新回合不唤醒 BotBrain + 机器人弹药不补（→ docs/fix_respawn_wake_ammo.md）
+- P0 下包/拆包双倍进度（同上）
+- P0 感知时间戳不刷新 + MapMarkerStore 过期失效（→ docs/fix_perception_wallhack.md）
+- P0 IsSegmentWalled 未排除发声者自身胶囊（同上）
+- P1 烟雾半径 √3 放大（同上）
+
+### 主智能体本轮已修（见 §CI–§CM）
+- 碰撞层、自动开火、BotWeaponAdapter 相机缓存/半自动扳机、暂停不冻 AI、
+  自身 Known 写入、PlantX/PlantZ 读反
+
+### 还没做（下一轮）
+1. **P1 `PickFlankNode`**：传的是 `body.GlobalRotation.Y`（自身朝向）而不是目标朝向；
+   且 `Min(dotA, -dotA) = −|dotA|` 取负后最小化选出的是 `|dotA|≈0` 的**正前/正后共线点**。
+2. **P1 `TravelTo` 超时预算 1-tick 死循环**：`_objectiveGoal` 没清 → 下一 tick
+   `goalChanged = !_hasObjectiveGoal` 立刻续满预算，超时形同虚设；
+   赶路期 `TickPatrol:822` 早退 → `UpdateStuckDetection` 从不被调；
+   `TickDefuseIntent` 到 3m 直接 return 不清锁存（2.2~3.0m 死区）。
+3. **P1 状态机边界**（BotBrain）：
+   - `UpdateTarget:801-804` 的 2 秒丢失缓冲被同 tick 的 `TickEngage:899` 架空
+   - `OnSoundHeard:1195` 不验 LOS → 交火中听声隔墙开火
+   - `TickAlert:870` / `TickReposition:970` / `TickRetreat:1036` 每 0.12s 重复 SetGoal
+   - `NextPatrolNode:580-591` 反转路线重复端点；`Spawn:352` 首次跳过 `_patrolRoute[0]`
+   - `TickRetreat:1036` 刚切入时不立刻改导航目标
+4. **P1 `BotBrain._Process` 无 delta 上限**（卡顿帧 `MoveAndSlide` 穿薄体）
+5. **P1 地图 `saltworks_arcade.yaml`**：`n_mid_c [26,26]` 嵌在实心柱
+   `w_tower_pillar_1 [25.4,25.4,26.6,26.6]` 里（0 连边）；`n_up_ne`/`n_up_s` 在 3.2m 上层
+   与下层断连；塔楼坡道 1.0→3.2m 有 2.2m 断崖。
+6. **P1 `MapLoader.BuildSolidGrid`** 在 `ApplyMaterialOverrides` 之前跑 →
+   把 `blocks_sight: false` 的半高墙/高台/坡道也烘进 `SolidCells` →
+   降级视线 `MapLosFallback` 把半高掩体当实心墙。
+7. **P1 `BotPerception` 高频分配**：`lock(All) All.ToArray()`、
+   `new Array<Rid>()`、`GetNodesInGroup(SmokeGroup)` + 反射装箱、
+   `EnumerateUnits()` 的 `yield return`；`SmokeVolume` 未实现 `IBotSightBlocker`。
+8. **P2** `ComputeMoveVelocity` 丢 `deltaTime`（`_strafePhase += 0.016f` 写死 60fps）；
+   `ComputeAvoidance` 的 `avoid` 未限幅；`IsPathFinished` 只看距 Goal<1.2m；
+   `_rng` 无种子；`GameConfig.Bot` 整类零消费（`bot.fov_deg` 等）；
+   `throw_up_angle` 未实现（见 docs/fix_grenade_cooldown.md）。
+9. **P2** `IsPathFinished` 修法要注意：`PathTopDown.Count == 0`（寻路失败）时
+   `距目标<1.2` 永远不成立 → 死锁。得先判寻路失败。
+
+---
+
+## §CO 实心栅格在材质覆盖之前烘 → 半高掩体被当成实心墙（2026-12-18，审计 P1 #6）
+
+`MapLoader.LoadFromFile` 末尾的 `BuildSolidGrid(map)` 跑在 `MapBuilder.ApplyMaterialOverrides`
+**之前** —— 那时每个 `MapBox.BlocksSight` 还是默认 `true`。
+于是 `blocks_sight: false` 的 `wall_low` / `platform` / `cover_*` 之类，
+只要 `Top-Bottom ≥ 1.2` 就被烘进 `SolidCells`（实测 railyard_cut：
+`p_mid_platform` top 1.35、`c_a_wall_low_1` 1.25、`p_a_nest` 1.6 都会被烘进去）。
+`MapLosFallback` 读的就是这张栅格 → 降级视线把半高掩体当实心墙。
+
+修法：`MapLoader.BuildSolidGrid` 改 `public`；`MapBuilder.Build` 在
+`ApplyMaterialOverrides(map, mats)` 之后**再 rebuild 一次**（幂等）。
+
+---
+
+## §CP 复活唤醒 / 补弹 / 下包双倍速 —— 三个 P0 已修（2026-12-18，报告 docs/fix_respawn_wake_ammo.md）
+
+| 判据 | 修前（负控） | 修后 |
+|---|---|---|
+| TDM 机器人被打死→3s 复活后 `BotBrain.CurrentState` | **Dead** | **Patrol** |
+| TDM 复活后 1.8s 位移 | **0.12m** | **3.90m / 8.02m** |
+| TDM 机器人 0/0 弹药复活后 | **0/0** | **30/120** |
+| TDM 本地玩家 0/0 弹药复活后 | **0/0** | **30/120** |
+| 爆破第 2 回合非 Dead 机器人 | **4/9** | **9/9 全 Patrol** |
+| 爆破第 2 回合 1.2s 内移动 | 6/9 | **9/9** |
+| 下包耗时（模式时钟） | **1.57s** | **3.15s / 3.23s**（配置 3.2s） |
+
+- 复活唤醒：`MatchMode.RespawnUnit`（唯一复活出口）里非本地单位走 `TryResetBotOnRespawn`
+  → `FindBotBrain` → `BotBrain.ResetForRespawn(pos,yaw)`（复用 `Spawn()`：
+  清目标/计时/赶路锁存、重建巡逻路线、`SetState(Patrol)`）；再 `BotWeapon.ResetForRespawn()`。
+  TDM `TickRespawns` 与爆破 `SpawnAllForRound` 自动覆盖。爆破在 `AssignBombCarrier()` 之后
+  再 `ResetForRespawn` 一次，让持包者按 `AssignRole` 变成 Attacker。
+- 补弹：`WeaponInstance.ResetForRespawn()` 末尾 `RefillAmmo()`（+ 清 `_nextFireTime`）。
+  `PlayerController.Respawn → s.ResetForRespawn()` 与机器人路径都补满。
+- 双倍进度：保留**模式层** `TickBotObjectives(delta)` 每帧推进（拆包只能由它驱动），
+  删掉 `BotBrain` 侧推进；`IObjectiveHandler.TickObjective(actor,dt)` 换成只读 `IsObjectiveActive(actor)`。
+  顺带修了"受击打断后 `_planting` 永久 true 导致定身"的隐患。
+
+### 一条与审计不符的实测发现
+
+拆包 2.5s **不是**双重推进 —— 修前修后都是 2.53s。真因是 `Demolition.HasKit()` 恒 true
+（配置 `defuse_hold_time 5.0` / `defuse_hold_time_kit 2.5` ⇒ `2.5<5.0` 对所有单位成立）。
+未擅改（改它=平衡改动），留待决策。
+
+---
+
+## §CQ BotBrain 两处 §CN 小修（2026-12-18）
+
+- **`_Process` 单帧 dt 上限**：`if (dt > 0.1f) dt = 0.1f;`（与 MatchMode.Tick 同款）。
+  卡顿帧 delta 几百毫秒 → `MoveAndSlide` 一步跨过薄墙 / 冲出地图边界。
+- **`PickFlankNode` 两处错**（审计 P1 #6）：
+  - 调用处传的是 `body.GlobalRotation.Y`（自己的朝向），应传 `Target.GlobalRotation.Y`；
+  - score 里 `sideScore = Min(dotA, dotB) = −|dotA|` → `score = −sideScore = +|dotA|`
+    → 最小化 score 挑的是 |dotA|≈0 的**正前/正后共线点**，不是侧翼。
+    改成 `lateral = |dotA|`、`score = −lateral − (farSide ? lateral*0.5 : 0) + |dist−16|*0.5`，
+    并加"偏向远离我这一侧"的加分（`dotA * mySide < 0`）。
+
+### §CQ 续：OnSoundHeard 隔墙开火
+
+`OnSoundHeard` 把声音归因到的单位直接 `Target = u`，而 `TickCombat` 只要 `Target != null`
+就开火 → **隔着墙听到枪声就对着墙开枪**（且 Engage 态下听声换目标还跳过反应延迟）。
+修法：只有 `Perception.CanSee(u)` 才把声音单位锁成 `Target`；
+看不见的声音交给 `per.Memory`（Alert 会去查看那个位置），不当开火目标。

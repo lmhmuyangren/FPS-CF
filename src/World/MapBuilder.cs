@@ -108,6 +108,15 @@ namespace IronFlow.World
             // 先把材质标志推到 MapBox 上, 后面的几何/碰撞/元数据都读这份权威值。
             ApplyMaterialOverrides(map, mats);
 
+            // 【材质覆盖之后必须重建实心栅格 (§CN)】
+            //
+            // MapLoader.LoadFromFile 末尾那份 BuildSolidGrid 跑在材质覆盖**之前** ——
+            // 那时每个 box 的 BlocksSight 还是默认 true, 于是 blocks_sight:false 的
+            // 半高掩体 / 玻璃墙照样被烘进 SolidCells。
+            // 降级视线 MapLosFallback 读的就是这张栅格 → 会把半高掩体当实心墙挡住视线。
+            // 这里用覆盖后的权威 BlocksSight 重烘一次 (BuildSolidGrid 是幂等的)。
+            MapLoader.BuildSolidGrid(map);
+
             var floors = new Node3D { Name = "Floors" };
             var walls = new Node3D { Name = "Walls" };
             var props = new Node3D { Name = "Props" };

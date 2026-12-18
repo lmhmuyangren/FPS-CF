@@ -34,8 +34,10 @@ namespace IronFlow.Modes
     /// <item><see cref="IronFlow.Player.IPlayerObjectiveHandler"/> —— PlayerController 按住
     /// <c>use_objective</c> 时每帧调 <c>CanPlant/CanDefuse/BeginPlant/BeginDefuse/CancelObjective</c>,
     /// 它不带 delta, 所以**进度推进放在本类的 Tick 里**, Begin* 只登记"谁在按住"。</item>
-    /// <item><see cref="IronFlow.AI.IObjectiveHandler"/> —— BotBrain 自己调
-    /// <c>BeginObjective/TickObjective(带 dt)/CancelObjective</c>, dt 由它给。</item>
+    /// <item><see cref="IronFlow.AI.IObjectiveHandler"/> —— BotBrain 调
+    /// <c>BeginObjective/CancelObjective/IsObjectiveActive</c> 登记/观察;
+    /// 进度推进**唯一**由本类每帧的 <see cref="TickBotObjectives"/> 负责
+    /// (BotBrain 不再自带 dt 推进 —— 两处都推 = 2 倍速, §CJ)。</item>
     /// </list>
     /// 两条路径最终都汇到 <see cref="AdvanceObjective"/> 一处推进, 数值规则完全一致。
     /// 两组方法签名不冲突 (有无 UnitBody 参数), 因此不需要显式接口实现。</para>
@@ -309,6 +311,18 @@ namespace IronFlow.Modes
             }
 
             AssignBombCarrier();
+
+            // 【发完 C4 后再复位一次每个机器人】
+            // 上一轮循环里的 RespawnUnit 已经通过 MatchMode.RespawnUnit 把每个 BotBrain
+            // 从 Dead/旧状态唤醒并重置 (角色/状态/巡逻路线/赶路锁存 + 补弹);
+            // 但那一刻 C4 还没发出去, AssignRole 看不出谁是持包者。
+            // 这里再 ResetForRespawn 一次: 持包者按 AssignRole 的规则重新算成
+            // Attacker, 巡逻路线按新身份重建 (位置/朝向保持刚挑好的出生点不变)。
+            foreach (var u in Units)
+            {
+                if (u == null || u.IsLocalController) continue;
+                FindBotBrain(u)?.ResetForRespawn(u.GlobalPosition, u.GlobalRotation.Y);
+            }
         }
 
         /// <summary>
@@ -847,17 +861,15 @@ namespace IronFlow.Modes
             return false;
         }
 
-        /// <summary>机器人每帧推进目标物进度。返回 true = 已完成。</summary>
-        public bool TickObjective(UnitBody actor, float deltaTime)
-        {
-            if (actor == null) return false;
-            if (!_botObjectiving.Contains(actor.UnitId)) return false;
-
-            bool plant = _plantProgress.ContainsKey(actor.UnitId);
-            bool done = AdvanceObjective(actor.UnitId, deltaTime, plant);
-            if (done) _botObjectiving.Remove(actor.UnitId);
-            return done;
-        }
+        /// <summary>
+        /// 该单位的目标物操作是否仍在进行 (还在 <see cref="_botObjectiving"/> 里)。
+        /// <para><b>不再是 TickObjective(actor, dt)</b>: 进度只能由模式层每帧的
+        /// <see cref="TickBotObjectives"/> 推进。原来的 TickObjective 被 BotBrain 每 0.12s
+        /// 调一次、同时 TickBotObjectives 每帧又推一次 ⇒ 下包 2 倍速 (实测 1.6s / 配置 3.2s)。
+        /// 删掉推进接口、只留查询接口, 从签名上就不可能再出现第二处推进。</para>
+        /// </summary>
+        public bool IsObjectiveActive(UnitBody actor)
+            => actor != null && _botObjectiving.Contains(actor.UnitId);
 
         /// <summary>机器人被打断/放弃。</summary>
         public void CancelObjective(UnitBody actor)
@@ -951,10 +963,11 @@ namespace IronFlow.Modes
         /// <see cref="CompleteDefuse"/>。</para>
         ///
         /// <para>注意 <c>BeginObjective</c> 的**下包**分支也有同样的洞: 它把 id 放进
-        /// <see cref="_botObjectiving"/> 和 <see cref="_plantProgress"/>, 期望
-        /// <c>BotBrain.TickPlantIntent</c> 每帧回调 <c>TickObjective</c> 来推进。
-        /// 那条路是通的 (所以下包一直能成功), 但前提是 BotBrain 自己站在包点里。
-        /// 这里统一由模式侧推进之后, 两条路径都不再依赖对方的调用节奏。</para>
+        /// <see cref="_botObjectiving"/> 和 <see cref="_plantProgress"/>, 原来还指望
+        /// <c>BotBrain.TickPlantIntent</c> 每 0.12s 回调 <c>TickObjective</c> 来推进。
+        /// 那条路虽然通, 但和本函数叠加成了**双倍进度** (下包 1.6s / 配置 3.2s, §CJ)。
+        /// 现在 <c>TickObjective</c> 已从 <see cref="IronFlow.AI.IObjectiveHandler"/> 删除:
+        /// 推进只剩本函数这一处, BotBrain 只用 <see cref="IsObjectiveActive"/> 观察完成/打断。</para>
         /// </summary>
         private void TickBotObjectives(float delta)
         {

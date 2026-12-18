@@ -230,6 +230,18 @@ func _ready() -> void:
 		else:
 			# 扔一颗: 按住 fire 捏雷 -> 松手扔出。fire = 鼠标左键 (button_index 1)。
 			# 这里必须走 Input.parse_input_event, 和 _press_key 同样的道理。
+			#
+			# 【先等切枪的 Deploying 结束 (§CJ 修完自动开火后暴露)】
+			#
+			# 切到投掷槽后武器处于 Deploying, `TryFire` 在 Deploying 期间直接 return false ——
+			# 而 `IsActionJustPressed("fire")` 的边沿只在按下那一帧有效, 那一按会被吞掉。
+			# 之前这条测试能过, 是因为"不按左键也每帧 TryFire(false)"的自动开火 bug
+			# 在 deploy 结束后替它把雷扔了出去。§CJ 修掉自动开火后, 这条路就没了。
+			var waitDeploy := 0
+			while waitDeploy < 2000 and bool(pc.get("IsDeploying")):
+				await get_tree().physics_frame
+				waitDeploy += 16
+
 			_inject_mouse(true)
 			for i in 10:
 				await get_tree().physics_frame

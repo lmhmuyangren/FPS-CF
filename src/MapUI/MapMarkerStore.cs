@@ -418,6 +418,8 @@ namespace IronFlow.MapUI
         ///   <item>敌方且最近被**直接看见**: <see cref="RadarStyle.Sight"/>。</item>
         ///   <item>敌方且只有声音情报: <see cref="RadarStyle.Sound"/> (模糊 + 不确定圆)。</item>
         ///   <item>敌方且只有报点/蜂鸣情报: <see cref="RadarStyle.Radio"/> (脉冲环)。</item>
+        ///   <item>敌方且视野/声音/报点窗口全部过期: 返回 <b>null</b> ⇒ 不画。
+        ///         (<c>Known</c> 永不清零, 过期后绝不能再兜底成 Radio —— 那会变成永久透视。)</item>
         /// </list>
         /// </summary>
         /// <param name="u">单位情报。null 时返回 null。</param>
@@ -457,11 +459,15 @@ namespace IronFlow.MapUI
             if (radioFresh) return RadarStyle.Radio;
             if (soundFresh) return RadarStyle.Sound;
 
-            // Known 里有位但时间戳全都过期/从未写过 —— 仍然按最保守的"报点"画一次,
-            // 但只有当至少有一个时间戳有效时才这样; 全无效则不画。
-            if (u.LastSeenTime < 0f && u.LastHeardTime < 0f) return null;
-
-            return RadarStyle.Radio;
+            // 所有来源的时效窗口都已过期 (或时间戳从未写过): 返回 null ⇒ 绝对不画。
+            //
+            // 【不能再退化成 Radar 兜底】旧代码在这里写的是
+            //     if (LastSeenTime < 0 && LastHeardTime < 0) return null;
+            //     return RadarStyle.Radio;
+            // 而 `Known` 在全仓库从不清零: 一个敌人只要被感知过一次, 即使
+            // 视野(6s)/声音(4s)/报点(10s) 窗口全部失效, 也会永远以 Radio 样式
+            // 用其实时刷新的 PosX/PosZ 画在雷达与大地图上 —— 等于整局永久透视。
+            return null;
         }
 
         /// <summary>视野情报的失效窗口 (秒)。超过就当作"可能已经走了"。</summary>

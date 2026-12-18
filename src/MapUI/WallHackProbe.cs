@@ -163,6 +163,37 @@ namespace IronFlow.MapUI
                 GD.PrintErr($"[Match][自检] 防透视: {leaked}/{checkedN} 个未察觉敌人被泄漏");
             else
                 GD.Print($"[Match][自检] 防透视: {checkedN} 个未察觉敌人全部正确屏蔽");
+
+            // 【已感知过的敌人也必须会过期 —— 原来这条根本没测 (§CN)】
+            //
+            // 上面只查了 Known == None 的单位。而真正的透视泄漏走的是另一条路：
+            // 被感知过一次的敌人，在 6/10/4 秒窗口全部过期之后，旧版
+            // QueryEnemyVisibility 仍返回 RadarStyle.Radio —— **整局永久实时跟踪**。
+            // 那条 bug 不会让上面这条检查失败（它只看 Known==None 的）。
+            //
+            // 判据：把时间拨到 +60s（远超 6/10/4 的过期窗口），必须返回 null。
+            int expiredChecked = 0, expiredLeaked = 0;
+            foreach (var kv in state.Units)
+            {
+                var intel = kv.Value;
+                if (intel == null || intel.IsLocal) continue;
+                if (TeamUtil.Same(intel.Team, observer)) continue;
+                if (intel.Known == IntelSource.None) continue;
+
+                expiredChecked++;
+                var style = Markers!.QueryEnemyVisibility(intel, observer, now + 60f);
+                if (style != null)
+                {
+                    expiredLeaked++;
+                    GD.PrintErr($"[Match][自检] 防透视泄漏(过期): 单位 {intel.Id} " +
+                               $"情报过期 60s 后仍可见 ({style})");
+                }
+            }
+
+            if (expiredLeaked > 0)
+                GD.PrintErr($"[Match][自检] 防透视: {expiredLeaked}/{expiredChecked} 个已知敌人的过期情报仍可见");
+            else if (expiredChecked > 0)
+                GD.Print($"[Match][自检] 防透视: {expiredChecked} 个已感知敌人在过期后正确隐藏");
         }
 
         // ------------------------------------------------------------------

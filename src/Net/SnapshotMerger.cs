@@ -644,7 +644,15 @@ namespace IronFlow.Net
 
                 case GameEventKind.HitConfirm:
                     if (state.Units.TryGetValue(ev.VictimId, out var h))
+                    {
                         h.Known |= IntelSource.HitTaken;
+                        // 【时间戳必须一起写 (§CN)】
+                        // 之前只写 Known 不写时间戳 —— 修 §CN 的感知过期后,
+                        // 没有时间戳的 HitTaken 情报会被 MapMarkerStore 判为过期而不显示
+                        // (旧代码恰好相反: 会永远 Radio)。按 BotPerception 的约定,
+                        // HitTaken 属于"听到/打到"类 -> LastHeardTime。
+                        h.LastHeardTime = (float)LocalNow;
+                    }
                     break;
 
                 case GameEventKind.HitDeny:

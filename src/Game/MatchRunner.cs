@@ -1013,6 +1013,18 @@ namespace IronFlow.Game
             // 把模式节点登记为"暂停时要冻住"的对象
             if (ModeNode != null) Input?.RegisterFreezable(ModeNode);
 
+            // 【单位根也要冻 —— 否则暂停时机器人还在跑、还在开枪 (§CK)】
+            //
+            // 原来只登记了 ModeNode (模式层的计分/回合计时) —— 可机器人 (BotBrain)
+            // 挂在 UnitRoot/unit_N 下面, 它们的 _Process/_PhysicsProcess 照常跑:
+            // 暂停时玩家站着不动, 对面 9 个机器人继续走过来把玩家打死。
+            // 实测 (审计): ESC 暂停后 UnitRoot 下节点 ProcessMode 仍是 Inherit。
+            //
+            // UnitRoot 的子树里还有 PlayerController —— 一并被冻住正好 (暂停时
+            // 玩家本来也不该能动; 且 InputCapture 那边还会另外关 InputEnabled)。
+            // 恢复时 FreezeWorld(false) 把它设回 Inherit。
+            if (UnitRoot != null) Input?.RegisterFreezable(UnitRoot);
+
             _ = session;
 
             // 把本地玩家控制器接到暂停闸门上。
@@ -1604,6 +1616,16 @@ namespace IronFlow.Game
         {
             private readonly Combat.WeaponInstance _w;
 
+            /// <summary>
+            /// 机器人的瞄准相机 —— **每个 adapter 一个，不是每发一个**。
+            ///
+            /// <para>原来每次 FireAt 都 `new PlayerCamera` + QueueFree：
+            /// PlayerCamera._Ready → LoadFromUserPrefs 每次打一行
+            /// "[Cam] 视角偏好: ..." —— 一局打几千发就是几千行日志；
+            /// 而且每发都新建/销毁一个 Node。</para>
+            /// </summary>
+            private Player.PlayerCamera? _aimCam;
+
             public BotWeaponAdapter(Combat.WeaponInstance w) => _w = w;
 
             /// <summary>透传: 弹匣非空、不在换弹/切枪、冷却结束。</summary>
@@ -1613,16 +1635,18 @@ namespace IronFlow.Game
             {
                 var cam = _w.Cam;
                 Player.PlayerCamera? swapIn = null;
-                Node? savedParent = null;
 
                 if (cam == null)
                 {
-                    // 机器人没有相机: 临时造一个并挂到身体上, 把弹道灌进去。
-                    swapIn = new Player.PlayerCamera { Name = "BotAimCamera" };
-                    savedParent = _w.GetParent();
-                    // 注意父节点可能是 Node2D/Node (UnitRoot 就是 Node), 所以只当 Node 用;
-                    // 相机的世界位置由 LookAtFromPosition 直接给, 不依赖父节点的 3D 变换。
-                    savedParent?.AddChild(swapIn);
+                    // 机器人没有相机: 用一个共享的"瞄准相机"把弹道灌进去。
+                    if (_aimCam == null || !GodotObject.IsInstanceValid(_aimCam))
+                    {
+                        _aimCam = new Player.PlayerCamera { Name = "BotAimCamera" };
+                        // 注意父节点可能是 Node2D/Node (UnitRoot 就是 Node), 所以只当 Node 用;
+                        // 相机的世界位置由 LookAtFromPosition 直接给, 不依赖父节点的 3D 变换。
+                        _w.GetParent()?.AddChild(_aimCam);
+                    }
+                    swapIn = _aimCam;
                     _w.Cam = swapIn;
 
                     // 【弹道起点必须是**射手的眼睛**, 不是目标身上】
@@ -1652,17 +1676,26 @@ namespace IronFlow.Game
 
                 try
                 {
-                    // triggerHeld: 机器人每发都由 TickCombat 按射速节流, 所以恒为 true;
+                    // 【半自动/栓动: 先"松一下扳机"，否则整局只能打 1 发 (§CJ)】
+                    //
+                    // TryFire 的 latch 是 `freshPull = triggerHeld && !_triggerHeldPrev`。
+                    // 原来这里恒传 triggerHeld=true → 第一发之后 `_triggerHeldPrev` 一直是
+                    // true → freshPull 恒 false → `if (semiOrBolt && !freshPull) return false;`
+                    // ⇒ **semi/bolt 的武器机器人打完第一发就永久哑火**。
+                    //
+                    // 先调一次 TryFire(false)：它只做 latch 记账（并命中 §CJ 的
+                    // `if (!triggerHeld) return false;` 早退），不会开火；
+                    // 紧接着的 TryFire(true) 就成了真正的"新按下"。
+                    var def = _w.Def;
+                    if (def != null && def.FireMode != "auto")
+                        _w.TryFire(false, false);
+
                     // ads: 机器人没有瞄准镜概念, 恒为 false (用腰射散布)。
                     _w.TryFire(true, false);
                 }
                 finally
                 {
-                    if (swapIn != null)
-                    {
-                        _w.Cam = cam;
-                        swapIn.QueueFree();
-                    }
+                    if (swapIn != null) _w.Cam = cam;
                 }
             }
 
@@ -1712,6 +1745,27 @@ namespace IronFlow.Game
             body.IsLocalController = isLocal;
             body.Name = $"unit_{id}";
             body.AddToGroup("units");
+
+            // 【碰撞层必须显式设置 (§CI)】
+            //
+            // `BuildUnitFallback` 从来没设过 CollisionLayer —— Godot 的 CharacterBody3D
+            // 默认 layer=1 = **LayerWorld**。于是 fallback 路径下 (无头测试走的就是它)
+            // 所有单位都挂在"世界"那一层上:
+            //   · BotPerception 的视线射线 SightRayMask = LayerWorld|LayerHitbox (1|8)
+            //     → **打到单位胶囊** → 一个队友/路人站在中间就把视线挡住 (职业比赛中队友不该挡视线)
+            //   · 也解释了为什么"把 SoundRayMask 改成只含 LayerWorld" 也还是挡声 ——
+            //     单位本身就在 LayerWorld 上。
+            //
+            // 按 BotPerception 里定义好的常量分: 本地玩家 = LayerPlayer(2),
+            // 机器人 = LayerBot(4)。CollisionMask 用 7 (world|player|bot):
+            // 与 fallback 原先"所有单位互为实体"的行为一致 (原来 layer=1, mask=1 时就互相撞)。
+            body.CollisionLayer = isLocal
+                ? AI.BotPerception.LayerPlayer
+                : AI.BotPerception.LayerBot;
+            body.CollisionMask =
+                AI.BotPerception.LayerWorld |
+                AI.BotPerception.LayerPlayer |
+                AI.BotPerception.LayerBot;
 
             // 【生命/护甲上限必须在这里灌进单位本体 (§BX)】
             //

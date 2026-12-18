@@ -39,8 +39,13 @@ namespace IronFlow.AI
         /// <summary>开始下包/拆包。返回 false = 当前不允许 (例如不是持包者)。</summary>
         bool BeginObjective(UnitBody actor);
 
-        /// <summary>每帧推进进度。返回 true = 已完成。</summary>
-        bool TickObjective(UnitBody actor, float deltaTime);
+        /// <summary>
+        /// 该单位的目标物操作是否仍在进行 (模式层登记表里还有它)。
+        /// <para>进度由模式层每帧统一推进 (见 <c>Demolition.TickBotObjectives</c>);
+        /// 机器人侧**不再自己调 TickObjective 推进**, 只靠这个查询观察完成/被打断,
+        /// 从而清掉自己的 <c>_planting</c> 锁存。两处都推进 = 2 倍速 (§CJ)。</para>
+        /// </summary>
+        bool IsObjectiveActive(UnitBody actor);
 
         /// <summary>被打断/放弃。</summary>
         void CancelObjective(UnitBody actor);
@@ -357,6 +362,36 @@ namespace IronFlow.AI
                 GD.Print($"[BotBrain] {Body?.UnitId} 出生 role={Role} state=Patrol");
         }
 
+        /// <summary>
+        /// 模式层复活 / 爆破新回合复位时调用 —— 统一入口是 <c>MatchMode.RespawnUnit</c>。
+        ///
+        /// <para><b>为什么必须有这个入口</b>: 死亡时 <see cref="HandleDeath"/> 把状态置为
+        /// <see cref="BotState.Dead"/>, 而 <see cref="Think"/> 的 <c>case BotState.Dead: break;</c>
+        /// 没有任何出口 —— 看不见敌人时永远出不来。模式层复活只调了 <c>UnitBody.Respawn</c>
+        /// (身体活了), 从没通知过 BotBrain: TDM 复活后的机器人、爆破新回合的机器人
+        /// 会卡在 Dead / 上一回合的旧状态、旧巡逻路线、旧赶路锁存里原地不动。</para>
+        ///
+        /// <para>这里一次性重置: 撤掉未完成的目标物、清赶路锁存、重算角色、重建巡逻路线、
+        /// 状态回到 Patrol。弹药/武器状态由调用方 (MatchMode.RespawnUnit) 负责。</para>
+        /// </summary>
+        public void ResetForRespawn(Vector3 spawnWorldPos, float yaw)
+        {
+            var body = Body;
+            if (body != null && GodotObject.IsInstanceValid(body))
+            {
+                // 死亡/换回合前正在下包: 让模式侧撤掉登记, 否则 _planting 锁存会残留。
+                if (_planting) Objective?.CancelObjective(body);
+
+                // UnitBody.Respawn 只写位置/血量/Intel.Yaw, 不改节点旋转;
+                // 而 Spawn 从 Body.GlobalRotation.Y 读 _yaw —— 先把复活朝向写进去。
+                body.GlobalRotation = new Vector3(0f, yaw, 0f);
+            }
+
+            _pitch = 0f;
+            AssignRole();
+            Spawn(Role, spawnWorldPos);
+        }
+
         // ------------------------------------------------------------------
         // Godot 生命周期
         // ------------------------------------------------------------------
@@ -424,6 +459,13 @@ namespace IronFlow.AI
             }
 
             float dt = (float)delta;
+
+            // 【单帧 dt 上限 (§CN)】
+            //
+            // 卡顿帧 (切场景/GC/磁盘) 的 delta 可能是几百毫秒 → MoveAndSlide 拿着这个
+            // dt 算的位移会一步跨过薄墙 / 冲出地图边界。MatchMode.Tick 早就有同样的
+            // 0.1s 上限, 这里一直没加。
+            if (dt > 0.1f) dt = 0.1f;
 
             // --- 思考节拍 ---
             _thinkTimer -= dt;
@@ -996,7 +1038,10 @@ namespace IronFlow.AI
             // 绕后 = 去目标侧后方约 90° 的节点
             if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
             {
-                var node = PickFlankNode(Target.GlobalPosition, body.GlobalRotation.Y);
+                // 【传目标朝向, 不是自己的朝向 (§CN)】
+                // 侧翼是相对**目标**的视线定义的。原来传的是 body.GlobalRotation.Y
+                // (自己的朝向) → 算出来的"侧面"其实是相对自己视线的侧面。
+                var node = PickFlankNode(Target.GlobalPosition, Target.GlobalRotation.Y);
                 if (node != null) nav.SetGoal(NodeWorldOf(node));
             }
 
@@ -1139,7 +1184,22 @@ namespace IronFlow.AI
             ClearObjectiveTravel();
             Navigator?.ClearGoal();
 
-            if (!_planting)
+            // 【进度只由模式层推进 —— 这里只观察结果 (§CJ)】
+            //
+            // 原来这里每 0.12s 调一次 Objective.TickObjective(body, _tickThink),
+            // 而 Demolition.TickObjectiveActors 每帧又调 TickBotObjectives(delta)
+            // 对同一个 _botObjectiving 再 AdvanceObjective 一次 ⇒ 下包 2 倍速
+            // (1.6s 而不是 3.2s)。现在唯一的推进点 = Demolition.TickBotObjectives。
+            if (_planting)
+            {
+                if (Objective == null || !Objective.IsObjectiveActive(body))
+                {
+                    // 已完成 (下包成功) 或被打断 (受击/离范围) → 清锁存, 恢复移动/开火
+                    _planting = false;
+                    _objectiveProgress = 0f;
+                }
+            }
+            else
             {
                 if (Objective == null)
                 {
@@ -1149,12 +1209,6 @@ namespace IronFlow.AI
                 if (!Objective.IsCarrier(body)) return;
                 if (!Objective.BeginObjective(body)) return;
                 _planting = true;
-                _objectiveProgress = 0f;
-            }
-
-            if (Objective != null && Objective.TickObjective(body, _tickThink))
-            {
-                _planting = false;
                 _objectiveProgress = 0f;
             }
         }
@@ -1192,7 +1246,14 @@ namespace IronFlow.AI
                 {
                     if (u == null || u.UnitId != cue.SourceUnitId) continue;
                     if (u.Team == body.Team) continue;
-                    Target = u;
+
+                    // 【只有真的看得见才锁定为开火目标 (§CN)】
+                    //
+                    // TickCombat 只要 Target != null 就开枪。而声音归因会直接把
+                    // Target = u —— 于是**隔着墙听到枪声就对着墙开火**
+                    // (审计: OnSoundHeard 不验 LOS)。
+                    // 看不见的声音交给 per.Memory (Alert 会去"看"那个位置), 不当开火目标。
+                    if (Perception.CanSee(u)) Target = u;
                     break;
                 }
             }
@@ -1474,10 +1535,13 @@ namespace IronFlow.AI
             Vector2 refTd = MapData.WorldToTopDown(targetPos);
             Vector2 toMe = MapData.WorldToTopDown(Body != null ? Body.GlobalPosition : Vector3.Zero) - refTd;
 
-            // 目标朝向的垂直方向 (左右各一, 取离自己更远的那个 = 真正的"绕后")
+            // 目标朝向的垂直方向 (左右各一)
             Vector2 fwd = new(MathF.Cos(targetYaw), -MathF.Sin(targetYaw));
             Vector2 sideA = new(-fwd.Y, fwd.X);
-            Vector2 sideB = -sideA;
+
+            // 我在目标的哪一侧: >0 = 在 sideA 那一侧 (用来偏向"远离我"的绕后侧)
+            float mySide = toMe.Dot(sideA);
+            bool hasMe = toMe.LengthSquared() > 1e-4f;
 
             NavNode? best = null;
             float bestScore = float.MaxValue;
@@ -1485,16 +1549,24 @@ namespace IronFlow.AI
             {
                 Vector2 off = n.Pos - refTd;
                 float dotA = off.Dot(sideA);
-                float dotB = off.Dot(sideB);
-                float sideScore = System.MathF.Min(dotA, dotB);   // 越"在侧面外侧"越好
                 float dist = off.Length();
                 if (dist < 6f || dist > 40f) continue;
-                float score = -sideScore + System.MathF.Abs(dist - 16f) * 0.5f;
+
+                // 【侧向度必须取绝对值 (§CN)】
+                // 原来: sideScore = Min(dotA, dotB) = −|dotA| → score = −sideScore = +|dotA|
+                // → 最小化 score 挑出来的是 |dotA|≈0 的**正前/正后共线点**，不是侧翼。
+                // 正确: 侧向度 = |dotA|, 越大越好 → score 用 −lateral。
+                float lateral = System.MathF.Abs(dotA);
+
+                // 偏好"远离我这一侧"的节点 (真正的绕后)
+                bool farSide = hasMe && (dotA * mySide) < 0f;
+
+                float score = -lateral - (farSide ? lateral * 0.5f : 0f)
+                            + System.MathF.Abs(dist - 16f) * 0.5f;
                 if (score >= bestScore) continue;
                 bestScore = score;
                 best = n;
             }
-            _ = toMe;
             return best;
         }
 

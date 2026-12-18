@@ -185,7 +185,10 @@ namespace IronFlow.Combat
             Deployed?.Invoke(this);
         }
 
-        /// <summary>保留当前弹药量的换枪 (用于"捡枪"之类, 暂时不用)。</summary>
+        /// <summary>
+        /// 补满弹药 (弹匣 + 备弹)。复活时由 <see cref="ResetForRespawn"/> 调用;
+        /// 也是外部"补弹"的唯一入口 (原来全仓库零调用 —— 机器人 150 发打完永久空枪)。
+        /// </summary>
         public void RefillAmmo()
         {
             var d = Def;
@@ -255,6 +258,26 @@ namespace IronFlow.Combat
             bool semiOrBolt = d0 != null && d0.FireMode != "auto";
             bool freshPull = triggerHeld && !_triggerHeldPrev;
             _triggerHeldPrev = triggerHeld;
+
+            // 【没有扣扳机就不开火 (§CJ)】
+            //
+            // 原来这里没有这一句 —— 而 PlayerController 每帧在"没按左键"时调的是
+            //   else if (!fireHeld) cur.TryFire(false, ads);
+            // (本意: 清掉扳机标记, 让后坐力回中)。
+            // TryFire(false) 之后一路走到 TryGunFire(triggerHeld=false) ——
+            // 而 TryGunFire **从不检查 triggerHeld** ⇒ **不按左键枪也会一直开火**,
+            // 直到弹匣打空。近战 (TryMelee) / 投掷 (TryThrow) 同病: 不按也会砍/扔。
+            //
+            // 实测证据 (真窗口截图 + 测试日志):
+            //   · 开局 2 秒、没碰鼠标: 弹匣 30 → 13 (shot.tscn 的 02_match_start.png)
+            //   · play.gd: "开火前" 弹匣已经是 17 (移动那 1.4 秒里自己打掉了 13 发),
+            //     "武器静止" 之后又自己从 14 掉到 0("重试换弹 (弹匣=0/30)")。
+            // 以前的测试全绿是因为它们只断言"按了会减少", 没人断言"没按不会减少"。
+            //
+            // 修法: 扣扳机是开火的**必要条件**。这里放在 latch 记账**之后**,
+            // 所以 `_triggerHeld=false` 与 `_triggerHeldPrev=false` 仍然会被写 ——
+            // 松手时清零扳机标记 (后坐力回中) 的既定行为不受影响。
+            if (!triggerHeld) return false;
 
             var d = Def;
             if (d == null || Body == null) return false;
@@ -854,7 +877,13 @@ namespace IronFlow.Combat
         /// <summary>给 HUD 用: 剩余投掷物数量。</summary>
         public int ThrowableCount => _throwCount;
 
-        /// <summary>重置 (复活时调用)。</summary>
+        /// <summary>
+        /// 重置 (复活时调用)。清状态机/后坐/扳机, 并把弹药补满。
+        /// <para>补弹必须在这里做: 本地玩家走 <c>PlayerController.Respawn → ResetForRespawn</c>,
+        /// 机器人走 <c>MatchMode.RespawnUnit → ResetForRespawn</c> —— 两条复活路径都汇到这里。
+        /// 以前这里不调 <see cref="RefillAmmo"/>、调用方也没调, 结果是复活后弹药仍是 0,
+        /// KVR-9 的 30+120=150 发打完整局永久空枪 (§CJ)。</para>
+        /// </summary>
         public void ResetForRespawn()
         {
             CancelReload();
@@ -865,6 +894,8 @@ namespace IronFlow.Combat
             _triggerHeldPrev = false;
             _cooking = false;
             _cookTime = 0f;
+            _nextFireTime = 0f;
+            RefillAmmo();
         }
     }
 }

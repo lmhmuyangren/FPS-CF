@@ -956,13 +956,24 @@ namespace IronFlow.Player
         /// </summary>
         private void EmitFootstep(UnitBody body)
         {
-            var intel = body.Intel;
-            if (intel != null)
-            {
-                intel.Known |= IntelSource.Footstep;
-                intel.LastHeardTime = (float)Time.GetTicksMsec() / 1000f;
-                intel.PositionUncertainty = 2.5f;   // 声音情报误差比视野大
-            }
+            // 【不要再往"自己的 intel"上写 Known (§CL)】
+            //
+            // 这里原来写的是：
+            //     intel.Known |= IntelSource.Footstep;
+            //     intel.LastHeardTime = now; intel.PositionUncertainty = 2.5f;
+            // 而 `intel` 是 **body.Intel —— 本地玩家自己的那条情报**。
+            //
+            // `Known` 的语义是"**这个单位**被本地玩家队伍用哪些来源知道了"
+            // (BotPerception.PublishIntelCore 里只对 Team != ObserverTeam 的敌人写它,
+            // 见 BotPerception.cs 里 `if (intel.Team == ObserverTeam) return false;`)。
+            // 把它写到自己身上 = "我方按脚步声知道了自己" —— 语义上不成立,
+            // 实际上会让敌方机器人在 PickSafeSpawnFor 里从第一步就把玩家当成
+            // "已知敌人"（`u.Team != team && u.Known != None` 的判据被点亮）。
+            //
+            // 脚步声对外的影响本来就有两条正路：
+            //   1. AI.BotPerception.ReportFootstep(...)  —— 机器人能听见玩家
+            //   2. session.Bus.Publish(FootstepEvent)   —— 雷达/方位音频的声音波纹
+            // 两条都在下面照常发。这一块对"自己"的写入是多余的。
 
             // 响度由当前速度推: 快跑比慢走更响
             float loudness = Mathf.Clamp(_currentSpeed / Mathf.Max(0.1f, SpeedRun), 0.2f, 1f);
