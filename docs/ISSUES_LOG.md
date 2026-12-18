@@ -4070,3 +4070,82 @@ if (!showBanner && !showProgress) return;
 - 快照 / 事件 / 反作弊三段管线**整段未接线**（`transport.OnPacket` 零订阅者）。
   回环模式打的"协议链路自检"其实只自检了传输层。
   这是**大工程**，本轮不动 —— 但它意味着 §AQ1 那条在当前版本不可达。
+
+---
+
+## §AR 玩家没有画质开关 —— 卡了只能眼看着掉帧（2026-12-18）
+
+需求写死了"普通笔记本稳定 45 FPS, 最低 30"。项目里有
+`FrameRateSampler`（测量 + 报告，做得对），但**测量完了没有任何后续动作**：
+
+```csharp
+if (avg < FloorFps)
+    GD.PrintErr($"[Perf] 帧率低于底线 {FloorFps} —— 需要优化 (见 PROJECT_MEMORY §17)");
+```
+
+而设置面板 `SettingsPanel` 里只有**灵敏度 / FOV / 反转 Y / 主音量 / 音效音量** ——
+**没有任何画面项**。也就是说帧率不达标时：
+
+- 开发者：看到一条 ERROR，然后自己去改代码；
+- **玩家：什么都做不了。**
+
+而项目里最贵的两项渲染开销恰好都在用默认值：
+`scenes/match.tscn` 的 `DirectionalLight3D` 是 `shadow_enabled=true`，
+`project.godot` 里 `msaa_3d=2`。
+
+### 加了什么
+
+新增 `src/World/QualitySettings.cs`（三档）+ 设置面板一个滑块：
+
+| 档位 | 阴影 | 阴影最大距离 | MSAA |
+|---|---|---|---|
+| 低 | 关 | — | 关 |
+| 中（默认）| 开 | 60m | 关 |
+| 高 | 开 | 120m | 2x |
+
+**三档都只改画面开销，不改玩法** —— 不动命中判定、视野、移速、机器人行为。
+画质开关一旦影响 gameplay 就变成"花钱买胜利"，竞技射击里不可接受。
+
+与音量那几项不同，这一项**立刻生效**（不只持久化）：
+玩家拖滑块就是想看看"调低了会不会顺一点"，
+只持久化等于要退出重进对局才看得到，那这个功能就没有意义。
+
+### 探针实测
+
+```
+[QualProbe] 档位 0 (低): 作用 1 个灯 -> [阴影=False 最大距离=60]
+[QualProbe] 档位 1 (中): 作用 1 个灯 -> [阴影=True  最大距离=60]
+[QualProbe] 档位 2 (高): 作用 1 个灯 -> [阴影=True  最大距离=120]
+```
+
+三档都能真的改到灯上。`perf` 143.8 FPS 未退化（无头环境不渲染，所以这是
+"没引入额外开销"的证据，不是"画质提升了"的证据）。
+
+### 写这个模块时差点犯的错
+
+第一版我写了：
+
+```csharp
+Engine.GetSingleton("RenderingServer")?.Call("set_directional_shadow_quality", quality);
+Engine.GetSingleton("RenderingServer")?.Call("viewport_set_msaa_3d", "MSAA_3D_DISABLED");
+```
+
+**两个 API 名都是猜的。** 去 `tools/godot/GodotSharp/Api/Debug/GodotSharp.xml` 里查：
+
+- 带 `Msaa` 的公开方法只有 `ViewportSetMsaa3D(Rid, ViewportMsaa)` —— **要传 Rid**，
+  没有我写的那个单参版本；
+- 而 `Viewport.Msaa3D` 是公开属性，枚举是 `Viewport.Msaa`（不是 `Msaa3DEnum`）。
+
+改成只用 XML 里查得到的公开属性后才编译过。
+
+> **Godot API 名不要凭印象写。** `GodotSharp.xml` 就在项目里
+> （`tools/godot/GodotSharp/Api/Debug/`），`grep -oE 'P:Godot\.[A-Za-z.]+'`
+> 一秒钟就能确认。写错的名字在 C# 里是**字符串**，编译器不会拦，
+> 只会在运行时静默什么都不做 —— 又是一处静默降级。
+
+### 未做（记录在案）
+
+- **没有做"掉帧自动降档"**。理由：自动改画面是**替玩家做决定**，
+  而且档位跳变本身会造成"画面突然变糙"的观感。
+  先给玩家开关，等真机数据出来再决定要不要自动降。
+- **真机效果未验证**。无头环境不渲染，45 FPS 那个指标只能靠用户开窗口验。

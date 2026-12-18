@@ -47,6 +47,11 @@ namespace IronFlow.UI
         private Label _masterVal = null!;
         private Label _sfxVal = null!;
 
+        // 画质档位 (0=低 1=中 2=高)
+        private HSlider _qualitySlider = null!;
+        private Label _qualityVal = null!;
+        private Label _qualityHint = null!;
+
         /// <summary>载入/重置期间为 true, 防止控件回调把默认值又写回偏好。</summary>
         private bool _suppressEvents;
 
@@ -145,6 +150,32 @@ namespace IronFlow.UI
             var sfxRow = AddRow(vbox, "音效音量", _sfxSlider);
             _sfxVal = sfxRow.Readout;
 
+            // ---- 画质档位 ----
+            //
+            // 【为什么加这一项】需求写死了"普通笔记本稳定 45 FPS, 最低 30"。
+            // 面板原本只有灵敏度/FOV/音量 —— 也就是说**卡了玩家没有任何办法**,
+            // 只能眼看着掉帧。而阴影与抗锯齿恰好是最贵的两项。
+            _qualitySlider = new HSlider
+            {
+                Name = "QualitySlider",
+                MinValue = 0,
+                MaxValue = World.QualitySettings.LevelCount - 1,
+                Step = 1,
+            };
+            _qualitySlider.ValueChanged += OnQualityChanged;
+            var qualityRow = AddRow(vbox, "画质", _qualitySlider);
+            _qualityVal = qualityRow.Readout;
+
+            var qualityHint = new Label
+            {
+                Name = "QualityHint",
+                Text = World.QualitySettings.DescribeOf(World.QualitySettings.DefaultLevel),
+            };
+            qualityHint.AddThemeFontSizeOverride("font_size", 13);
+            qualityHint.Modulate = new Color(1f, 1f, 1f, 0.6f);
+            vbox.AddChild(qualityHint);
+            _qualityHint = qualityHint;
+
             // ---- 按钮行: 恢复默认 / 关闭 ----
             var btnRow = new HBoxContainer { Name = "BtnRow" };
             var spacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -200,6 +231,12 @@ namespace IronFlow.UI
             _invertChk.ButtonPressed = invert;
             SetSlider(_masterSlider, _masterVal, master, VolMin, VolMax, FormatVolume);
             SetSlider(_sfxSlider, _sfxVal, sfx, VolMin, VolMax, FormatVolume);
+
+            int quality = World.QualitySettings.CurrentLevel;
+            SetSlider(_qualitySlider, _qualityVal, quality, 0,
+                      World.QualitySettings.LevelCount - 1,
+                      v => World.QualitySettings.LabelOf((int)v));
+            _qualityHint.Text = World.QualitySettings.DescribeOf(quality);
 
             _suppressEvents = false;
         }
@@ -274,6 +311,29 @@ namespace IronFlow.UI
             // AudioBus 的 MasterVolume / SfxVolume 公共属性 (它们自带持久化)。
             // ==================================================================
             PlayerPrefsStore.Instance.SetFloat(PrefKeys.MasterVolume, v);
+        }
+
+        /// <summary>
+        /// 画质档位变化。
+        ///
+        /// <para>与音量那几项不同, 这一项**要立刻生效** —— 玩家拖滑块就是想看看
+        /// "调低了会不会顺一点"。只持久化的话得退出重进对局才看得到,
+        /// 等于没有这个功能。</para>
+        /// </summary>
+        private void OnQualityChanged(double value)
+        {
+            int level = (int)value;
+            _qualityVal.Text = World.QualitySettings.LabelOf(level);
+            _qualityHint.Text = World.QualitySettings.DescribeOf(level);
+            if (_suppressEvents) return;
+
+            PlayerPrefsStore.Instance.SetInt(PrefKeys.QualityLevel, level);
+
+            // 立刻作用到当前场景 (主菜单没有灯, 返回 0 —— 那是正常的,
+            // 进对局时 MatchRunner 会再应用一次)。
+            int touched = World.QualitySettings.Apply(GetTree()?.Root, level);
+            GD.Print($"[Settings] 画质切到 {World.QualitySettings.LabelOf(level)} " +
+                     $"(作用到 {touched} 个光源)");
         }
 
         private void OnSfxChanged(double value)

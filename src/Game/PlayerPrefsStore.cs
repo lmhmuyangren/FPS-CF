@@ -303,5 +303,19 @@ namespace IronFlow.Game
 
         /// <summary>音效音量 0..1。</summary>
         public const string SfxVolume = "sfx_volume";
+
+        /// <summary>
+        /// 画质档位: 0=低 1=中 2=高。默认 1 (中)。
+        ///
+        /// <para><b>为什么这个偏好项必须存在</b>: 需求的硬指标是
+        /// "普通笔记本稳定 45 FPS, 最低 30"。而阴影是单一场景里
+        /// 最贵的一项 (project.godot 里那盏 DirectionalLight3D 是
+        /// <c>shadow_enabled=true</c>, 且阴影分辨率用的引擎默认值)。
+        /// 没有这个开关, 卡的就是**玩家自己**——只能眼看着掉帧。</para>
+        ///
+        /// <para>低档位关掉阴影 + 降 MSAA, 中档降阴影分辨率, 高档保持默认。
+        /// 三档都**不改玩法**, 只改画面开销。</para>
+        /// </summary>
+        public const string QualityLevel = "quality_level";
     }
 }

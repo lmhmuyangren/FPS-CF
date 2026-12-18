@@ -192,6 +192,17 @@ namespace IronFlow.Game
             // 6. 暂停菜单 (放在最后: 它要盖在 HUD 之上)
             SetupPauseMenu(session);
 
+            // 7. 应用画质档位 (玩家的偏好, 见 SettingsPanel 的画质滑块)
+            //
+            // 【返回 0 时必须报出来】主菜单里改画质时场景还没有灯, 所以那里
+            // 会返回 0 —— 那是正常的。但**对局里**返回 0 就说明灯没找到,
+            // 玩家以为改了画质其实什么都没变 (§AL3 静默降级)。
+            int qualityLevel = World.QualitySettings.CurrentLevel;
+            int lights = World.QualitySettings.Apply(this, qualityLevel);
+            if (lights == 0)
+                GD.PrintErr($"[Match][画质] 档位 {qualityLevel} 应用失败: " +
+                            $"场景里一个 Light3D 都没找到 —— 画质设置对本局**无效**");
+
             _started = true;
             SnapshotBotPositions();
 
