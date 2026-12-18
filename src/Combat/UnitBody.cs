@@ -166,6 +166,23 @@ namespace IronFlow.Combat
         public bool IsAirborne => !IsOnFloor();
         public float MoveYawRad { get; private set; }
 
+        /// <summary>
+        /// 身体朝向 (弧度)。由 <see cref="ReportMotion"/> 每帧写入。
+        ///
+        /// <para><b>为什么不直接读 GlobalRotation.Y</b>: <see cref="SyncIntel"/>
+        /// 对**本地玩家也会跑** (每帧调 ReportMotion), 而本地玩家的朝向权威来源是
+        /// **相机** (PlayerController.SyncIntel 写 intel.Yaw)。无条件写会两边抢
+        /// 同一个字段 —— 玩家甩枪时两者差一帧且不相等, 谁后跑谁赢,
+        /// 结果是"身体朝向覆盖镜头朝向", 雷达视角锥与准星脱节。</para>
+        ///
+        /// <para>所以这里中转一份, 由 SyncIntel 判断"该不该写"。
+        /// 机器人的朝向来源才是身体 (BotBrain 写 GlobalRotation),
+        /// 它没有 PlayerController, 所以没人替它写 intel.Yaw ——
+        /// 于是 Intel.Yaw 只在 Respawn 那一刻被设过一次, 整局不变,
+        /// 雷达上的朝向箭头是死的 (§BG 遗留项)。</para>
+        /// </summary>
+        public float BodyYawRad { get; private set; }
+
         protected virtual void Awake()
         {
             Health = MaxHealth;
@@ -382,6 +399,7 @@ namespace IronFlow.Combat
         {
             Speed01 = speed01;
             MoveYawRad = yawRad;
+            BodyYawRad = yawRad;      // 机器人朝向的真源 (见 BodyYawRad 的说明)
             IsCrouching = crouch;
             IsWalking = walk;
             SyncIntel();
@@ -400,6 +418,16 @@ namespace IronFlow.Combat
             i.Armor01 = MaxArmor > 0f ? Armor / MaxArmor : 0f;
             i.Team = Team;
             i.State = State;
+
+            // 【只给非本地玩家写朝向 (§BG 遗留)】
+            //
+            // 本地玩家的 intel.Yaw 由 PlayerController.SyncIntel 每帧从**相机**写 ——
+            // 那是权威来源。这里再写一次就会和它抢同一个字段 (详见 BodyYawRad)。
+            //
+            // 判据用 IsLocalController: 它和 Intel.IsLocal 同源
+            // (MatchMode 就是拿它写 intel.IsLocal 的), 所以两者一定一致。
+            if (!IsLocalController)
+                i.Yaw = BodyYawRad;
 
             IntelChanged?.Invoke(i);
         }

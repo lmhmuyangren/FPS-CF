@@ -458,6 +458,28 @@ namespace IronFlow.AI
             float delay = ModeId == "demolition" ? -1f : _respawnDelay;
             if (delay < 0f) return;
 
+            // 【必须把 delay 写进 _respawnTimer, 否则"复活等待"永久失效】
+            //
+            // 原来这里算出了 delay 却**从来不用** —— _respawnTimer 全仓库只有
+            // 两处赋值, 都是 `= 0f` (Spawn 里、复活完成后)。字段默认也是 0。
+            // 于是下面那个
+            //     _respawnTimer -= dt;  if (_respawnTimer > 0f) return;
+            // 永远不 return ⇒ **机器人死掉下一帧就站起来**。
+            //
+            // _respawnDelay 老老实实从配置读进来了 (respawn_delay_team),
+            // 却没人用它起计时 —— 与 §BD (NoteDamage) / §AY (deploy_time) 同一形态:
+            // 参数读得到、算得出, 就是没接到该接的地方。
+            //
+            // 【为什么要在"计时器已经 <= 0"时才起】
+            // 这个函数每帧都被调。无条件 `_respawnTimer = delay` 会让它
+            // **每帧重置**, 于是永远等不到点 —— 那是另一个 bug (只是方向相反)。
+            // 所以判据是"还没起过计时" (= 0) 才起。
+            if (_respawnTimer <= 0f)
+            {
+                _respawnTimer = delay;
+                if (DebugLog) GD.Print($"[BotBrain] #{Body.UnitId} 开始 {delay:0.0}s 复活等待");
+            }
+
             _respawnTimer -= dt;
             if (_respawnTimer > 0f) return;
 
