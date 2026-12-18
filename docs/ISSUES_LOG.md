@@ -6025,3 +6025,64 @@ bool silent = body.IsWalking || CurrentState == BotState.Engage;
 交火中的机器人对玩家也完全无声 —— 竞技上可能不该这样
 （按 §16 的"听声辨位"要求，交火时反而最需要听脚步）。
 这是**原有设计**（感知层契约），动它要一起改感知层，需要先实测再定。
+
+---
+
+## §CH 真窗口一跑就露馅：没有 Camera3D / HUD 全挤在左上角 / 大地图打不开（2026-12-18）
+
+用户要求"游戏实际操作测试的时候可以打开 godot 运行，进行实际操作，并且实际进行截图优化项目"。
+第一次**真窗口截图**（`scripts/shot.tscn`）就抓到一批 headless 测试永远看不到的缺陷。
+
+### 1. 全项目没有任何 Camera3D —— 3D 世界完全不渲染
+
+真窗口画面：整屏灰。`get_viewport().get_camera_3d()` == **null**。
+
+- `PlayerCamera` 只是 Node3D "眼睛"挂点，它自己的注释写着
+  "真正的 Camera3D 由 PlayerController 作为它的子节点创建（或场景里提供）" ——
+  **两条路都没有**：全仓库 grep 不到 `new Camera3D` / `.Current` / `MakeCurrent` / `GetCamera3D`；
+  场景里也没有 Camera3D 节点。
+- `PlayerCamera.AttachCamera(Camera3D)` 早就写好了 —— **零调用方**。
+- headless 不渲染，所以 10 多个测试全绿也暴露不出来。
+
+修法：`PlayerController._Ready` 在相机挂点下建 `Camera3D`，`Current = true`，
+调 `Camera.AttachCamera(cam3d)`。
+
+### 2. `SetAnchorsPreset(FullRect, false)` 不重置 offsets → HUD 全部 0×0
+
+真窗口 HUD 全部挤在左上角约 360px 见方的区域。
+实测：`HudRoot size=(0,0) anchors=0,0,1,1 offsets=0,0,-1600,-900`。
+
+Godot 4 的 `SetAnchorsPreset(preset, keep_offsets=false)` 只改 anchors、
+**offsets 仍按旧的 rect 算**（旧 size 0 → offset_right=-1600）。
+正确做法是 `SetAnchorsAndOffsetsPreset(preset)`。
+
+全仓库 11 处都用的旧写法：HudRoot / HudWidget(基类) / DamageIndicator / KillFeed /
+Scoreboard / PauseMenu(×4) / SettingsPanel(×2)。全部改成 `SetAnchorsAndOffsetsPreset`。
+
+### 3. `TacticalMapHost` 在 tscn 里 `visible=false`，按 M 后大地图永远不显示
+
+HudRoot 按下 M 后调了 `TacticalMapView.Open()`（§BB 修过），HUD 文案也变成
+"按 M 收起战术地图" —— 但屏幕上一片空。因为 view 的父节点 `TacticalMapHost`
+在 match.tscn 里是 `visible = false`，**父节点不可见 → 子节点怎么 Visible 都不画**。
+
+修法：SetupHud 拿到 tacticalHost 后 `Visible = true`（显隐归 view 自己管）。
+
+### 4. KillFeed 把探针消息 "__probe__" 当成播报画在屏幕上
+
+`MatchRunner.ProbeFeed()` 发 `PublishFeed("__probe__")` 验链路 —— 走的是真实总线，
+KillFeed 照单全收。实测屏幕左上角一直挂着一条 **probe** 文字，整局不消。
+修法：KillFeed.OnFeed 过滤 `StartsWith("__")` 的探针消息。
+
+### 5. HudRoot 节点名被 Godot 自动改成 @Control@44
+
+`layer.AddChild(hud)` 时旧占位符（还叫 "HudRoot"，QueueFree 延迟执行）还在，
+Godot 把新节点自动改名 → `GetNodeOrNull("HudLayer/HudRoot")` 找不到。
+修法：先给占位符改名再 AddChild。
+
+### 新增截图工具
+
+`scripts/shot.gd` + `scripts/shot.tscn`（**必须真窗口**，别进 test:all）：
+开主菜单 → 开始对局 → 开火 → 按 Tab 看计分板 → 按 M 看大地图，各截一张到
+`assets/reference/screenshots/live/`。
+注意：handling 在 `_UnhandledInput(InputEvent)`，所以**必须发真的 InputEventKey**，
+`Input.action_press()` 只改动作状态、不产生事件。

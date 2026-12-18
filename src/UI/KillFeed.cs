@@ -76,7 +76,7 @@ namespace IronFlow.UI
         {
             MouseFilter = Control.MouseFilterEnum.Ignore;
             // 铺满父节点, 但绘制只发生在右上角一块区域
-            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
 
             _localUnitId = IronFlow.Game.GameSession.Instance?.State.LocalUnitId ?? -1;
 
@@ -186,6 +186,16 @@ namespace IronFlow.UI
         private void OnFeed(string message)
         {
             if (string.IsNullOrEmpty(message)) return;
+
+            // 【探针消息不上屏 (§CH)】
+            //
+            // 装配自检 (MatchRunner.ProbeFeed) 会发一条 "__probe__" 的 Feed 事件
+            // 来验证链路通不通 —— 这条消息本来只是探针, 但它走的是**真实总线**,
+            // KillFeed 会把它当普通播报画出来。
+            // 实测 (真窗口截图): 屏幕左上角一直挂着一条 "probe" 的文字, 整局不消。
+            //
+            // 约定: 以 "__" 开头的 Feed 是内部探针, 不显示给玩家。
+            if (message.StartsWith("__")) return;
 
             var line = new KillFeedLine
             {

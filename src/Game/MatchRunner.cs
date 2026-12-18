@@ -1108,6 +1108,19 @@ namespace IronFlow.Game
                 return;
 
             var layer = GetNodeOrNull<Node>("HudLayer") ?? this;
+
+            // 【先把占位符改名, 否则新 HudRoot 拿不到 "HudRoot" 这个名字 (§CH)】
+            //
+            // Godot 的 AddChild 遇到同名兄弟节点时, 会把**新节点**自动改名成
+            // `@Control@44` 这种。占位符此刻还在树上 (QueueFree 是延迟的), 名字正是
+            // "HudRoot" —— 于是我们 new 出来的 HudRoot 被改名了:
+            //   实测 (shot.tscn 的树转储): `@Control@44 (Control)` 才是 HudRoot。
+            // 后果: `GetNodeOrNull("HudLayer/HudRoot")` 再也找不到它,
+            // `find_child("HudRoot")` 也返回 null —— 找 HUD 只能靠 MatchRunner.HudRoot 属性。
+            // 这本身不致命, 但会让"按名字找 HUD"的代码 (测试/调试) 静默拿到 null。
+            var placeholder = GetNodeOrNull<Node>("HudLayer/HudRoot");
+            if (placeholder != null) placeholder.Name = "HudRootPlaceholder";
+
             var hud = new UI.HudRoot { Name = "HudRoot" };
             layer.AddChild(hud);
 
@@ -1118,7 +1131,6 @@ namespace IronFlow.Game
             // FindHost("RadarHost") 返回 null, 雷达和大地图**根本没被挂进场景树**,
             // RadarView._Process 一次都不执行 (实测: 诊断计数为 0)。
             // 后果: 雷达不旋转、缩放键无效、每帧重绘请求也发不出来 —— 是个静止的空壳。
-            var placeholder = GetNodeOrNull<Node>("HudLayer/HudRoot");
             if (placeholder != null && placeholder != hud)
             {
                 foreach (Node child in placeholder.GetChildren())
@@ -1986,6 +1998,15 @@ namespace IronFlow.Game
             var tacticalHost = FindHost("TacticalMapHost");
             if (radarHost != null) radarHost.AddChild(radar);
             if (tacticalHost != null) tacticalHost.AddChild(tactical);
+
+            // 【宿主必须可见 —— match.tscn 里 TacticalMapHost 是 visible=false (§CH)】
+            //
+            // 可见性归 TacticalMapView 自己管 (Open()/Close() 改的是 view 的 Visible)。
+            // 但 view 挂在 TacticalMapHost 下面, **父节点不可见 → 子节点怎么 Visible=true
+            // 都不会画**。tscn 里那个 `visible = false` 本意是"开局别显示地图",
+            // 可它把整个宿主都关了 —— 于是按 M 之后查看器 "已展开" (HUD 文案都变了),
+            // 屏幕上却什么都没有。实测截图 05_tactical_map.png 就是这个状态。
+            if (tacticalHost is CanvasItem thc) thc.Visible = true;
 
             _radarView = radar;
             _tacticalView = tactical;

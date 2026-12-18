@@ -327,7 +327,7 @@ namespace IronFlow.UI
         public override void _Ready()
         {
             // 铺满父节点 (通常是全屏 HudRoot)
-            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             // Godot 4.8 的 Control **没有** Grow(GrowDirection, bool) 方法 (已查 GodotSharp.xml),
             // 只有 GrowHorizontal / GrowVertical 两个属性。
             GrowHorizontal = Control.GrowDirection.Both;

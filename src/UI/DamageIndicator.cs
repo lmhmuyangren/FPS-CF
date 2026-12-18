@@ -81,7 +81,7 @@ namespace IronFlow.UI
         public override void _Ready()
         {
             MouseFilter = Control.MouseFilterEnum.Ignore;
-            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
 
             _localUnitId = IronFlow.Game.GameSession.Instance?.State.LocalUnitId ?? -1;
 

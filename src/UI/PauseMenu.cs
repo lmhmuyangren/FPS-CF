@@ -67,7 +67,7 @@ namespace IronFlow.UI
         {
             // 铺满父节点。GrowHorizontal/GrowVertical 是**属性**,
             // Godot 4.8 的 Control 没有 Grow(...) 方法。
-            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             GrowHorizontal = Control.GrowDirection.Both;
             GrowVertical = Control.GrowDirection.Both;
 
@@ -230,7 +230,7 @@ namespace IronFlow.UI
                 MouseFilter = Control.MouseFilterEnum.Stop,
             };
             AddChild(dim);
-            dim.SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            dim.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             dim.GrowHorizontal = Control.GrowDirection.Both;
             dim.GrowVertical = Control.GrowDirection.Both;
 
@@ -241,7 +241,7 @@ namespace IronFlow.UI
                 MouseFilter = Control.MouseFilterEnum.Ignore,
             };
             AddChild(center);
-            center.SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            center.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             center.GrowHorizontal = Control.GrowDirection.Both;
             center.GrowVertical = Control.GrowDirection.Both;
 
@@ -406,7 +406,7 @@ namespace IronFlow.UI
         {
             // 把设置面板盖在本菜单之上
             settings.MouseFilter = Control.MouseFilterEnum.Stop;
-            settings.SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            settings.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             settings.GrowHorizontal = Control.GrowDirection.Both;
             settings.GrowVertical = Control.GrowDirection.Both;
             AddChild(settings);

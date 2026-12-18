@@ -71,7 +71,7 @@ namespace IronFlow.UI
         {
             // 全屏锚点; MouseFilter=Pass 让空白区域的点击穿透到下层菜单
             // (这样"设置"按钮在面板打开时仍可再点一次来关闭)。
-            SetAnchorsPreset(Control.LayoutPreset.FullRect);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             GrowHorizontal = Control.GrowDirection.Both;
             GrowVertical = Control.GrowDirection.Both;
             MouseFilter = Control.MouseFilterEnum.Pass;
@@ -82,7 +82,7 @@ namespace IronFlow.UI
                 Color = new Color(0f, 0f, 0f, 0.62f),
                 MouseFilter = Control.MouseFilterEnum.Ignore,
             };
-            bg.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+            bg.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             AddChild(bg);
 
             var box = new PanelContainer

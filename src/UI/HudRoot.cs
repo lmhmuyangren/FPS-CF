@@ -141,7 +141,7 @@ namespace IronFlow.UI
         public override void _Ready()
         {
             // 铺满父节点并吃掉所有绘制区域
-            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             MouseFilter = Control.MouseFilterEnum.Ignore;
 
             // 生命/护甲上限优先取配置, 没配置就用 100 (与 player.max_health 默认一致)

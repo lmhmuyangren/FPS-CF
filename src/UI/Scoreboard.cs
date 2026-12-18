@@ -97,7 +97,7 @@ namespace IronFlow.UI
         public override void _Ready()
         {
             MouseFilter = Control.MouseFilterEnum.Ignore;
-            SetAnchorsPreset(Control.LayoutPreset.FullRect, false);
+            SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
             Visible = false;
 
             var st = IronFlow.Game.GameSession.Instance?.State;

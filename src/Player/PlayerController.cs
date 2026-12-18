@@ -275,6 +275,32 @@ namespace IronFlow.Player
             // 相机挂在身体下, 只继承 Y 轴旋转 (俯仰由相机自己管)
             if (Camera.GetParent() == null) Body.AddChild(Camera);
 
+            // 【Camera3D 必须有人建 —— 全仓库从来没有创建过它 (§CH)】
+            //
+            // PlayerCamera 只是"眼睛"挂点 (Node3D), 它自己的注释写着
+            // "真正的 Camera3D 由 PlayerController 作为它的子节点创建 (或场景里提供)" ——
+            // 但**这两条路都没有**:
+            //   · 全仓库 grep 不到 `new Camera3D` / `.Current` / `MakeCurrent()` / GetCamera3D
+            //   · 场景里也没有 Camera3D 节点
+            // 后果: 真窗口里 viewport 没有 current camera → **3D 世界完全不渲染 (整屏灰)**。
+            //   headless 测试不渲染, 所以 10 多个测试全绿也暴露不出来;
+            //   只有真窗口截图才看得见 (本文件 §CH 的截图)。
+            //
+            // 修法: 在相机挂点下建一个 Camera3D 并设 Current, 再交给 PlayerCamera.AttachCamera
+            // (那个方法一直存在, 只是**零调用方** —— 又一个"实现了但没接线")。
+            Camera3D? cam3d = null;
+            foreach (Node child in Camera.GetChildren())
+            {
+                if (child is Camera3D found) { cam3d = found; break; }
+            }
+            if (cam3d == null)
+            {
+                cam3d = new Camera3D { Name = "Camera3D" };
+                Camera.AddChild(cam3d);
+            }
+            cam3d.Current = true;
+            Camera.AttachCamera(cam3d);
+
             // 物理胶囊
             EnsureCapsule();
 
