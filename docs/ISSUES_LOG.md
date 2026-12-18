@@ -1938,3 +1938,121 @@ export DOTNET_ROOT="C:/Users/lmh12/Desktop/studio/747/tools/dotnet10"
 **输出文件长时间 0 字节 = 卡住了**，不要等。
 而且它们的产出本来也不可靠 —— 本轮真正抓到的 5 个 bug 全部是主智能体
 自己跑运行时探针抓到的。
+
+---
+
+## W. 【第十一轮】爆破模式**根本没法玩** —— C4 永远发不出去
+
+### W1. C4 从未发给任何人（需求级 bug）
+
+**怎么发现的**：上一轮补了爆破模式的阶段推进测试，顺手加了个
+`ProbeBombState()` 自检探针，它第一次跑就报：
+
+```
+[Demo] 赤焰 / EMBER 队没有单位, 本回合无法发 C4
+[Match][自检] C4→**准备阶段, 无持包者** (该阶段 C4 应有持有者, 疑似掉链)
+```
+
+**后果**：没人有包 → 没人能下包 → 阶段机只会
+`PreRound → Live → 回合超时`，**永远到不了 Planted**。
+爆破模式的核心玩法整条断掉，而装配日志一切正常。
+
+**两层根因，叠在一起**：
+
+**第一层 —— `Attach` 在 `AddChild` 之后**
+
+```csharp
+AddChild(mode);              // ← 这一步就触发 _Ready → OnStart()
+ModeNode = mode;
+mode.Attach(session.State, Map!, session.Config);   // ← 太晚了
+```
+
+`AddChild` 会立刻派发子节点的 `_Ready`。所以 `Demolition.OnStart()`
+跑的时候 `State` / `Map` / `Config` **都还没设上** —— 模式是在"什么都没有"
+的状态下开局的。
+
+**第二层（真正致命的）—— `Start()` 早于单位创建**
+
+装配顺序是：世界 → **模式** → 单位 → HUD。
+而 `Demolition.OnStart()` 会立刻 `BeginRound()` → `AssignBombCarrier()`，
+后者遍历 `MatchMode.Units` 找进攻方 id 最小的单位发 C4。
+那一刻**单位一个都还没建**。
+
+**第三层 —— 模式的单位发现机制赶不上**
+
+`MatchMode.ReconcileUnits` 靠 `GetNodesInGroup("units")` 扫场景组，
+而且是 **0.25 秒一次**的低频重扫。`Start()` 发生在它第一次跑之前，
+所以就算把 `Start()` 挪到 `SpawnUnits` 之后，`Units` 依然是空的。
+
+实测证据（只修了前两层时）：
+```
+[Match] 模式已启动: demolition (单位 0 个)     ← 我的警告探针抓到的
+```
+
+**修法（三层一起）**：
+
+1. `Attach` 提到 `AddChild` **之前**
+2. `Start()` 从 `SetupMode` 里拿出来，挪到新建的 `StartModeAfterUnits()`，
+   在 `_Ready` 的第 4b 步（`SpawnUnits` 之后）调用
+3. `StartModeAfterUnits()` 里**显式把装配层的 `Units` 喂给模式**：
+   ```csharp
+   foreach (var u in Units) mode.RegisterUnit(u);
+   ```
+   `ReconcileUnits` 留着当"运行时动态增删"的兜底 —— 两条路径都幂等。
+
+修复后：
+```
+[Demo] 回合 1 开始: 包点 A, 进攻 赤焰 / EMBER
+[Match] 模式已启动: demolition (单位 14 个)
+[Match][自检] ... C4→准备阶段, 持包者 单位1, 回合 1
+```
+
+**教训**：
+> **"装配完成"日志只证明每一层各自跑完了，不证明层与层之间的顺序对。**
+> 装配层有 6 个步骤，任何一步的"副作用依赖后续步骤"都是隐藏的时序 bug。
+> 本轮的 `ProbeBombState` 之所以能抓到，是因为它**断言了"该有持包者却没有"** ——
+> 又一条"正面断言 > 无报错"的例子（同 §U）。
+
+### W2. 为什么能在 GDScript 里测出来、却在 C# 里才修得好
+
+写 `bomb.gd` 时我试图读 `GameSession.State.Bomb` 来验证 C4，报
+`State 为 null`。**那是测试写法的假象，不是产品 bug**：
+`RuntimeState` 是 `sealed class`，不继承 `Node`，
+GDScript 的 `obj.get("Prop")` 只认 Godot 属性系统，读 C# 自动属性一律 null。
+
+**结论**：`RuntimeState` 相关的断言**只能写在 C# 侧**（MatchRunner 的自检里）。
+GDScript 测试只能验 Godot 对象（节点、属性、组）。
+已把这条写进 `bomb.gd` 的注释，避免下一个人再踩。
+
+### W3. `play.gd` 的 14 项断言是**不稳定的**（此前记为"连跑 3 次通过"，不成立）
+
+本轮实测 6 次（改动前后各 3 次）：
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| **改动前** | 全通过 | **3 项失败**（开火/切枪/换弹）| 全通过 |
+| **改动后** | **2 项失败**（蹲下/跳跃）| **3 项失败**（开火/切枪/换弹）| 全通过 |
+
+**结论：这个不稳定性与我本轮的改动无关**（改动前同样 1/3 失败），
+是 `play.gd` 自身的固有问题 —— §O 说"改成轮询后连续 3 次全部通过"
+是**样本太少的误判**。
+
+**每次失败的项都不一样**，且集中在"需要真实按键 → 状态改变"的环节。
+可疑方向（未修）：
+- `Input.parse_input_event` 注入的事件与 `_hold_until` 的轮询之间存在竞态
+- headless 下帧间隔不稳，某些轮询超时太短
+- `InputCapture` 抢鼠标可能吃掉注入的事件
+
+**这条要修**：不稳定的测试等于没有测试 —— 它会让人对"通过"失去信任，
+也会掩盖真回归。**下一步优先做这个。**
+
+### 本轮最终状态
+
+```
+smoke   冒烟全部通过
+map2    第二张图装配通过 (saltworks_arcade, 坡道 4)
+mode2   第二模式装配通过
+bomb    爆破阶段推进验证通过 + C4 持包者 单位1
+play    14 项断言 —— **不稳定**, 见 W3
+dotnet build 0 错误
+```

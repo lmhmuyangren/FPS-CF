@@ -174,6 +174,9 @@ namespace IronFlow.Game
             // 4. 单位 (本地玩家 + 机器人)
             SpawnUnits(session, req);
 
+            // 4b. 单位齐了才启动模式规则 (爆破模式要在这一刻发 C4, 见 SetupMode 注释)
+            StartModeAfterUnits();
+
             // 5. HUD / 雷达 / 大地图
             SetupHud(session);
 
@@ -395,7 +398,58 @@ namespace IronFlow.Game
             // 两头之前一个没人发、一个没人建, 现在都接上了, 用探针确认闭环。
             results.Add(ProbeDamageIndicator());
 
+            // ---- 8. 爆破模式: C4 状态有没有真的写进 RuntimeState ----
+            // 只在爆破模式下加这一条。团队竞技没有 C4, 不该报。
+            if (ModeNode is Modes.Demolition)
+                results.Add(ProbeBombState());
+
             GD.Print($"[Match][自检] 事件链路: {string.Join(" / ", results)}");
+        }
+
+        /// <summary>
+        /// 探测爆破模式的 C4 状态是否真的落在 <see cref="RuntimeState"/> 上。
+        ///
+        /// <para><b>为什么要单独探这个</b>: 雷达与小地图上的 C4 标记读的是
+        /// <c>State.Bomb</c>, 不是 Demolition 实例的私有字段。所以"模式内部
+        /// 算对了"和"玩家能在雷达上看到"是两件事 —— 中间隔着一层写入。
+        /// 那一层断了的话, 游戏逻辑全对, 但玩家永远看不到包在哪。</para>
+        ///
+        /// <para>为什么不能在 GDScript 测试里验: <see cref="RuntimeState"/> 不是
+        /// Godot 对象 (<c>sealed class</c>, 不继承 Node), GDScript 的
+        /// <c>obj.get("Prop")</c> 只认 Godot 属性系统, 读 C# 自动属性一律返回
+        /// null。踩过 —— 报出来的"State 为 null"是**测试写法的假象**, 不是产品 bug。</para>
+        /// </summary>
+        private string ProbeBombState()
+        {
+            if (ModeNode is not Modes.Demolition demo)
+                return "C4→跳过";
+
+            var bomb = State?.Bomb;
+            if (bomb == null)
+                return "C4→**State.Bomb 为 null** (雷达无法显示)";
+
+            int carrier = bomb.CarrierUnitId;
+            string where = demo.Phase switch
+            {
+                Modes.DemolitionPhase.PreRound => "准备阶段",
+                Modes.DemolitionPhase.Live => "交火中",
+                Modes.DemolitionPhase.Planted => "**已下包**",
+                Modes.DemolitionPhase.RoundEnd => "回合结束",
+                _ => demo.Phase.ToString(),
+            };
+
+            string carry = carrier >= 0
+                ? $"持包者 单位{carrier}"
+                : "无持包者";
+
+            // 准备/交火阶段 C4 必须有持有者; 已下包后 carrier 允许为 -1
+            bool suspicious = carrier < 0
+                && demo.Phase != Modes.DemolitionPhase.Planted
+                && demo.Phase != Modes.DemolitionPhase.RoundEnd;
+
+            return suspicious
+                ? $"C4→**{where}, {carry}** (该阶段 C4 应有持有者, 疑似掉链)"
+                : $"C4→{where}, {carry}, 回合 {demo.CurrentRound}";
         }
 
         /// <summary>
@@ -818,11 +872,32 @@ namespace IronFlow.Game
             if (mode == null) return;
 
             mode.Name = "MatchMode";
+
+            // **Attach 必须在 AddChild 之前。**
+            //
+            // AddChild 会立刻触发子节点的 _Ready → 派发到 OnStart()。
+            // 原来先 AddChild 再 Attach, 于是 OnStart 跑的时候 State / Map / Config
+            // 都还没设上 —— 模式是在"什么都没有"的状态下开局的。
+            mode.Attach(session.State, Map!, session.Config);
+
             AddChild(mode);
             ModeNode = mode;
 
-            mode.Attach(session.State, Map!, session.Config);
-            mode.Start();
+            // **Start() 必须推迟到单位建好之后**, 不能在 SetupMode 里直接调。
+            //
+            // 装配顺序是: 世界 → **模式** → 单位 → HUD。
+            // 而 Demolition.OnStart() 会立刻 BeginRound() → AssignBombCarrier(),
+            // 后者遍历 MatchMode.Units 找进攻方 id 最小的单位发 C4。
+            // 那一刻单位还没建, Units 是空的 → **C4 永远发不出去**:
+            //
+            //   [Demo] 赤焰 / EMBER 队没有单位, 本回合无法发 C4
+            //   [Match][自检] C4→准备阶段, 无持包者 (该阶段 C4 应有持有者, 疑似掉链)
+            //
+            // 后果: 爆破模式**根本没法玩** —— 没人有包, 就没人能下包,
+            // 阶段机只会 PreRound → Live → 回合超时, 永远到不了 Planted。
+            //
+            // 团队竞技不依赖 Units 做开局, 但为了两条路径行为一致,
+            // 统一推迟到 SpawnUnits 之后由 StartModeAfterUnits() 触发。
             mode.OnMatchEnd += outcome =>
             {
                 GD.Print($"[Match] 对局结束: {outcome}");
@@ -831,6 +906,43 @@ namespace IronFlow.Game
                     GetTree().ReloadCurrentScene();
                 };
             };
+        }
+
+        /// <summary>
+        /// 单位建好之后才真正启动模式规则。
+        ///
+        /// <para>为什么不能在 <see cref="SetupMode"/> 里直接 <c>Start()</c>:
+        /// 装配顺序是 世界 → 模式 → 单位 → HUD, 而爆破模式的
+        /// <c>OnStart()</c> 会立刻发 C4 给进攻方 —— 那时候单位还不存在。
+        /// 详见 <see cref="SetupMode"/> 里的注释。</para>
+        /// </summary>
+        private void StartModeAfterUnits()
+        {
+            if (ModeNode is not Modes.MatchMode mode) return;
+
+            // **显式登记每一个单位, 不要指望模式自己去发现。**
+            //
+            // MatchMode.ReconcileUnits 靠 `GetNodesInGroup("units")` 扫场景组,
+            // 而且是 **0.25 秒一次**的低频重扫。Start() 发生在它第一次跑之前,
+            // 所以爆破模式的 OnStart → BeginRound → AssignBombCarrier 那一刻
+            // `Units` 必然是空的:
+            //
+            //   [Match] 模式已启动: demolition (单位 0 个)
+            //   [Demo] 赤焰 / EMBER 队没有单位, 本回合无法发 C4
+            //
+            // 装配层手上本来就有权威的单位列表 (Units), 直接喂给模式即可 ——
+            // ReconcileUnits 留着当"运行时动态增删"的兜底, 两条路径都幂等。
+            foreach (var u in Units)
+                mode.RegisterUnit(u);
+
+            if (mode.Units.Count == 0)
+            {
+                GD.PrintErr("[Match] 警告: 单位数为 0 就启动模式 —— " +
+                           "爆破模式会发不出 C4, 检查 SpawnUnits");
+            }
+
+            mode.Start();
+            GD.Print($"[Match] 模式已启动: {mode.ModeId} (单位 {mode.Units.Count} 个)");
         }
 
         private void SpawnUnits(GameSession session, MatchRequest req)

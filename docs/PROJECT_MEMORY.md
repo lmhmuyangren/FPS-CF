@@ -214,7 +214,11 @@
 - [x] G 装配层 + `scenes/*.tscn`
 - [x] `dotnet build` 全量编译 + 修错
 - [x] Godot headless 冒烟测试（`tests/SmokeTest/smoke.gd`）
-- [x] **真实操作模拟测试**（`tests/SmokeTest/play.gd`，13 项断言全部通过）
+- [x] **真实操作模拟测试**（`tests/SmokeTest/play.gd`，14 项断言）
+      ⚠ **不稳定** —— 实测 6 次有 3 次失败，见 §8.8。**待修，优先级高**
+- [x] **爆破模式 C4 发不出去**（三层装配时序 bug，模式根本没法玩）—— 见 §8.6 / §W1
+- [x] 新增 `tests/SmokeTest/bomb.gd`（爆破阶段推进 + C4 状态验证）
+- [x] 新增 `MatchRunner.ProbeBombState()` 自检探针（第 8 项，只在爆破模式下加）
 - [x] 装配自检 `VerifyAssembly` + 事件链路探针 `ProbeEventChain`（**7 项探针全通过**）
 - [x] **坡道网格为空**（3 个坡道全部不可见）—— GodotSharp 无 `Packed*Array`，
       改走 `SurfaceTool`，见 §8.2 / ISSUES_LOG §U1
@@ -434,6 +438,69 @@ hostfxr_initialize_for_runtime_config failed with code: -2147450730
 **这条报错和业务代码毫无关系**，exit code 是 124（timeout）不是 1，
 极易误读成"某个模式有 bug"。看到它就先查 `DOTNET_ROOT`。
 用 `$PWD` 相对路径在某些调用链里会丢，**用绝对路径**。
+
+---
+
+---
+
+### 8.6 装配顺序：`Attach` → `AddChild` → 建单位 → `Start`（第十一轮，见 ISSUES_LOG §W）
+
+`SetupMode` 原来写成：
+
+```csharp
+AddChild(mode);                              // ← 立刻触发 _Ready → OnStart()
+ModeNode = mode;
+mode.Attach(session.State, Map!, cfg);       // ← 太晚
+mode.Start();                                // ← 更早: 单位还没建
+```
+
+**三层坑叠在一起**，后果是**爆破模式根本没法玩**（C4 永远发不出去，
+阶段机永远到不了 Planted），而装配日志一切正常：
+
+1. `AddChild` 会派发 `_Ready`，所以 `Attach` 必须在它**之前**
+2. `Start()` 必须等到**单位建好之后**（爆破的 `OnStart` 会立刻发 C4）
+3. `MatchMode.ReconcileUnits` 是 **0.25 秒一次**的低频重扫，
+   赶不上 `Start()` —— 必须**显式** `foreach (var u in Units) mode.RegisterUnit(u);`
+
+正确顺序：
+```
+地图 → 世界几何 → SetupMode (Attach → AddChild)
+     → SpawnUnits → StartModeAfterUnits (登记单位 → Start)
+     → HUD → 暂停菜单
+```
+
+> **"装配完成"日志只证明每一层各自跑完了，不证明层与层之间的顺序对。**
+> 装配层有 6 个步骤，任何一步的副作用依赖后续步骤都是隐藏的时序 bug。
+
+### 8.7 `RuntimeState` 的断言只能写在 C# 侧
+
+`RuntimeState` 是 `sealed class`，**不继承 Node**。
+GDScript 的 `obj.get("Prop")` 只认 Godot 属性系统，读 C# 自动属性一律返回 null。
+
+所以在 `bomb.gd` 里写 `gs.get("State")` 会报 `State 为 null` ——
+**那是测试写法的假象，不是产品 bug**（踩过，差点误判成严重问题）。
+
+**规则**：
+- GDScript 测试只能验 **Godot 对象**（节点、Godot 属性、场景组）
+- `RuntimeState` / `UnitIntel` / `BombIntel` 这类纯 C# 数据，
+  断言写在 `MatchRunner` 的自检探针里（`ProbeBombState` 是范例）
+
+### 8.8 `play.gd` 的 14 项断言不稳定（**待修，优先级高**）
+
+实测 6 次（改动前后各 3 次），每次失败的项都不一样：
+
+| | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| 改动前 | 全通过 | **3 项失败** | 全通过 |
+| 改动后 | **2 项失败** | **3 项失败** | 全通过 |
+
+§O 里写的"改成轮询后连续 3 次全部通过"是**样本太少的误判**。
+
+**不稳定的测试等于没有测试** —— 它让人对"通过"失去信任，也会掩盖真回归。
+下一步优先修这个。可疑方向：
+- `Input.parse_input_event` 注入与 `_hold_until` 轮询之间的竞态
+- headless 帧间隔不稳，轮询超时太短
+- `InputCapture` 抢鼠标可能吃掉注入的事件
 
 ---
 
