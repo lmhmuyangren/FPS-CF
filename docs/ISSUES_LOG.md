@@ -3195,3 +3195,118 @@ test:feedback 基础链路通过
 ts:check     通过
 dotnet build 0 错误
 ```
+
+---
+
+## AH. 【第二十二轮】**子弹根本打不中人** —— 命中盒没有碰撞形状（本轮最大的 bug）
+
+### AH1. 从"命中率低"的错误方向走到真因
+
+上一轮（§AG3）我发现团队竞技 480 秒零死亡，并推断：
+
+> 按数值算伤害应该压过回血（理论 DPS ≈ 80 HP/秒 vs 回血 22 HP/秒），
+> 所以**问题不在数值，在命中率**。可疑方向：`AimPoint` 与命中盒是否对得上……
+
+**方向对了一半，但结论错了。** 不是"命中率低"，是**命中率为零**。
+
+真因在 `MatchRunner.CreateUnit`：
+
+```csharp
+body.AddChild(new Area3D { Name = "BodyHitbox", CollisionLayer = 8u, CollisionMask = 0u });
+body.AddChild(new Area3D { Name = "HeadHitbox", ..., Position = ... });
+```
+
+**这两个 `Area3D` 没有 `CollisionShape3D` 子节点。**
+Godot 的物理查询对"没有形状的 Area"**直接跳过** ——
+于是射线穿过去什么都不碰，**任何人都打不死，包括本地玩家自己**。
+
+`scenes/units/unit.tscn` 里同样没有（`grep -c 'parent="Unit/BodyHitbox"'` = 0）。
+
+### AH2. 运行时探针实测
+
+```
+[HitboxProbe]   unit_1/BodyHitbox: CollisionShape3D 数 = 0
+[HitboxProbe]   unit_1/HeadHitbox: CollisionShape3D 数 = 0
+[HitboxProbe] 命中盒: 有形状 0, 无形状 28
+```
+
+**28 个命中盒（14 单位 × 2），有形状的 0 个。**
+
+### AH3. 为什么这个 bug 能藏这么久
+
+**它不产生任何 ERROR 日志。** 这是本轮最典型的一例：
+
+| 看起来正常的 | 实际 |
+|---|---|
+| 机器人在开火 | ✓ 弹匣确实在消耗 |
+| 弹道确实发出去了 | ✓ `HitscanResolver` 确实在查 |
+| 装配日志打"对局装配完成" | ✓ |
+| 伤害数值配置正确 | ✓ 30 点躯干伤害 |
+| 命中盒节点存在 | ✓ 在场景树里 |
+| **命中盒有形状** | ✗ **没有** |
+
+前五项全对，第六项断了 —— 而前五项恰好都是"会打日志/会被读到"的，
+第六项**只在物理查询生效时才暴露**。
+
+### AH4. 修法
+
+两条路径都补上形状（C# 构造路径 + `.tscn` 路径）：
+
+```csharp
+bodyHitbox.AddChild(new CollisionShape3D {
+    Shape = new BoxShape3D { Size = new Vector3(0.5f, 1.2f, 0.35f) },
+    Position = new Vector3(0f, 1.0f, 0f),        // 覆盖 y 0.4..1.6
+});
+headHitbox.AddChild(new CollisionShape3D {
+    Shape = new BoxShape3D { Size = new Vector3(0.26f, 0.26f, 0.26f) },
+    Position = new Vector3(0f, -0.07f, 0f),      // Area 在 1.62, 对齐 HeadPosition 的 1.55
+});
+```
+
+尺寸依据：碰撞胶囊 radius 0.36 / height 1.75，灰盒视觉 `BoxMesh 0.6 × 1.7 × 0.4`，
+头在 y=1.62。**命中盒略小于视觉体**（"擦边不算中"比"隔空吸弹"手感好），
+但**必须和瞄准点对得上** —— `BotBrain.AimPoint` 用的是
+`CenterPosition`（y=1.05）与 `HeadPosition`（y=1.55）。
+
+### AH5. 修复后实测
+
+```
+[HitboxProbe] 命中盒: 有形状 28, 无形状 0
+[Match][自检] 命中盒: 27 个全部有形状 (单位 14 个)     ← 常驻自检
+```
+
+团队竞技的比分**立刻活了**：
+```
+修复前:  480 秒  零死亡  比分 1:1
+修复后:   10 秒  比分 0/2, 最低血量 31
+          30 秒  比分 0/7, 最低血量 51, 受伤 6/14
+          50 秒  血量合计回到 1400, 弹匣打空
+```
+
+### AH6. 把它做成**常驻自检**（不是临时探针）
+
+新增 `src/Game/HitboxProbe.cs`，**每局都跑**（`MatchRunner._Ready` 里 `AddChild`）。
+它等 180 帧（让装配跑完）后遍历 `units` 组，数每个 `Area3D` 有没有
+`CollisionShape3D` 且 `Shape != null`：
+
+```csharp
+if (HitboxesWithoutShape > 0)
+    GD.PrintErr($"[Match][自检] 命中盒缺形状: {n} 个 —— **子弹打不中任何人**");
+else
+    GD.Print($"[Match][自检] 命中盒: {n} 个全部有形状");
+```
+
+> **凡是"只有物理查询生效时才暴露"的东西，都要有正面断言。**
+> 命中盒缺形状不产生 ERROR、装配日志正常、代码看着全对 ——
+> 只有数一遍"有几个真的有形状"才能钉住它。
+> 这是 §U1（坡道空网格）的同类问题，同一个教训的第二次出现。
+
+### AH7. 遗留：队伍严重不均（未修）
+
+修复后比分是 **0:7**（蓝队全胜），而不是势均力敌。可能原因：
+- 红队的机器人少一个（`BotPerTeam` vs `PlayersPerTeam` 的算法不对称）
+- 出生点分布让蓝队更容易先到交火区
+- 红队第一个单位是本地玩家（`id=1`），headless 下它不动也不还手
+
+**本轮没查** —— 命中盒这个洞堵上之后，"队伍均衡"才有意义地去测；
+在打不死人的前提下测均衡是白测。留给下一轮。

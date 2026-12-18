@@ -195,6 +195,13 @@ namespace IronFlow.Game
             // 机器人是否真的在动: 0.6 秒太短 (刚出生可能还没起步), 3 秒更能说明问题
             GetTree().CreateTimer(3.0).Timeout += () => CompareBotMovement();
 
+            // 命中盒自检 (常驻): 每局都验一次"命中盒真的有碰撞形状"。
+            //
+            // 为什么值得常驻: 命中盒缺形状时**不产生任何 ERROR** ——
+            // 机器人照常开火、弹匣照常消耗、装配日志照常打"完成",
+            // 只有子弹打不中人。团队竞技 480 秒零死亡就是这么来的 (§AH)。
+            AddChild(new HitboxProbe { Name = "HitboxProbe" });
+
         }
 
         /// <summary>
@@ -1471,19 +1478,55 @@ namespace IronFlow.Game
             }
 
             // 命中区域: layer 8, 不探测其它层 (由 HitscanResolver 主动查询)
-            body.AddChild(new Area3D
+            //
+            // 【必须给 Area3D 挂 CollisionShape3D —— 没有形状的区域永远查不到】
+            //
+            // 原来这两个 Area3D 是**空的**: 没有 CollisionShape3D 子节点。
+            // Godot 的物理查询对"没有形状的 Area"直接跳过, 于是
+            // **任何子弹都打不中任何人** —— 包括本地玩家自己。
+            //
+            // 运行时探针实测 (14 个单位 × 2 个盒 = 28 个):
+            //     [HitboxProbe] 命中盒: 有形状 0, 无形状 28
+            //
+            // 这条 bug 的表现极隐蔽: 机器人**确实在开火** (弹匣在消耗),
+            // 弹道也确实发出去了, 只是射线穿过去什么都不碰。
+            // 团队竞技 480 秒的实测结果是**零死亡、比分 1:1** ——
+            // 当时我按"命中率低"去查, 方向就错了 (§AG3 记了这个误判)。
+            //
+            // 尺寸依据: 碰撞胶囊 radius 0.36 / height 1.75,
+            // 灰盒视觉是 BoxMesh 0.6 × 1.7 × 0.4, 头在 y=1.62。
+            // 命中盒略小于视觉体 (子弹"擦边不算中"比"隔空吸弹"手感好),
+            // 但**必须和瞄准点对得上** —— BotBrain.AimPoint 用的是
+            // CenterPosition (y=1.05) 与 HeadPosition (y=1.55)。
+            var bodyHitbox = new Area3D
             {
                 Name = "BodyHitbox",
                 CollisionLayer = 8u,
                 CollisionMask = 0u,
+            };
+            bodyHitbox.AddChild(new CollisionShape3D
+            {
+                // 躯干: 宽 0.5 / 高 1.2 / 厚 0.35, 中心放在 y=1.0 (覆盖 0.4..1.6)
+                Shape = new BoxShape3D { Size = new Vector3(0.5f, 1.2f, 0.35f) },
+                Position = new Vector3(0f, 1.0f, 0f),
             });
-            body.AddChild(new Area3D
+            body.AddChild(bodyHitbox);
+
+            var headHitbox = new Area3D
             {
                 Name = "HeadHitbox",
                 CollisionLayer = 8u,
                 CollisionMask = 0u,
                 Position = new Vector3(0f, 1.62f, 0f),
+            };
+            headHitbox.AddChild(new CollisionShape3D
+            {
+                // 头部: 0.26 见方的小盒, 中心对齐 HeadPosition 的 y=1.55
+                // (Area 自己在 1.62, 所以局部 y = 1.55 - 1.62 = -0.07)
+                Shape = new BoxShape3D { Size = new Vector3(0.26f, 0.26f, 0.26f) },
+                Position = new Vector3(0f, -0.07f, 0f),
             });
+            body.AddChild(headHitbox);
 
             return body;
         }
