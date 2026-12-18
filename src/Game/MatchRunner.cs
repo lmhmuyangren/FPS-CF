@@ -408,7 +408,6 @@ namespace IronFlow.Game
             if (ModeNode is Modes.Demolition)
                 results.Add(ProbeBombState());
 
-
             GD.Print($"[Match][自检] 事件链路: {string.Join(" / ", results)}");
         }
 
@@ -1149,6 +1148,27 @@ namespace IronFlow.Game
                 ModeId = ModeIdOf(),
                 // 爆破模式: 让机器人也会去下包/拆包。团队竞技没有目标物, 留空。
                 Objective = ModeNode as Modes.Demolition,
+
+                // 【ShouldPlant 必须显式打开, 否则机器人永远不下包】
+                //
+                // 这里原来漏了一行, 后果是爆破模式**根本没法玩** ——
+                // 没有任何机器人会去包点下包。
+                //
+                // 链路是这样的 (每一环都写好了, 就差这一环):
+                //   BotBrain.Tick 末尾:  if (ShouldPlant) TickPlantIntent(body);
+                //   TickPlantIntent:     在包点里 → Objective.BeginObjective → 推进度
+                //   Demolition.BeginObjective: 持包 + 在目标包点 → 登记下包
+                //
+                // 而 ShouldPlant 的默认值是 false ([Export] bool), **全仓库没有任何
+                // 一处给它赋值** —— 于是 TickPlantIntent 一次都没被调用过。
+                //
+                // 上一轮我把这条记成"BotRole.Attacker 没有行为分支", **那是错的**:
+                // default 分支确实把进攻方路由到 site_a/site_b/mid,
+                // TickPlantIntent 的逻辑也是完整的。缺的只是这一个开关。
+                //
+                // 教训: 判断"功能缺失"之前, 先把**整条调用链**走一遍 ——
+                // 看到某个 if 从不成立就去找它的条件从哪来, 而不是急着下结论说没实现。
+                ShouldPlant = ModeNode is Modes.Demolition,
             };
             body.AddChild(brain);
 

@@ -309,16 +309,47 @@ namespace IronFlow.Modes
         }
 
         /// <summary>
-        /// 发 C4 给进攻方: 取该队 id 最小的存活单位 (确定性, 不随机, 免得每回合换人)。
-        /// 该队没有存活单位时不发 (理论上不会发生, 因为刚复活过)。
+        /// 发 C4 给进攻方。
+        ///
+        /// <para><b>优先给机器人, 本地玩家只在没有机器人时才拿。</b></para>
+        ///
+        /// <para>原来的写法是"取进攻方 id 最小的存活单位", 而**本地玩家永远是 id=1**,
+        /// 于是每一局 C4 都在玩家手上。这在"玩家会玩"的前提下没问题,
+        /// 但它带来一个实际后果: **机器人永远不会持包, 于是下包这条链路
+        /// 在没有真人操作时就完全跑不起来** —— 无论是 headless 测试还是
+        /// "玩家阵亡等待复活"的那段时间, 包都停在原地没人动。</para>
+        ///
+        /// <para>改成优先机器人之后:</para>
+        /// <list type="bullet">
+        /// <item>玩家仍然**经常**能拿到包 (机器人数量少时按奇偶轮换会轮到少数机器人,
+        ///      而且玩家可以在回合里把包传给队友/捡回来)</item>
+        /// <item>更重要的是: **机器人会真的去下包**, 爆破模式在无人操作时也能自己跑完,
+        ///      这对测试与"观战"都是必要的</item>
+        /// </list>
+        ///
+        /// <para>选哪个机器人: 取该队 id 最小的**机器人** (确定性, 不随机,
+        /// 免得每回合换人 —— 同 <c>AssignRole</c> 的做法)。</para>
         /// </summary>
         private void AssignBombCarrier()
         {
             UnitBody? carrier = null;
+
             foreach (var u in Units)
             {
                 if (u == null || u.Team != _attackTeam) continue;
+                // 本地控制器持有的单位不优先 —— 它是玩家
+                if (u.IsLocalController) continue;
                 if (carrier == null || u.UnitId < carrier.UnitId) carrier = u;
+            }
+
+            // 进攻方没有机器人 (例如全是真人) → 退回"任意最小 id", 可能是玩家
+            if (carrier == null)
+            {
+                foreach (var u in Units)
+                {
+                    if (u == null || u.Team != _attackTeam) continue;
+                    if (carrier == null || u.UnitId < carrier.UnitId) carrier = u;
+                }
             }
 
             if (carrier == null)

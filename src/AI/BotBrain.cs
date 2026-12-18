@@ -948,6 +948,33 @@ namespace IronFlow.AI
             }
         }
 
+        /// <summary>
+        /// 本队该下的那个包点的**世界坐标** (取 POI 矩形中心)。找不到返回 null。
+        ///
+        /// <para>为什么需要: <see cref="TickPlantIntent"/> 原来只在"人已经站在包点里"
+        /// 时才动作, "走到包点"这一步没人负责 —— 见那里的注释。</para>
+        /// </summary>
+        private Vector3? ObjectiveSiteWorld(UnitBody body)
+        {
+            var map = Map;
+            if (map == null || Objective == null || body == null) return null;
+
+            string want = Objective.TargetSiteId(body);
+            if (string.IsNullOrEmpty(want)) return null;
+
+            string kind = want == "A" ? "site_a" : "site_b";
+            foreach (var p in map.Poi)
+            {
+                if (p == null || p.Kind != kind) continue;
+
+                // MapPoi 直接带 Pos (俯视坐标), Godot 世界坐标是 (x, y, -y)。
+                // 注意 MapPoi **没有** Center 属性 —— 那是 MapBox 的, 别搞混 (踩过)。
+                Vector2 c = p.Pos;
+                return MapData.TopDownToWorld(c.X, c.Y, 0f);
+            }
+            return null;
+        }
+
         /// <summary>下包意图: 站在包点里不动, 推进目标点进度。</summary>
         private void TickPlantIntent(UnitBody body)
         {
@@ -967,6 +994,34 @@ namespace IronFlow.AI
             if (site == null)
             {
                 if (_planting) { _planting = false; _objectiveProgress = 0f; Objective?.CancelObjective(body); }
+
+                // 【不在包点里 → 先走过去】
+                //
+                // 原来这里直接 return, 于是"到包点"这一步**没人负责**:
+                //   · 巡逻路线由 BuildPatrolRoute 的 default 分支挑
+                //     (site_a / site_b / mid 轮换), 但那是**多目标轮换**,
+                //     机器人可能正走在 mid 上
+                //   · 而且一旦进入 Engage / Alert / Reposition, 巡逻目标就被
+                //     战斗行为覆盖掉了
+                //
+                // 实测诊断 (持包机器人, ShouldPlant=True Role=Attacker Objective=有):
+                //   包点在 A (俯视 x=3..13.5), 机器人一直在 x≈38 附近打转,
+                //   状态在 Engage / Alert 之间来回切 —— **整局都没走到过 A**。
+                //
+                // 所以持包且**没有在交火**时, 直接把目标设成本队该下的那个包点。
+                // 交火中不打断战斗 (那样会被白打), 等脱战了再赶路。
+                if (Objective != null && Objective.IsCarrier(body)
+                    && CurrentState != BotState.Engage
+                    && CurrentState != BotState.Retreat)
+                {
+                    Vector3? goal = ObjectiveSiteWorld(body);
+                    if (goal.HasValue)
+                    {
+                        Navigator?.ClearGoal();
+                        Navigator?.SetGoal(goal.Value);
+                        if (CurrentState != BotState.Reposition) SetState(BotState.Reposition);
+                    }
+                }
                 return;
             }
 
