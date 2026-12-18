@@ -75,6 +75,7 @@ namespace IronFlow.MapUI
 
             CheckAntiWallHack(state);
             CheckSameState();
+            CheckLegendCoverage();
         }
 
         // ------------------------------------------------------------------
@@ -148,6 +149,60 @@ namespace IronFlow.MapUI
                 GD.PrintErr($"[Match][自检] 数据同源不一致: " +
                             $"雷达={(radarOk ? "同源" : "不同源")} " +
                             $"大地图={(tmapOk ? "同源" : "不同源")} —— 两张图会位置偏移");
+        }
+
+        // ------------------------------------------------------------------
+        //  §8.2 第 4 项: 图例与实绘符号一一对应
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// 验 DESIGN §8.2 第 4 项: **图例内容由数据表生成**, 且每条都有对应的绘制分支。
+        ///
+        /// <para>静态已确认 <c>DrawLegendSwatch</c> 的 switch 覆盖了
+        /// <see cref="LegendSwatch"/> 的全部 7 个成员 (Square/Arrow/Ring/Dot/Cross/
+        /// DashLine/Bomb) —— 没有"落到 default 什么都不画"的静默空白。</para>
+        ///
+        /// <para>但"代码覆盖了"不等于"运行时真的生成得出来"。这里做两件正面验证:</para>
+        /// <list type="number">
+        /// <item><b>图例非空</b> —— <c>BuildLegend</c> 必须返回条目。
+        /// 它读 <c>data/materials.yaml</c> 与 <c>poi_kinds</c>; 表读不到时会走
+        /// 兜底种子表, 那时**配色是降级的**, 必须能看出来。</item>
+        /// <item><b>配色不是兜底灰</b> —— 兜底表的填充色是固定的中性灰
+        /// (0.35, 0.36, 0.40)。如果图例里大量条目都是这个颜色,
+        /// 说明材质表没读进来, 图例与 3D 世界的配色**已经不同源了**。</item>
+        /// </list>
+        /// </summary>
+        private void CheckLegendCoverage()
+        {
+            var legend = MapTheme.BuildLegend();
+            if (legend == null || legend.Count == 0)
+            {
+                GD.PrintErr("[Match][自检] 图例: BuildLegend 返回空 —— 图例框会是空白");
+                return;
+            }
+
+            int items = 0, headers = 0;
+            foreach (var e in legend)
+            {
+                if (e.IsHeader) { headers++; continue; }
+                items++;
+            }
+
+            // 统计"兜底灰"占比: 填充色等于兜底默认值就算降级
+            var fallbackFill = new Color(0.35f, 0.36f, 0.40f, 1f);
+            int degraded = 0;
+            foreach (var e in legend)
+            {
+                if (e.IsHeader) continue;
+                if (e.Color.IsEqualApprox(fallbackFill)) degraded++;
+            }
+
+            if (degraded > 0)
+                GD.PrintErr($"[Match][自检] 图例: {degraded}/{items} 条用的是**兜底灰** " +
+                            $"—— 材质表没读进来, 图例与 3D 配色不同源");
+            else
+                GD.Print($"[Match][自检] 图例: {items} 条 (+{headers} 个分类标题), " +
+                        $"配色全部来自数据表 (无兜底灰)");
         }
     }
 }
