@@ -712,10 +712,42 @@ namespace IronFlow.Audio
             var cfg = GameConfig.Current;
             var wt = cfg != null ? cfg.Weapons : null;
             var def = wt != null ? wt.Get(weaponId!) : null;
-            if (def == null) return "";
+            if (def == null)
+            {
+                // 【查不到 = 这把枪完全没声音, 必须留痕】
+                //
+                // 调用方拿到空串就 `return;` —— 于是枪照样开火、弹匣照样掉、
+                // 曳光弹照样飞, **只有声音是静默的**, 而且日志里一个字都没有。
+                // 玩家会觉得"这枪怎么没声", 而排查的人看不到任何线索。
+                // 典型成因: 数据表里武器 id 拼错, 或新加武器忘了配 sound_set。
+                //
+                // 只告警一次 (同一把枪每发都查, 不能刷屏)。
+                WarnMissingSoundSet(weaponId!);
+                return "";
+            }
 
             string s = def.SoundSet;
             return string.IsNullOrEmpty(s) ? "rifle_light" : s;
+        }
+
+        /// <summary>已经警告过的"缺 sound_set 的武器 id", 避免每发子弹刷一条日志。</summary>
+        private readonly HashSet<string> _warnedSoundSet = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// 自检探针用的哨兵武器 id (<c>MatchRunner</c> 发探针事件时用)。
+        /// 它们**本来就不在数据表里** —— 探针验的是"事件发得出去、有人接",
+        /// 不是"这把枪配了音效"。所以查不到时不该告警。
+        /// </summary>
+        private static readonly HashSet<string> ProbeWeaponIds =
+            new(StringComparer.Ordinal) { "probe" };
+
+        private void WarnMissingSoundSet(string weaponId)
+        {
+            if (ProbeWeaponIds.Contains(weaponId)) return;
+            if (!_warnedSoundSet.Add(weaponId)) return;
+            GD.PrintErr($"[Audio] 武器 '{weaponId}' 在数据表里查不到 —— " +
+                        $"**这把枪没有声音** (开火/曳光照常, 只是静默)。" +
+                        $"检查 weapons 数据表里有没有这个 id、以及它的 sound_set");
         }
 
         /// <summary>按距离算 3D 增益: 近处满响, 远处压到 0.35 保底。</summary>
