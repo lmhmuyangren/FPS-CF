@@ -26,7 +26,7 @@ var _checks := 0
 # 期望的断言总数。跑完若少于这个数, 说明中途崩了 —— 
 # 之前吃过这个亏: 脚本在第 4 项因属性不存在而崩, 后面全没跑, 
 # 但 _failures 仍是 0, 于是误报"全部通过"。
-const EXPECTED_CHECKS := 15
+const EXPECTED_CHECKS := 17
 
 func _ready() -> void:
 	# 延迟一帧: _ready 处于"父节点正在建子节点"阶段, add_child 会被拒绝
@@ -620,6 +620,85 @@ func RunTests(body: Node, ctrl: Node) -> void:
 		print("[Play]   可见 ", wasVisible, " -> 按住时 ", shown, " -> 松开后 ", hidden)
 		_check(shown, "按住 Tab 时计分板显示")
 		_check(not hidden, "松开 Tab 后计分板隐藏")
+
+	await RunFlinchTests(body, ctrl)
+
+
+# ---------------------------------------------------------------------------
+#  受击减速: 配置到底有没有生效
+# ---------------------------------------------------------------------------
+#
+#  【为什么单独测这一项 (§AZ)】
+#  hit_flinch_multiplier: 0.45 / hit_flinch_time: 0.28 两个配置读得到、
+#  算得出、ApplyHitFlinch 也调了 —— 但 Quake 式投影加速**只允许加**,
+#  所以"压低上限"天然无效, 掉速从来没发生过 (实测 100%, 不是 45%)。
+#
+#  这是"配了参数但没生效"的第二次 (§AY 的 deploy_time 是第一次)。
+#  两次的共同点: 链路上每一环看起来都对。
+#  唯一能抓住它的是**量物理量** —— 被击中时速度是多少 m/s。
+#
+#  所以这一项断言的是数字, 不是"有没有调用"。
+const FLINCH_HITS := 12
+const FLINCH_MIN_RATIO := 0.55
+
+func RunFlinchTests(body: Node, ctrl: Node) -> void:
+	print("[Play] --- 13. 受击减速: 配置是否真的生效 ---")
+
+	# 【W 必须一直按住, 不能测完基准就松】
+	#
+	# 第一版在拿到基准后 `_release(87)` —— 于是受击阶段玩家**没在跑**,
+	# 量到的是 0.0 m/s (0.0%), 断言"减速会到期恢复"必然失败。
+	# 那不是产品的问题, 是**测试自己没制造出前提**。
+	# 量一个"相对于基准"的量, 基准条件必须在整个测量期间保持一致。
+	_press(87)                                  # W —— 全程按住
+	for i in 60:
+		await get_tree().physics_frame
+	var free: float = _flatSpeed(ctrl)
+
+	if free < 1.0:
+		print("[Play]   !! 没跑起来 (速度 ", snappedf(free, 0.01), "), 本项跳过")
+		_release(87)
+		_checks += 1
+		return
+
+	# 连续施加受击 (W 仍按住)
+	for i in FLINCH_HITS:
+		ctrl.ApplyHitFlinch()
+		for f in 5:
+			await get_tree().physics_frame
+
+	var under: float = _flatSpeed(ctrl)
+	var ratio: float = under / free if free > 0.001 else 0.0
+	print("[Play]   自由 ", snappedf(free, 0.01), " m/s -> 被击中 ",
+	      FLINCH_HITS, " 次: ", snappedf(under, 0.01), " m/s (",
+	      snappedf(ratio * 100.0, 1.0), "%)")
+
+	# 判据: 必须**明显慢于**自由奔跑。
+	# 阈值取 0.55 而不是精确的 0.45 —— 削速度是逐帧进行的, 12 次之间
+	# 有间隙, 所以实际值会略高于 45%。要抓的是"完全没减速"这件事,
+	# 不是"减速系数精确等于配置值"。
+	_check(ratio < FLINCH_MIN_RATIO,
+	       "受击后速度明显下降 (比值 " + str(snappedf(ratio, 0.01)) + " < " +
+	       str(FLINCH_MIN_RATIO) + ") —— hit_flinch_multiplier 真的生效了")
+
+	# 等它恢复 (W 仍按住)
+	for i in 90:
+		await get_tree().physics_frame
+	var after: float = _flatSpeed(ctrl)
+	print("[Play]   等 1.5 秒后 (W 仍按住): ", snappedf(after, 0.01), " m/s")
+	_check(after > free * 0.9, "减速会到期恢复 (不会永久变慢)")
+	_release(87)
+
+
+# 读水平速度。
+#
+# 【为什么走 ctrl.CurrentSpeedMps 而不是 body.get("Velocity")】
+# UnitBody.Velocity 是 **C# 属性**, GDScript 的 obj.get() 读不到 ——
+# 返回 Nil, 然后 "Trying to assign Nil to Vector3" 崩掉。
+# PROJECT_MEMORY §8.7 / §8.31 已经踩过两次, 这是第三次。
+# PlayerController 上为此公开了 CurrentSpeedMps (只读浮点)。
+func _flatSpeed(ctrl: Node) -> float:
+	return float(ctrl.get("CurrentSpeedMps"))
 
 
 # keycode → 期望的槽号。'1'=49 '2'=50 'V'=86 'G'=71

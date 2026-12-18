@@ -436,8 +436,36 @@ namespace IronFlow.UI
         {
             // 雷达/大地图都是 Control (即 CanvasItem), 但引用以 Node 保存 ——
             // Visible 挂在 CanvasItem 上, 因此这里做安全转换。
-            if (_tacticalMapView is CanvasItem tm) tm.Visible = _mapExpanded;
-            if (_radarView is CanvasItem rv) rv.Visible = !_mapExpanded;
+            //
+            // 【必须调 Toggle/Open/Close, 不能只改 Visible (§BB)】
+            //
+            // 原来这里只写 `tm.Visible = _mapExpanded`。而 TacticalMapView 的
+            // 一切功能都挂在 `_open` 上:
+            //     _Process 第一行:  if (!_open) return;      ← 时钟/拖拽/输入全停
+            //     所有绘制入口也走 _open 分支
+            // 而 `Toggle()` 在全仓库**零调用方** (只有 MainMenu 的设置面板有个
+            // 同名方法, 是另一个类的)。
+            //
+            // 后果: 按 M 之后大地图**确实变可见了**, 但里面是空的一块 ——
+            // 计时不走、拖不动、快捷键全废。玩家看到的是"按 M 弹出一张白板"。
+            //
+            // 这是 §AQ 那个形态的第三次: setter/属性**有调用方**、
+            // 字段**有读点**, 两列都是绿的 —— 断的是第三列:
+            // "链头有没有人真的去调那个该调的方法"。
+            if (_mapExpanded)
+            {
+                if (_tacticalMapView is MapUI.TacticalMapView tmv) tmv.Open();
+                else if (_tacticalMapView is CanvasItem tm2) tm2.Visible = true;
+
+                if (_radarView is CanvasItem rv0) rv0.Visible = false;
+            }
+            else
+            {
+                if (_tacticalMapView is MapUI.TacticalMapView tmv2) tmv2.Close();
+                else if (_tacticalMapView is CanvasItem tm1) tm1.Visible = false;
+
+                if (_radarView is CanvasItem rv1) rv1.Visible = true;
+            }
         }
 
         // ==================================================================

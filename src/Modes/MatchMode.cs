@@ -193,6 +193,28 @@ namespace IronFlow.Modes
             u.Damaged += OnUnitDamagedEvent;
             u.Died += OnUnitDied;
 
+            // 【脱战计时必须真的有人喂 (§BD)】
+            //
+            // NoteDamage 是 _lastDamageAt 的**唯一写入口**, 而它全仓库零调用方。
+            // 后果: LastDamageAt 恒返回 -1, 而 ApplyRegen 里
+            //     if (last < 0f) last = -Cfg.Player.HealthRegenDelay;
+            // 于是 `SimTime - last` 恒 >= delay ⇒ **一受伤就开始回血**,
+            // 配置的 health_regen_delay: 6.0 完全失效。
+            // "脱战 6 秒后回血"变成"受伤立刻回血" —— 对枪变成打不死的橡皮泥。
+            //
+            // 为什么不在 OnUnitDamagedEvent 里调: 那个回调的签名里
+            // **没有受害者的 id** (只有 amount/headshot/fromPos/attackerId),
+            // 而它是注册时就绑定的同一个方法, 分不出是谁在受伤。
+            // 所以这里用闭包把 unitId 捕进去。
+            //
+            // 闭包必须**存下来**才能在 UnregisterUnit 里退订 ——
+            // 直接 `+= lambda` 会让那个委托永远挂在单位上 (泄漏 + 二次计数)。
+            int uid = u.UnitId;
+            Action<float, bool, Vector3, int> regenNote =
+                (amount, headshot, fromPos, attackerId) => NoteDamage(uid, amount);
+            u.Damaged += regenNote;
+            _regenNotes[u.UnitId] = regenNote;
+
             OnUnitRegistered(u);
         }
 
@@ -202,6 +224,14 @@ namespace IronFlow.Modes
             if (u == null) return;
             u.Damaged -= OnUnitDamagedEvent;
             u.Died -= OnUnitDied;
+
+            // 退订那个捕获了 unitId 的闭包 (见 RegisterUnit 里的说明)。
+            // 不退订的话它会一直挂在单位上 —— 单位复用时二次计数, 且是泄漏。
+            if (_regenNotes.TryGetValue(u.UnitId, out var note))
+            {
+                u.Damaged -= note;
+                _regenNotes.Remove(u.UnitId);
+            }
 
             _units.Remove(u);
             if (_byId.TryGetValue(u.UnitId, out var cur) && cur == u)
@@ -388,6 +418,12 @@ namespace IronFlow.Modes
         // ------------------------------------------------------------------
 
         private readonly Dictionary<int, float> _lastDamageAt = new();
+
+        /// <summary>
+        /// 每个单位的"脱战计时"闭包。存起来是为了能在 UnregisterUnit 里退订 ——
+        /// 匿名 lambda 直接 += 之后没法 -= (委托实例不同)。
+        /// </summary>
+        private readonly Dictionary<int, Action<float, bool, Vector3, int>> _regenNotes = new();
 
         /// <summary>
         /// 记录一次受伤时刻。由于 <c>UnitBody.Damaged</c> 不带 sender,

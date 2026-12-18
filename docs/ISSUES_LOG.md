@@ -4712,3 +4712,187 @@ if (flinch < 1f)
 
 - 45% / 0.28 秒这两个值现在**真的生效了**，但是否合适需要真机试。
   如果太狠，改 `data/config_global.yaml` 即可（不必改代码）。
+
+---
+
+## §BA 伤害结算管线从未被实例化 —— 爆头与护甲全部无效（2026-12-18）
+
+子智能体报告，**我自己写探针量了硬数字确认**。
+
+### 症状
+
+`DamagePipeline` 是全仓库唯一做**爆头倍率 / 背刺倍率 / 护甲吸收**的地方
+（`HeadshotMultOf` 就在它的 `Apply` 里）。而它**从来没有被实例化过**：
+全仓库零 `new DamagePipeline`、场景没挂、autoload 也没有。
+
+于是 5 个调用点（枪击 / 近战 / 投掷物 / C4 / 油桶）全部走 `else` 兜底：
+
+```csharp
+var pipeline = DamagePipeline.Current;
+if (pipeline != null) pipeline.Apply(in req, target);
+else target.ApplyDamage(hit.RawDamage, headshot, ...);   // ← 一直走这条
+```
+
+### 探针实测（接上之前）
+
+```
+DamagePipeline.Current = null
+躯干扣血 = 31.0, 爆头扣血 = 31.0, 比值 = 1.00   (weapons.yaml 配的是 3.4)
+挨两枪后护甲仍是 100.0 / 100.0
+```
+
+**爆头只是播报里多两个字 + 一声 ding，伤害完全一样；护甲一次都不掉，
+HUD 蓝条全程钉在 100。** 而 `docs/DESIGN.md` 写的
+"伤害结算（唯一入口）"根本不存在。
+
+### 修法
+
+`MatchRunner` 装配序列里加 `SetupDamagePipeline(session)`，
+**必须在 `SpawnUnits` 之前** —— 单位一造出来就可能被打（机器人之间也交火），
+晚一步就有几发伤害走了兜底路径。参数从 config 读，拿不到 config 时打 ERROR。
+
+### 修后实测
+
+```
+Match][伤害] 管线已接上: 护甲单次上限比例 0.5
+DamagePipeline.Current = 非 null
+躯干扣血 = 21.7, 爆头扣血 = 73.8, 比值 = 3.40   (与配置一致)
+护甲 100.0 -> 31.8
+```
+
+> **注意探针也差点测错**：第一版探针直接调 `UnitBody.ApplyDamage`，
+> 而那是**兜底路径**，绕过了管线。接上管线后比值仍是 1.00，
+> 看着像"没修好"。改成走 `DamagePipeline.Apply`（真实路径）才量到 3.40。
+>
+> **量"某个改动生效了吗"，必须走生产代码实际走的那条路。**
+> 走旁路测出来的数字，既证明不了修好，也证明不了没修好。
+
+---
+
+## §BB 按 M 弹出的大地图是一块白板（2026-12-18）
+
+子智能体报告，**我核实成立**。
+
+### 两列法漏了第三列
+
+上一轮 §AQ 立的规矩是审 setter 要看两列：
+`setter 有调用方?` + `它写的字段有读点?`。
+这条链上**两列都是绿的**：
+
+- `HudRoot` 确实调了 `tm.Visible = _mapExpanded`；
+- `TacticalMapView` 确实有 `Toggle()` / `Open()` / `Close()`。
+
+断的是**第三列：链头有没有人真的去调那个该调的方法**。
+`TacticalMapView.Toggle()` 全仓库**零调用方**，于是 `_open` 恒为 false，
+而 `_Process` 第一行就是 `if (!_open) return;` —— 时钟、拖拽、快捷键全停。
+
+玩家看到：**按 M 确实弹出一张图，但是空白的。**
+
+### 顺带查到的
+
+`project.godot` 里 `toggle_map` / `ping_marker` / `radar_rotate`
+三个 input action **全部零消费者**。
+> grep 一个 input 映射的**字符串**比 grep 函数名更便宜地找到这类断链。
+
+### 修法与实测
+
+`ApplyMapVisibility` 改成调 `Open()` / `Close()`，不再只改 `Visible`。
+
+```
+按 M 前: Visible=False IsOpen=False MapExpanded=False
+按 M 后: Visible=True  IsOpen=True  MapExpanded=True   ✓ 可见且已打开
+再按 M:  Visible=False IsOpen=False MapExpanded=False
+```
+
+> **审接线要数到三列**：有调用方 → 字段有读点 → **链头有人真的调它**。
+> 前两列都过而第三列断，是最隐蔽的形态 ——
+> 因为清单式自检只会查前两列，查完就判"已接线"。
+
+---
+
+## §BC HUD 顶部比分红蓝接反，蓝队恒显 0（2026-12-18）
+
+`MatchRunner.ScoreOf` 用 `(int)team` 当下标：
+
+```csharp
+int idx = (int)team;          // Red=1, Blue=2
+return state.Scores[idx];
+```
+
+而 `RuntimeState.Scores` 的约定是 **`[0]=红, [1]=蓝`**
+（`Demolition.cs:539` 的 `Scores[0]/Scores[1]`、`MatchMode.cs:112` 的归零都是这个约定）。
+
+于是：
+- 红队（1）读到 `Scores[1]` = **蓝队的分**；
+- 蓝队（2）读到 `Scores[2]` —— **越界**，走 `return 0` **恒为 0**。
+
+玩家感受：顶部比分红蓝接反，而且自己那半边**整局恒 0**。
+
+仓库里另两个读比分的地方（`MatchMode.ScoreOf`、`Scoreboard`）**都是对的**，
+只有 HUD 这条错 —— 所以一直没暴露。
+
+修法：显式 `switch` 映射，不用 `(int)team`。
+实测 `tdmwin` 现在报 `比分 0/15`（之前是一边恒 0）。
+
+> **枚举值当下标用，是"看起来最省事"的那类 bug。**
+> `(int)team` 能编译、能跑、不越界报警（越界被 `return 0` 吞掉了）。
+> 只要数组下标不是从 0 开始连续对应，就必须显式映射。
+
+---
+
+## §BD 脱战回血的 6 秒宽限期完全失效（2026-12-18）
+
+`NoteDamage` 是 `_lastDamageAt` 的**唯一写入口**，而它**全仓库零调用方**。
+
+后果链：
+```
+LastDamageAt 恒返回 -1
+→ if (last < 0f) last = -Cfg.Player.HealthRegenDelay;
+→ SimTime - last 恒 >= delay
+→ 一受伤就开始回血
+```
+
+`health_regen_delay: 6.0` 是**死字段**，"脱战 6 秒后回血"变成
+"受伤立刻回血" —— 对枪变成打不死的橡皮泥。
+
+### 为什么不能在现成的回调里修
+
+`OnUnitDamagedEvent` 的签名是
+`(float amount, bool headshot, Vector3 fromPos, int attackerId)` ——
+**没有受害者的 id**，而它是注册时绑定的同一个方法，分不出谁在受伤。
+
+修法：用闭包把 `unitId` 捕进去，并把闭包**存进字典**以便退订
+（匿名 lambda 直接 `+=` 之后没法 `-=`）。
+
+### 探针实测
+
+```
+扣血后 = 32.2
+受伤后 2 秒 = 14.4    (仍在掉 —— 机器人还在打, 没有立刻回满)
+受伤后 8 秒 = 100.0   (宽限期已过, 开始回血)
+```
+
+---
+
+## §BE 本轮汇总与遗留
+
+修了 4 处，全部**探针实测确认**：
+
+| 缺陷 | 修前 | 修后 |
+|---|---|---|
+| 爆头倍率 (§BA) | 比值 1.00 | **3.40** |
+| 护甲吸收 (§BA) | 恒 100/100 | **100 → 31.8** |
+| 大地图 (§BB) | 可见但空白 | **IsOpen=True** |
+| HUD 比分 (§BC) | 一边恒 0 | **0/15** |
+| 回血宽限期 (§BD) | 立刻回血 | **6 秒后** |
+
+**遗留（记录在案，本轮未修）**：
+
+- `MatchMode` 与 `MatchRunner` **两套复活系统并行**（各一个 3 秒计时器、
+  两个配置键）。Alive 守卫挡住了双重复活，但复活点会随帧序漂移、
+  改配置只改半局。
+- `AddScore` 无 MatchOver 闸门 —— 对局结束后比分还在涨。
+- `IntelSource.BombBeep` 零写入方 —— C4 蜂鸣波纹永远不出现。
+- 尸体叉 X 画在防透视闸门**之前** —— 隔墙知道"刚才这里打过"。
+- `WallHackProbe` 的兜底灰哨兵值 `(0.35,0.36,0.40)` 与
+  `SeedFallbackMaterials` 里任何一个都不匹配 —— 材质表挂了也报"无兜底灰"。

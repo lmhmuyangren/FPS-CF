@@ -183,6 +183,28 @@ namespace IronFlow.Game
             // 3. 模式规则
             SetupMode(session, req);
 
+            // 3b. 伤害结算管线 (**必须在建单位之前**)
+            //
+            // 【为什么这一步是必须的 (§BA)】
+            // DamagePipeline 是全仓库唯一做"爆头倍率 / 背刺倍率 / 护甲吸收"的地方
+            // (UnitBody.cs:91 的 HeadshotMultOf 就在它里面)。
+            // 而它**从来没有被实例化过** —— 全仓库零 `new DamagePipeline`,
+            // 场景里没挂, autoload 也没有。于是 5 个调用点全部走 `else` 兜底:
+            //     if (pipeline != null) pipeline.Apply(in req, target);
+            //     else target.ApplyDamage(hit.RawDamage, headshot, ...);   // ← 一直走这条
+            //
+            // 探针实测 (接上之前):
+            //     DamagePipeline.Current = null
+            //     躯干扣血 31.0, 爆头扣血 31.0, 比值 **1.00** (weapons.yaml 配的是 3.4)
+            //     挨两枪后护甲仍是 100/100  —— 护甲一次都不掉
+            //
+            // 也就是说: 爆头只是播报里多两个字 + 一声 ding, **伤害完全一样**;
+            // HUD 蓝条全程钉在 100。
+            //
+            // 必须在 SpawnUnits 之前: 单位一造出来就可能被打 (机器人之间也会交火),
+            // 晚一步就会有几发伤害走了兜底路径。
+            SetupDamagePipeline(session);
+
             // 4. 单位 (本地玩家 + 机器人)
             SpawnUnits(session, req);
 
@@ -986,6 +1008,37 @@ namespace IronFlow.Game
             var geo = World.MapBuilder.Build(Map, mats);
             geo.Name = "MapGeometry";
             WorldRoot.AddChild(geo);
+        }
+
+        /// <summary>
+        /// 建伤害结算管线。
+        ///
+        /// <para><b>它是爆头倍率 / 背刺倍率 / 护甲吸收的唯一实现</b>
+        /// (见 §BA)。之前全仓库零实例化, 那些配置全都没生效。</para>
+        ///
+        /// <para>参数从 config 读, 不写死 —— 与其余系统一致 (所有参数配置驱动)。</para>
+        /// </summary>
+        private void SetupDamagePipeline(GameSession session)
+        {
+            // 已经有了就不重建 (切图重开会走这里)
+            if (Combat.DamagePipeline.Current != null) return;
+
+            var pipe = new Combat.DamagePipeline { Name = "DamagePipeline" };
+            AddChild(pipe);      // _EnterTree 里会把 Current 指向自己
+
+            var cfg = session.Config;
+            if (cfg != null)
+            {
+                pipe.ArmorCapPerHit = cfg.Player.ArmorCapPerHit;
+                GD.Print($"[Match][伤害] 管线已接上: 护甲单次上限比例 {pipe.ArmorCapPerHit} " +
+                         $"(此前 Current=null, 爆头倍率与护甲吸收全部未生效)");
+            }
+            else
+            {
+                // 拿不到 config = 用 [Export] 默认值。这是降级, 必须留痕 (§AL3)。
+                GD.PrintErr("[Match][伤害] 管线已接上, 但拿不到 GameConfig —— " +
+                            "护甲参数用的是代码默认值");
+            }
         }
 
         private void SetupMode(GameSession session, MatchRequest req)
@@ -2115,9 +2168,31 @@ namespace IronFlow.Game
         }
 
         /// <summary>按 Team 枚举值取下标读比分 (Scores 是 int[2], Red=1 / Blue=2)。</summary>
+        /// <summary>
+        /// 取某队的比分。
+        ///
+        /// <para><b>下标必须显式映射, 不能用 (int)team</b> (§BC)。</para>
+        /// <para><c>RuntimeState.Scores</c> 的约定是 <c>[0]=红, [1]=蓝</c>
+        /// (见 <c>Demolition.cs:539</c> 的 <c>Scores[0]/Scores[1]</c> 与
+        /// <c>MatchMode.cs:112</c> 的归零), 而 <c>Team</c> 枚举是
+        /// <c>None=0, Red=1, Blue=2</c>。</para>
+        ///
+        /// <para>原来写的是 <c>int idx = (int)team</c>, 于是:
+        /// 红队 (1) 读到 <c>Scores[1]</c> = **蓝队的分**;
+        /// 蓝队 (2) 读到 <c>Scores[2]</c> —— 越界, 走 <c>return 0</c> 恒为 0。</para>
+        ///
+        /// <para>玩家感受: 顶部比分**红蓝接反**, 而且自己那半边整局恒 0。
+        /// 仓库里另两个读比分的地方 (MatchMode.ScoreOf / Scoreboard) 都是对的,
+        /// 只有 HUD 这条错 —— 所以一直没暴露。</para>
+        /// </summary>
         private static int ScoreOf(RuntimeState state, Team team)
         {
-            int idx = (int)team;
+            int idx = team switch
+            {
+                Team.Red => 0,
+                Team.Blue => 1,
+                _ => -1,
+            };
             if (idx < 0 || idx >= state.Scores.Length) return 0;
             return state.Scores[idx];
         }

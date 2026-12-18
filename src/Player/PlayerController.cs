@@ -157,6 +157,17 @@ namespace IronFlow.Player
 
         public float SpreadDeg => Current != null ? Current.CurrentSpreadDeg : 0f;
 
+        /// <summary>
+        /// 当前水平速度 (m/s, 忽略垂直分量)。
+        ///
+        /// <para><b>为什么要公开这一个数</b>: 测试要量"受击后跑多慢"、
+        /// "起跳后掉不掉速"这类**物理量**。而 <c>UnitBody.Velocity</c> 是 C# 属性,
+        /// GDScript 的 <c>obj.get("Velocity")</c> 读不到 (返回 Nil,
+        /// PROJECT_MEMORY §8.7 / §8.31 踩过两次)。
+        /// 公开这个只读浮点属性, GDScript 侧就能直接读。</para>
+        /// </summary>
+        public float CurrentSpeedMps => _currentSpeed;
+
         /// <summary>是否正在下包/拆包 (HUD 进度环用)。</summary>
         public bool PerformingObjective { get; private set; }
         public ObjectiveKind ObjectiveKind { get; private set; } = ObjectiveKind.None;
