@@ -4530,3 +4530,96 @@ if (projected < flat.Length() * AirControl)      // 已经在往那边跑了就�
 
 定位完都删掉了，但**事件计数字段留下了**（`ReceivedEvents`/`AcceptedEvents`），
 下次再遇到"订阅到底成没成"直接用。
+
+---
+
+## §AY 切枪没有前后摇 —— deploy_time 配了但从没被用（2026-12-18）
+
+审计报了"切枪后 0.30~0.80 秒按 R 会被静默吃掉"。
+探针一查，根因比报告说的更严重：**那个窗口根本不存在**。
+
+### `SwitchTo` 从来没让武器进 Deploying
+
+```csharp
+private void SwitchTo(int slot)
+{
+    if (slot == ActiveSlot) return;
+    var w = SlotFor(slot);
+    if (w == null) return;
+    Current?.CancelReload();
+    ActiveSlot = slot;                       // ← 只改了槽号
+    if (w.Def != null && w.Def.IsGun) _lastGun = w;
+}
+```
+
+而 `Current` 是 `SlotFor(ActiveSlot)` 的**纯查表**。所以：
+
+- 武器状态**从来没进过** `WeaponState.Deploying`；
+- `deploy_time`（各枪 0.30~0.80 秒）**在切枪路径上完全没被用**；
+- `IsDeploying` 恒为 `false`（探针实测：切枪全程 false）；
+- HUD 自然拿不到"正在切枪"的信号。
+
+**后果**：切枪没有代价。玩家可以无脑在步枪/刀之间来回切，
+而 `data/weapons.yaml` 里明明配了 `deploy_time` —— 意图是有的，只是没接线。
+
+### 修法与一个差点踩中的漏洞
+
+```csharp
+if (w.Def != null) w.Load(w.Def, false);
+```
+
+`Load` 的注释就写着"切枪时调用"，里面已经包含进 Deploying 与弹药处理。
+
+**但第二个参数必须传 `false`**：
+
+```csharp
+public void Load(WeaponDef def, bool fullAmmo = true)
+...
+if (fullAmmo) { MagAmmo = def.Mag; ReserveAmmo = def.Reserve; }   // 装满!
+```
+
+默认值是 `true` = **装满弹匣**。切枪路径传错（或漏传走默认值）
+等于"每切一次枪就补满弹匣" —— **无限弹药漏洞**，
+而且玩家根本察觉不到自己占了便宜，测试也测不出来。
+
+`false` 走 `Math.Min(MagAmmo, def.Mag)` —— 保留当前弹药，只在超容量时截断。
+
+### 探针实测
+
+```
+切枪前 ActiveSlot = 1 弹匣 = 23/30
+打了几发后弹匣   = 22/30
+切到副武器       = 13/13 备弹 52          (手枪自己的满弹匣, 不是补弹)
+★ 切回主武器后弹匣 = 22/30                 (没变回 30 —— 没有补弹漏洞)
+切枪过程中见过 IsDeploying=true : True
+HUD 侧 _deploying 也变真过     : True
+```
+
+### 顺带修的手感反馈
+
+`WeaponInstance.IsDeploying` 早就有了，但 `src/UI/` 里**零读取** ——
+这状态从来没被显示过。现在切出期间准星收窄变暗（`HudRoot.SetDeploying`），
+让"现在打不了"这件事看得见。
+
+### 教训
+
+> **"配了参数"不等于"参数生效"。**
+> `deploy_time` 在数据表里、在 `WeaponDef` 里、在 `Load` 里都读得到，
+> 唯独**切枪这条路径没调 `Load`** —— 于是整条链路看起来齐全，
+> 实际那个窗口从未存在。
+>
+> 判据要看"状态有没有真的变过"，不是看"字段有没有被读"。
+> 探针量的是"切枪全程 `IsDeploying` 有没有出现过 true"，
+> 一眼就看出窗口不存在 —— 读代码读不出这个。
+
+> **给已有方法加调用时，先读它的全部参数默认值。**
+> `Load(def)` 少写一个参数就是无限弹药。
+> 这类"默认值恰好是危险的那个"的情况，
+> 编译器不会警告，测试也不一定会发现 —— 只有显式写出来才躲得开。
+
+### 未做（真机确认）
+
+- 切枪前后摇加上之后，**手感是否合适**只能真机试。
+  `deploy_time` 现在真的生效了，0.80 秒对于冲锋枪可能偏长。
+- `VerboseWeaponInput` 仍然全仓库零写入者（审计报的 P9 后半），
+  本轮没动 —— 它只影响排查便利性，不影响玩家。

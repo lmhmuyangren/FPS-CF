@@ -297,6 +297,28 @@ namespace IronFlow.UI
             QueueRedraw();
         }
 
+        /// <summary>
+        /// 设置"武器正在切出" (deploy_time 期间)。
+        ///
+        /// <para><b>为什么要单独一个状态</b>: 切枪后有 0.30~0.80 秒 (各枪不同)
+        /// 武器不能开火, 这期间按 R / 左键都会被状态机**静默拒绝**。
+        /// 玩家不知道是自己按错了还是游戏没收到 —— 竞技射击里这是硬伤。</para>
+        ///
+        /// <para><c>WeaponInstance.IsDeploying</c> 早就有了, 但 <c>src/UI/</c>
+        /// 里**零读取** —— 也就是说这个状态从来没被显示过。</para>
+        ///
+        /// <para>表现: 切出期间准星变暗收窄, 让"现在打不了"这件事**看得见**
+        /// (与换弹时弹药显示"--"是同一类信号)。</para>
+        /// </summary>
+        public void SetDeploying(bool deploying)
+        {
+            if (deploying == _deploying) return;
+            _deploying = deploying;
+            QueueRedraw();
+        }
+
+        private bool _deploying;
+
         /// <summary>设置生命与生命上限。</summary>
         public void SetHealth(float health, float maxHealth)
         {
@@ -427,12 +449,22 @@ namespace IronFlow.UI
             // 死亡时不画准星 —— 此时准星没有意义, 反而干扰观战/等待
             if (_respawnCountdown >= 0f) return;
 
+            // 【切出期间准星收窄变暗】
+            //
+            // 切枪后 0.30~0.80 秒武器不能开火, 而这段时间原本**没有任何视觉反馈**
+            // (WeaponInstance.IsDeploying 在 src/UI 里零读取)。
+            // 玩家不知道"现在打不了"是因为还在切枪还是自己按错了。
+            //
+            // 做法: 收窄 + 变暗, 而不是隐藏 —— 隐藏会让人以为准星丢了。
+            float gapMul = _deploying ? 0.45f : 1f;
+            float alphaMul = _deploying ? 0.45f : 1f;
+
             // 散布 -> 像素偏移。系数 9 是"每度散布张开多少像素"的经验值:
             // 静止时散布约 0.5 度 -> 偏移 4.5px (紧凑); 扫射时 4 度 -> 36px (明显炸开)。
-            float gap = 4f + _spreadDeg * 9f;
+            float gap = (4f + _spreadDeg * 9f) * gapMul;
             float len = 7f;
             float thick = 2f;
-            Color col = HudTokens.CrosshairColor;
+            Color col = HudTokens.CrosshairColor * new Color(1f, 1f, 1f, alphaMul);
 
             // 四臂 (上/下/左/右)
             DrawRectThick(c + new Vector2(-thick * 0.5f, -gap - len), new Vector2(thick, len), col);
@@ -441,7 +473,7 @@ namespace IronFlow.UI
             DrawRectThick(c + new Vector2(gap, -thick * 0.5f), new Vector2(len, thick), col);
 
             // 中心点: 散布小的时候给一个精确点, 大了就淡出 (避免和四臂糊在一起)
-            float dotAlpha = Math.Clamp(1f - _spreadDeg / 4f, 0f, 1f) * 0.9f;
+            float dotAlpha = Math.Clamp(1f - _spreadDeg / 4f, 0f, 1f) * 0.9f * alphaMul;
             if (dotAlpha > 0.02f)
                 DrawCircleCentered(c, 1.4f, new Color(col, dotAlpha));
         }

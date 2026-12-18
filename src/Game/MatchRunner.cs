@@ -1915,6 +1915,9 @@ namespace IronFlow.Game
             // ---- 弹药 / 换弹 / 准星散布 ----
             _hud.SetAmmo(ctrl.MagAmmo, ctrl.ReserveAmmo);
             _hud.SetReloading(ctrl.IsReloading);
+            // 切出期间给视觉反馈 —— 否则那 0.30~0.80 秒里玩家按什么都没反应,
+            // 而界面上一片正常 (见 HudRoot.SetDeploying 的说明)。
+            _hud.SetDeploying(ctrl.IsDeploying);
             _hud.SetSpread(ctrl.SpreadDeg);
             _hud.SetActiveSlot(ctrl.ActiveSlot);
 

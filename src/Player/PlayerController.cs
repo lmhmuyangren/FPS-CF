@@ -145,6 +145,16 @@ namespace IronFlow.Player
         /// </summary>
         public int MagSize => AmmoApplicable ? (Current != null ? Current.MagSize : 0) : -1;
         public bool IsReloading => Current != null && Current.IsReloading;
+
+        /// <summary>
+        /// 武器是否正在"切出" (deploy_time 期间, 各枪 0.30~0.80 秒不等)。
+        ///
+        /// <para>这段时间武器**不能开火**, 按 R / 左键都会被状态机静默拒绝。
+        /// HUD 拿它收窄准星作为反馈 —— 否则那半秒里界面上一片正常,
+        /// 玩家不知道是"还在切枪"还是"自己按错了"。</para>
+        /// </summary>
+        public bool IsDeploying => Current != null && Current.IsDeploying;
+
         public float SpreadDeg => Current != null ? Current.CurrentSpreadDeg : 0f;
 
         /// <summary>是否正在下包/拆包 (HUD 进度环用)。</summary>
@@ -953,6 +963,30 @@ namespace IronFlow.Player
             Current?.CancelReload();
             ActiveSlot = slot;
             if (w.Def != null && w.Def.IsGun) _lastGun = w;
+
+            // 【切枪必须走 Deploying 状态, 否则"切枪有前后摇"这件事不存在】
+            //
+            // 原来这里只改了 ActiveSlot —— 而 `Current` 是 `SlotFor(ActiveSlot)`
+            // 的纯查表, 所以切枪是**瞬间完成**的:
+            //   · 武器状态从来没进过 Deploying ⇒ IsDeploying 恒为 false;
+            //   · deploy_time (各枪 0.30~0.80 秒) 这个参数**在切枪路径上完全没被用**;
+            //   · HUD 拿不到"正在切枪"的信号 (实测探针: 切枪全程 IsDeploying=false)。
+            //
+            // 竞技射击里这是硬伤: 切枪没有代价, 玩家可以无脑在步枪/刀之间来回切。
+            // 而数据表明明配了 deploy_time —— 意图是有的, 只是没接线。
+            //
+            // 用 Load(def) 而不是自己设状态: Load 就是为"切枪"设计的
+            // (它的注释写着"切枪时调用"), 里面已经包含了进 Deploying 与弹药处理。
+            // 用 Load(def, fullAmmo: false) —— **不能**用默认参数。
+            //
+            // Load 的第二个参数默认 true, 而 true 的语义是
+            // `MagAmmo = def.Mag; ReserveAmmo = def.Reserve;` (**装满**)。
+            // 切枪路径上传 true 等于"每切一次枪就补满弹匣" ——
+            // 那是个无限弹药的漏洞, 而且玩家根本察觉不到自己占了便宜。
+            //
+            // false 走的是 `Math.Min(MagAmmo, def.Mag)` —— 保留当前弹药,
+            // 只在超过容量时截断。这才是"把枪收回背上再拿出来"的语义。
+            if (w.Def != null) w.Load(w.Def, false);
         }
 
         private void SwitchToLastGun()
