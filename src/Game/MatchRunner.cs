@@ -194,6 +194,7 @@ namespace IronFlow.Game
 
             // 机器人是否真的在动: 0.6 秒太短 (刚出生可能还没起步), 3 秒更能说明问题
             GetTree().CreateTimer(3.0).Timeout += () => CompareBotMovement();
+
         }
 
         /// <summary>
@@ -402,6 +403,7 @@ namespace IronFlow.Game
             // 只在爆破模式下加这一条。团队竞技没有 C4, 不该报。
             if (ModeNode is Modes.Demolition)
                 results.Add(ProbeBombState());
+
 
             GD.Print($"[Match][自检] 事件链路: {string.Join(" / ", results)}");
         }

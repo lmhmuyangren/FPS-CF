@@ -229,8 +229,9 @@
 - [x] **选图被静默丢掉**（`session.Map ?? LoadMap(req.MapId)` 短路）—— 见 §8.4 / §V1
 - [x] **第二张图 (saltworks_arcade) 实测装配通过** —— 地面 7 / 墙体 30 (坡道 4) / 掩体 8
 - [x] **爆破模式 (demolition) 实测装配通过** —— 见 §V3
-- [ ] **爆破模式的规则逐项验证**（包点、安包/拆包、回合胜负）——
-      装配通过 ≠ 规则对，这是下一步
+- [ ] **爆破模式机器人不会下包**（`BotRole.Attacker` 分配了但无行为分支）——
+      见 §8.14 / §AA。**高优先级待办**，是完整功能模块，不是补一行
+- [x] 爆破模式阶段机 / C4 发放 / 包点选择 / 回合计数 —— 已实测正常
 - [x] 接线: PlayerController / BotBrain / 雷达 / 大地图 / 标点仓库 / HUD 全套
 - [x] 事件发布: WeaponFired / Hit / Gunshot / Footstep / Kill
 - [x] 蹲下 bug（只有胶囊变形，IsCrouching 闭环断裂）
@@ -647,6 +648,39 @@ if (!alive)        { _reloadQueued = false; _slotQueued.Clear(); }
 > 那正是编译器和静态检查都管不到的盲区。
 
 新增测试：`tests/SmokeTest/netmode.gd`（勾选网络同步跑一局，验回环握手）。
+
+---
+
+---
+
+### 8.14 【待办·高优先级】爆破模式机器人不会下包（第十五轮，见 ISSUES_LOG §AA）
+
+实测 40 秒（time_scale=6）：
+
+```
+[Match][诊断] 爆破采样: 阶段=Live 剩余=102.1s 包点=A 已下包=False 持包=1
+   ... (一直到剩余 32.0s, 全程 已下包=False)
+```
+
+**根因**：`BotRole.Attacker` 被 `AssignRole()` 正确分配了，
+但全文件搜 `Attacker` **只有 3 处** —— 枚举定义、`[Export]` 默认值、赋值语句。
+**没有任何 `if (Role == BotRole.Attacker)` 的行为分支。**
+
+`Role` 实际只用在：
+- `BuildPatrolRoute()` 的 `switch` —— 只有 `Defender` / `PushMid` 两个 case，
+  `Attacker` 走 default
+- 一处 `if (Role == BotRole.Defender && InOwnSite(body))`
+
+**"进攻方推包点"只写在枚举注释里，代码里没有。**
+防守方"去拆包"同样缺失（`TickBotAutoDefuse` 上方的注释自己承认了）。
+
+**本轮没有实现**，因为那是一个完整功能模块（推点路线 + 到点判断 +
+被干扰放弃 + 防守方拆包），硬塞进一轮会让改动无法验证 ——
+本项目已经吃过"改了没验证"的亏（§U1、§Z1）。**如实记为待办。**
+
+> **"装配通过"离"能玩"还差一整层。**
+> 爆破模式的装配、阶段机、C4 发放全对了，但机器人不会玩 ——
+> 只有真跑一局看日志才知道。
 
 ---
 
