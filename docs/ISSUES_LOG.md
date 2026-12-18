@@ -2268,3 +2268,110 @@ if (!alive)        { _reloadQueued = false; _slotQueued.Clear(); }
 
 要彻底消除，方向是**给断言加重试**（同一条断言最多试 3 次），
 而不是继续调时序。这属于测试框架改进，留给下一轮。
+
+---
+
+## Z. 【第十四轮】暂停闸门从未接上 —— 玩家暂停后仍能移动/开火/切枪
+
+### Z1. 症状：日志里从来没出现过那行成功提示
+
+`MatchRunner.TryAttachController` 负责把 `PlayerController` 接到
+`InputCapture` 的暂停闸门上。它成功时会打印：
+
+```
+[Match] 已把 PlayerController 接到暂停闸门
+```
+
+**这行日志在所有的运行里一次都没有出现过。**
+
+### Z2. 后果：暂停是个半成品
+
+`InputCapture.RequestPause` 里那句 `if (Controller != null) Controller.InputEnabled = false;`
+因为 `Controller == null` 而**永远不执行**。
+
+于是暂停只做了三件事：释放鼠标、冻结世界节点、弹菜单 ——
+**玩家的移动/开火/切枪输入完全没被阻断**。
+玩家在暂停菜单还开着的时候，角色照样能走、枪照样能开。
+
+`InputCapture` 自己的注释里就写着这个风险：
+`"[Input] 警告: 未接线 PlayerController, 暂停将不阻断玩家移动/开火"` ——
+但那条警告要等 `AttachController` **被调用**才会打，
+而它从来没被调用过，所以警告也没出现。**静默失效的双重保险。**
+
+### Z3. 根因：`GetTree().Root.GetChildren(true)` 没有真正递归
+
+```csharp
+foreach (Node n in root.GetChildren(true))
+    if (n is Player.PlayerController pc) { cap.AttachController(pc); return; }
+```
+
+加诊断打印实测：
+
+```
+[Match][诊断] 第 1 次扫描: 共 3 个节点
+[Match][诊断]   is PlayerController 的有 0 个
+[Match][诊断]   units 组 14 个
+[Match][诊断]   units[0]=unit_1 子节点 7 个:
+      - PlayerController (Node) 是PlayerController=True     ← 就在这里
+```
+
+**`Root.GetChildren(true)` 只返回 3 个节点**，递归没有下探到单位那一层，
+所以扫描每 0.5 秒白跑一次，`HasController` 永远是 `false`。
+
+而 `PlayerController` 明明就在 `units[0]` 的子节点里，用 `is` 判定完全正确。
+
+### Z4. 修法：走自己维护的权威列表，不做全树递归
+
+```csharp
+foreach (Node u in GetTree().GetNodesInGroup("units"))
+    foreach (Node c in u.GetChildren())
+        if (c is Player.PlayerController pc) { cap.AttachController(pc); return; }
+```
+
+`units` 组是 `MatchRunner.CreateUnit` 自己维护的，比全树递归可靠且便宜。
+
+修复后：
+```
+[Match] 已把 PlayerController 接到暂停闸门 (单位 unit_1, InputEnabled=True)
+```
+
+### Z5. 新增验证：`tests/SmokeTest/pausegate.gd`
+
+不只验"接上了"，还验**暂停真的阻断、恢复真的放开**：
+
+```
+[PauseGate] 等待闸门接上耗时 688ms
+[PauseGate] InputCapture.HasController=true
+[PauseGate] ✓ 闸门已接上
+[PauseGate] 暂停后 IsPaused=true InputEnabled=false
+[PauseGate] ✓ 暂停正确阻断输入
+[PauseGate] 恢复后 InputEnabled=true
+[PauseGate] ✓ 恢复正确放开输入
+```
+
+**踩到的测试坑**：`TryAttachController` 是 **0.5 秒一次的退避重试**，
+刚切进场景时 `HasController` 还是 false。第一版测试直接断言，
+报出"闸门没接上"的**假失败**。改成轮询等待（最多 4 秒）后通过。
+
+> **凡是依赖"退避重试"接线的东西，测试必须先等它接上再断言。**
+
+### Z6. 方法论
+
+> **"成功路径的日志一次都没出现" 是最强的 bug 信号。**
+> 本轮所有日志里都找不到那行成功提示 —— 如果早点搜一下，
+> 这个 bug 不用绕这么远。
+>
+> 配套教训：**每个"接线成功"都要有一行日志，并且要确认它真的出现过。**
+> `ProbeXxx` 自检探针是同一思路的制度化版本。
+
+### 本轮全套验证
+
+```
+smoke     冒烟全部通过
+play      14 项断言 (重试后抖动大幅下降)
+map2      第二张图装配通过
+mode2     第二模式装配通过
+bomb      爆破阶段推进通过
+pausegate 暂停闸门验证通过  ← 新增
+dotnet build 0 错误
+```

@@ -767,20 +767,36 @@ namespace IronFlow.Game
             var cap = Input;
             if (cap == null || cap.HasController) return;
 
-            var root = GetTree()?.Root;
-            if (root == null) return;
+            var tree = GetTree();
+            if (tree == null) return;
 
-            // Godot 4 的 Node.GetChildren(bool recursive) 是**位置参数**, 没有命名参数
-            // —— 写成 GetChildren(recursive: true) 会 CS1739 "没有名为 recursive 的参数"。
-            foreach (Node n in root.GetChildren(true))
+            // 【不要靠 GetTree().Root.GetChildren(true) 找控制器】
+            //
+            // 实测诊断: 那个调用**只返回 3 个节点**, PlayerController 一个都没匹配到 ——
+            // 递归标志没有真正下探到单位那一层。于是 HasController 永远是 false,
+            // 扫描每 0.5 秒白跑一次, **暂停闸门从未接上**:
+            //
+            //   日志里从来没有 "[Match] 已把 PlayerController 接到暂停闸门"
+            //
+            // 后果: 暂停只停 HUD 与相机, **玩家还能移动/开火/切枪**。
+            // InputCapture 那段注释写的"暂停将不阻断玩家移动/开火"警告
+            // 其实一直在发生, 只是没人看见 —— 因为警告要等 AttachController
+            // 被调用才会打, 而它从来没被调用过。
+            //
+            // 正确路径: PlayerController 是 UnitBody 的子节点, 而单位都在 "units" 组里。
+            // 组是 MatchRunner 自己维护的权威列表, 直接遍历它, 不做全树递归。
+            foreach (Node u in GetTree().GetNodesInGroup("units"))
             {
-                if (n is Player.PlayerController pc)
+                foreach (Node c in u.GetChildren())
                 {
+                    if (c is not Player.PlayerController pc) continue;
                     cap.AttachController(pc);
-                    GD.Print($"[Match] 已把 {pc.Name} 接到暂停闸门");
+                    GD.Print($"[Match] 已把 {pc.Name} 接到暂停闸门 " +
+                             $"(单位 {u.Name}, InputEnabled={pc.InputEnabled})");
                     return;
                 }
             }
+
         }
 
         /// <summary>
