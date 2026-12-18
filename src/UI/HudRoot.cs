@@ -192,6 +192,89 @@ namespace IronFlow.UI
             DrawBombStatus();
             DrawHints();
             DrawRespawnOverlay();
+            DrawMatchResult(c);
+        }
+
+        /// <summary>
+        /// 显示结算横幅 (§BH)。由装配层在 <c>MatchEndEvent</c> 到达时调。
+        ///
+        /// <para>之前这个事件零订阅方, 玩家看到的是"打着打着突然重载回主菜单"。
+        /// 现在至少知道**谁赢了、为什么结束、比分多少**。</para>
+        /// </summary>
+        /// <param name="winner">胜方队伍。</param>
+        /// <param name="reason">结束原因 (分数到 / 时间到 / 对方全灭 …)。</param>
+        /// <param name="red">红队比分。</param>
+        /// <param name="blue">蓝队比分。</param>
+        /// <param name="localTeam">本地玩家所在队, 用来决定横幅配色与文案。</param>
+        public void ShowMatchResult(Team winner, string reason, int red, int blue, Team localTeam)
+        {
+            _matchEnded = true;
+            _resultReason = reason ?? "";
+            _resultRedScore = red;
+            _resultBlueScore = blue;
+
+            bool draw = winner == Team.None;
+            bool win = !draw && winner == localTeam;
+
+            _resultHeadline = draw ? "平局" : (win ? "胜利" : "失败");
+            _resultColor = draw ? HudTokens.Text
+                          : (win ? HudTokens.HealthColor : HudTokens.HealthCritical);
+
+            GD.Print($"[HUD] 结算横幅已显示: {_resultHeadline} " +
+                     $"({red} : {blue}) —— {_resultReason}");
+            QueueRedraw();
+        }
+
+        private bool _matchEnded;
+        private string _resultHeadline = "";
+        private string _resultReason = "";
+        private int _resultRedScore;
+        private int _resultBlueScore;
+        private Color _resultColor = HudTokens.Text;
+
+        /// <summary>
+        /// 显示结算横幅: 谁赢了 / 为什么结束 / 比分。
+        ///
+        /// <para><b>为什么必须有这一条 (§BH)</b>:</para>
+        /// <para><c>MatchEndEvent</c> 早就定义好了 (Winner / Reason / RedScore /
+        /// BlueScore 四个字段都填对了), 而 <c>EventBus.MatchEnd</c>
+        /// <b>零订阅方</b>。装配层收到 <c>OnMatchEnd</c> 之后只做两件事:
+        /// 打一行 <c>GD.Print</c>、4 秒后 <c>ReloadCurrentScene()</c>。</para>
+        ///
+        /// <para>于是玩家的体验是: <b>打着打着画面突然重载回主菜单</b> ——
+        /// 不知道谁赢了、不知道为什么结束、比分多少。
+        /// 这是"整局体验的最后 4 秒什么都没有"。</para>
+        ///
+        /// <para>数据源用 <c>MatchEndEvent</c> 而不是另开一套: 那个结构体
+        /// 字段是对的, 只是没人接。接上它比再造一个更省。</para>
+        /// </summary>
+        private void DrawMatchResult(Vector2 c)
+        {
+            if (!_matchEnded) return;
+
+            // 半透明遮罩: 让结算压在战场之上, 但仍能看见后面的画面
+            DrawRect(new Rect2(Vector2.Zero, Size), new Color(0f, 0f, 0f, 0.55f));
+
+            float y = c.Y - 60f;
+
+            string headline = _resultHeadline;
+            Vector2 hs = HudTokens.Measure(this, headline, HudTokens.FontLarge);
+            HudTokens.TextOutlined(this, headline,
+                new Vector2(c.X - hs.X * 0.5f, y), _resultColor, HudTokens.FontLarge, 3);
+
+            // 比分
+            string score = _resultRedScore + "  :  " + _resultBlueScore;
+            Vector2 ss = HudTokens.Measure(this, score, HudTokens.FontLarge);
+            HudTokens.TextOutlined(this, score,
+                new Vector2(c.X - ss.X * 0.5f, y + 52f), HudTokens.Text, HudTokens.FontLarge, 3);
+
+            // 结束原因
+            if (!string.IsNullOrEmpty(_resultReason))
+            {
+                Vector2 rs = HudTokens.Measure(this, _resultReason, HudTokens.FontBody);
+                HudTokens.TextOutlined(this, _resultReason,
+                    new Vector2(c.X - rs.X * 0.5f, y + 108f), HudTokens.TextDim, HudTokens.FontBody, 2);
+            }
         }
 
         private static string ModeLabel(IronFlow.Game.GameConfig cfg)

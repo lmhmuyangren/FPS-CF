@@ -5013,3 +5013,72 @@ Action<float, bool, Vector3, int> damageNote =
   这是 §BB"第三列断裂"的同一形态；任何"结算界面"验收项目前**无界面可验**。
 - `BotBrain` 整个文件**零 intel 写入**；`UnitBody.Respawn` 写了 6 个 intel 字段
   却漏了 `DiedAt / CarriesBomb / Reloading`。目前被兜底闸掩盖。
+
+---
+
+## §BH 对局结束玩家什么都不知道 —— 4 秒后直接重载回主菜单（2026-12-18）
+
+`MatchEndEvent` 早就定义好了，四个字段（Winner / Reason / RedScore / BlueScore）
+**都填对了**，而 `EventBus.MatchEnd` **零订阅方**。
+
+装配层收到 `OnMatchEnd` 之后只做两件事：
+
+```csharp
+mode.OnMatchEnd += outcome =>
+{
+    GD.Print($"[Match] 对局结束: {outcome}");
+    GetTree().CreateTimer(4.0).Timeout += () => GetTree().ReloadCurrentScene();
+};
+```
+
+**玩家体验**：打着打着画面**突然重载回主菜单** ——
+不知道谁赢了、不知道为什么结束、比分多少。
+这是"整局体验的最后 4 秒什么都没有"。
+
+### 修法
+
+1. `HudRoot` 加 `ShowMatchResult(...)` + `DrawMatchResult`：
+   遮罩 + 大字（胜利/失败/平局）+ 比分 + 原因。
+2. `MatchRunner` 在 HUD 接好时订阅 `session.Bus.MatchEnd`。
+
+数据源用**现成的** `MatchEndEvent`，不另开一套 —— 那个结构体是对的，只是没人接。
+
+### 顺带修：结束原因漏出英文枚举名
+
+```csharp
+Reason = reason.ToString(),      // → "TimeUp" / "ScoreLimit"
+```
+
+而 `MatchOutcome.DescribeReason()` 早就有中文文案
+（"时间耗尽" / "比分达上限" / "全歼对手" …），只是这里没用它。
+
+结算横幅是玩家**唯一**能看到结束原因的地方，不能漏英文标识符。
+改成 `outcome.DescribeReason()`。
+
+### 探针 + 真实对局双向实测
+
+**探针**（直接发事件，验订阅链）：
+```
+[MEProbe] 结束时前: _matchEnded = False
+[HUD] 结算横幅已显示: 失败 (43 : 50) —— 分数先到 50
+[MEProbe] 发事件后: _matchEnded = True, 标题 = "失败", 红队分 = 43
+```
+
+**真实对局**（`tdmwin` 跑完整局）：
+```
+改前: [HUD] 结算横幅已显示: 失败 (7 : 10) —— TimeUp
+改后: [HUD] 结算横幅已显示: 失败 (13 : 17) —— 时间耗尽
+```
+
+### 教训
+
+> **这是 §BB"第三列断裂"的第二次出现。**
+> §BB 是"字段有读点、setter 有调用方，但链头没人调"；
+> 这次是"事件定义齐全、字段填对、发布点也跑了，但没人订阅"。
+>
+> 判据都一样：**沿链条走到底，数"最终有没有人消费"**。
+> 只看"发布点存在"和"字段填对了"会得出"功能已完成"的错误结论。
+>
+> 而且这次的表现形式最容易被当成"故意设计的" ——
+> "4 秒后回主菜单"看起来像个**有意的**过渡，
+> 于是没人怀疑它少了什么。**"看起来像设计"是缺陷最好的伪装。**

@@ -673,7 +673,15 @@ namespace IronFlow.Modes
             Bus.Publish(new MatchEndEvent
             {
                 Winner = winner,
-                Reason = reason.ToString(),
+                // 【用 DescribeReason(), 不要用 reason.ToString()】
+                //
+                // 原来写的是 reason.ToString(), 那是**枚举名** ——
+                // 玩家看到的是 "TimeUp" / "ScoreLimit" 这种英文标识符。
+                // 而 MatchOutcome 早就有 DescribeReason() 给出中文文案
+                // ("时间耗尽" / "比分达上限" …), 只是这里没用它。
+                //
+                // 结算横幅是玩家唯一能看到结束原因的地方, 不能漏英文枚举名。
+                Reason = outcome.DescribeReason(),
                 RedScore = State.Scores[0],
                 BlueScore = State.Scores[1],
             });

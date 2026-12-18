@@ -1805,6 +1805,20 @@ namespace IronFlow.Game
             {
                 _hud = hudRoot;
                 hudRoot.AttachMapViews(radar, tactical);
+
+                // 【订阅 MatchEndEvent —— 它之前零订阅方 (§BH)】
+                //
+                // 事件早就定义好了, 字段 (Winner/Reason/RedScore/BlueScore) 也填对了,
+                // 而 EventBus.MatchEnd **没有任何 +=**。装配层收到 OnMatchEnd 之后
+                // 只打一行日志 + 4 秒后重载场景。
+                //
+                // 玩家体验: 打着打着画面突然重载回主菜单,
+                // 不知道谁赢了、不知道为什么、比分多少。
+                session.Bus.MatchEnd += e =>
+                {
+                    _hud?.ShowMatchResult(e.Winner, e.Reason, e.RedScore, e.BlueScore,
+                                          State.Local?.Team ?? Team.None);
+                };
             }
 
             // ---- 三个关键 HUD 组件: 它们之前**从未被实例化** ----
