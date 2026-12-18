@@ -26,7 +26,7 @@ namespace IronFlow.Net
     // 【为什么用 System.IO.BinaryWriter 而不是手写 BitWriter】
     //   Godot 的 wire path 上确实没有 ENet 那种 bitstream, 但 .NET 的 BinaryWriter over MemoryStream
     //   就是"手写 BinaryWriter 等价物", 在 net8.0 上完全可用且零依赖。
-    //   包很小 (一个快照 ~18 字节/单位), 分配压力远低于收益。
+    //   包很小 (一个快照 ~19 字节/单位), 分配压力远低于收益。
     //   真正上量时把 Pack/Unpack 换成 span-based 编码器即可, 契约字段不变。
     //
     // 【如何升级协议版本 (ProtocolVersion)】
@@ -64,8 +64,23 @@ namespace IronFlow.Net
         /// <summary>2π, 避免每处重复写常量。</summary>
         public const float TwoPi = 6.283185307179586f;
 
-        /// <summary>单个单位在快照里的定长字节数 (供容量估算与截包防御用)。</summary>
-        public const int UnitSnapshotBytes = 18;
+        /// <summary>
+        /// 单个单位在快照里的定长字节数 (供容量估算与截包防御用)。
+        ///
+        /// <para><b>4+2+2+2+2+2+1+1+1+1+1 = 19</b>:
+        /// int Id, short X/Y/Z, ushort Yaw01/Pitch01, byte State/Health01/Armor01/Flags/TeamByte。</para>
+        ///
+        /// <para><b>这里原来写的是 18</b> (§AQ1)。`Pack` 用同一个常量估容量,
+        /// 所以**写侧的错误自我抵消**了 (缓冲区只是略小, BinaryWriter 会扩容) ——
+        /// 真正被坑的是**读侧**: `Unpack` 拿它算 `maxByBytes` 的除数,
+        /// 除数偏小 ⇒ 算出的"最多能放几个单位"**偏大** ⇒ 截断防御失效 ⇒
+        /// 循环读到流末尾抛 EndOfStreamException, 整包被丢弃。</para>
+        ///
+        /// <para>为什么没早点发现: 旁边 <see cref="InputMessageBytes"/> 的注释写了
+        /// "4+4+2+2+2+2+4+1 = 21" 的推导, 而这个常量**没写** ——
+        /// 没有推导过程, 就没法核对。</para>
+        /// </summary>
+        public const int UnitSnapshotBytes = 19;
 
         /// <summary>
         /// InputMessage 的定长字节数: 4+4+2+2+2+2+4+1 = 21。
@@ -375,7 +390,7 @@ namespace IronFlow.Net
     }
 
     /// <summary>
-    /// 单个单位在一个快照里的全部信息。18 字节定长记录。
+    /// 单个单位在一个快照里的全部信息。19 字节定长记录。
     /// 字段集是任务书要求的超集 (多了 Armor01/Team), 因为 UnitIntel 需要这两项才能画雷达配色/护甲。
     /// </summary>
     public struct UnitSnapshot
@@ -442,7 +457,7 @@ namespace IronFlow.Net
     ///   ushort ackedTick         (服务器已确认处理到的输入序号 —— 本地预测回滚的锚点)
     ///   ushort unitCount
     ///   unitCount × { int id; short x,y,z; ushort yaw01, pitch01;
-    ///                 byte state, health01, armor01, flags, team; }   (18 字节/单位)
+    ///                 byte state, health01, armor01, flags, team; }   (19 字节/单位)
     /// </code>
     /// </summary>
     public sealed class SnapshotMessage

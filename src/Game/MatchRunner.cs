@@ -1830,6 +1830,19 @@ namespace IronFlow.Game
             var body = ctrl.Body;
             if (body == null) return;
 
+            // ---- C4 / 目标物状态 (中央进度条 + 右上徽标) ----
+            //
+            // 【为什么这里必须补 (§AQ2)】
+            // HudRoot.SetBombStatus 是**全仓库唯一零调用方**的 Set* 方法 ——
+            // 其余 12 个 (SetScore/SetTimer/SetHealth/SetAmmo/…) 都在下面喂了。
+            // 后果: _bomb 永远是默认值, HudRoot 里
+            // `if (!showBanner && !showProgress) return;` 恒提前返回,
+            // **爆破模式下包后 HUD 中央什么都不显示**。
+            //
+            // 它不报错、不崩, 只是"少了一块界面" —— 而"少一块界面"
+            // 恰恰是最容易被当成"本来就没做"的缺陷 (§AL3 同一类)。
+            FeedBombStatus(state, body);
+
             // ---- 生命 / 护甲 ----
             _hud.SetHealth(body.Health, body.MaxHealth);
             _hud.SetArmor(body.Armor, body.MaxArmor);
@@ -1849,6 +1862,33 @@ namespace IronFlow.Game
                 _hud.SetRespawnCountdown(-1f);
             else
                 _hud.SetRespawnCountdown(Math.Max(0f, _localRespawnTimer));
+        }
+
+        /// <summary>
+        /// <summary>
+        /// 把权威的 <see cref="Core.BombIntel"/> 翻成 HUD 的 <see cref="UI.BombStatusView"/>。
+        ///
+        /// <para>方向是"运行时状态 → 视图", 与其余 12 个 <c>Set*</c> 一致。
+        /// HUD 不自己读 <c>RuntimeState</c> (它是纯被动视图), 所以翻译必须在这里做。</para>
+        /// </summary>
+        private void FeedBombStatus(Core.RuntimeState state, Combat.UnitBody body)
+        {
+            if (_hud == null) return;
+            var b = state.Bomb;
+            if (b == null) return;
+
+            bool localCarries = b.CarrierUnitId >= 0 && b.CarrierUnitId == body.UnitId;
+
+            _hud.SetBombStatus(new UI.BombStatusView(
+                present: b.Present,
+                planted: b.Planted,
+                defused: b.Defused,
+                exploded: b.Exploded,
+                siteId: b.SiteId ?? "",
+                timeToExplode: b.TimeToExplode,
+                progress01: b.DefuseProgress01,
+                defusing: b.BeingDefused,
+                carriedByLocal: localCarries));
         }
 
         /// <summary>

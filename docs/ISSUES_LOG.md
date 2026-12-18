@@ -3982,3 +3982,91 @@ if (def == null) { WarnMissingSoundSet(weaponId!); return ""; }
 > **新增"查不到就告警"这类检查，必须同时验它不告警的情形。**
 > 只验会响的那一半，就可能造出一条永远在响的噪音 ——
 > 而噪音会让所有人（包括未来的自己）忽略它。
+
+---
+
+## §AQ 两个子智能体互查，各自纠正了对方的错（2026-12-18）
+
+上一轮两个子智能体审 `src/Net/`，报了一堆"确认"。
+这一轮我**派了另外两个子智能体去核查那些"确认"** ——
+结果两份核查报告都推翻了原报告的一部分。
+
+这正好验证了 §AN6 的纪律：**子智能体的结论必须自己复现**。
+下面每条我都自己核过代码。
+
+### AQ1. `UnitSnapshotBytes = 18` 是错的，应为 19
+
+`NetContracts.cs:68`。逐个数 `Pack` 的写调用：
+
+```
+int Id(4) + short X,Y,Z(2+2+2) + ushort Yaw01,Pitch01(2+2)
++ byte State,Health01,Armor01,Flags,TeamByte(1×5)  = 19
+```
+
+**为什么它藏得住**：`Pack` 用同一个常量估 `MemoryStream` 容量，
+写侧的错误**自我抵消**（缓冲区略小，BinaryWriter 会扩容）。
+真正被坑的是**读侧**：`Unpack:511` 拿它当除数算 `maxByBytes`，
+除数偏小 ⇒ "最多能放几个单位"偏大 ⇒ 截断防御失效 ⇒ 读到流末尾抛
+`EndOfStreamException` ⇒ 整包丢弃。
+
+**为什么没人发现**：旁边 `InputMessageBytes` 的注释写着
+"4+4+2+2+2+2+4+1 = 21" 的推导过程，而这个常量**没写推导**。
+没有推导过程就没法核对 —— 已补上。
+
+> **定长协议的字节常量必须把推导写在旁边。**
+> 一个只有数字的常量是没法核对的；写出 `4+2+2+…=19` 才能一眼看出错没错。
+
+### AQ2. `HudRoot.SetBombStatus` 是全仓库唯一零调用方的 `Set*`
+
+其余 12 个（`SetScore` / `SetTimer` / `SetHealth` / `SetAmmo` / …）
+在 `MatchRunner.FeedHud` 里都喂了，**唯独漏了它**。
+
+后果：`_bomb` 永远是默认值，而 `DrawBombStatus` 开头是
+
+```csharp
+if (!showBanner && !showProgress) return;
+```
+
+⇒ 恒提前返回 ⇒ **爆破模式下包后 HUD 中央什么都不显示**。
+
+不报错、不崩，只是"少一块界面" —— 而"少一块界面"
+恰恰最容易被当成"本来就没做"（§AL3 同一类）。
+
+**修法**：`FeedHud` 里补 `FeedBombStatus(state, body)`，
+把权威的 `Core.BombIntel` 翻成 `UI.BombStatusView`。
+
+**运行时实测**（这里有个坑，值得记）：
+
+第一次用探针测，默认模式（团队竞技）下 `_bomb` 全是默认值 ——
+**看起来像没修好**。但团队竞技根本没有 C4，全默认值才是**正确**的。
+改成选爆破模式后：
+
+```
+[BombProbe] _bomb.Present = True      ← 喂进去了
+```
+
+> **验"某状态有没有被喂进去"，必须选一个**该状态本来就会变**的场景。**
+> 在不合适的场景里测，得到的是"看起来失败其实正确"或
+> "看起来成功其实没测到" —— 两种都会误导。
+
+### AQ3. 原报告里被推翻的部分（记下来避免白改）
+
+| 原报告说 | 核查结论 |
+|---|---|
+| A2：`LastUpdateReal` 被刷 ⇒ 尸体永不淡出 | **不成立**。尸体另有 `UnitIntel.DiedAt`，`MapDrawLayers:185` 优先读它；四个置 Dead 的写入点每一个都同时写了 `DiedAt` |
+| C1：握手缺 catch，会抛未捕获异常 | **错误**。`:1056` 有 `catch (EndOfStreamException)`，干净返回 false |
+| C2：截断 ⇒ 敌人从地图凭空消失 | 代码形态在，但**后果不可达**：`ApplySnapshot` / `Unpack` 全仓库零调用方 |
+| A4：Info 级"进可疑分但不打日志" | **说反了**。`Report` 开头 `if (verdict.Valid) return;` 而 `Valid => Severity <= Info` ⇒ Info 级当场早退，可疑分根本不执行 |
+
+> **"零调用方"是最强的信号，也是最容易漏看的前提。**
+> 本轮四条被推翻的结论，三条的前提都是"这条管线已经接线"。
+> 判一条缺陷的严重性，**先问它当前可不可达，再问它对不对** ——
+> 不可达的 bug 修起来风险大于收益。
+
+### AQ4. 尚未修（记录在案）
+
+- `NetContracts.TryParseInPlace` 连 `LastParseRejectReason` 都不设，
+  而文件头注释承诺"打印一次警告"。两段注释互相矛盾。
+- 快照 / 事件 / 反作弊三段管线**整段未接线**（`transport.OnPacket` 零订阅者）。
+  回环模式打的"协议链路自检"其实只自检了传输层。
+  这是**大工程**，本轮不动 —— 但它意味着 §AQ1 那条在当前版本不可达。
