@@ -1975,3 +1975,33 @@ setx DOTNET_ROOT "C:\Users\lmh12\Desktop\studio\747\tools\dotnet10"
   基准位腰射 (0.17,−0.16,−0.42) / 开镜 (0,−0.05,−0.30)；武器状态动作只写 `Cam.ViewModelExtra`。
 - 回归：`tests/SmokeTest/aimcamera.tscn`（相机挂载/位置/射线=契约前向/鼠标 yaw+pitch 符号/
   出生朝向/雷达收敛+最短路径）。
+
+---
+
+## 27. 导航图与高度图不变量（2026-12-19，§CW 之后）
+
+- **高度图只有一份**: `MapData.GroundHeightAt(map, topDown)`（floors top 与 boxes top / 坡道插值取最高）。
+  AI 建图 (`BotNavigator.GroundHeightAt` 委托它)、复活 (`MatchMode.FloorHeightAt`)、
+  初始出生 (`MatchRunner.PickSafeSpawnFor` / `AttachController`: `GroundHeightAt + 0.1`) 全部走它。
+  不要再写死 `y = 0.1` 或只看 `Floors`。
+- **上/下层用 2.5D 表示**: 俯视同 (x,y) 只能有一层地面。所以地图里"能走上去的台面"必须是
+  `walls` 里的 `platform` 盒体 (bottom 0, top = 台面高)，不能是 `floors` 薄板（薄板下方空间导航看不见，
+  出生/复活高度还会打架）。盐厂 `p_up_n/p_up_e/p_up_s` 就是按这条重做的。
+- **`platform` 材质 = blocks_sight:false → 不写 SolidCells；其他带 blocks_sight 且高 ≥1.2 的盒体
+  无论埋在台体里还是架在台上，都会按俯视投影把整格标实心** (w_shop_4 曾因此把北回廊拦腰截断)。
+- **`BotNavigator` 自动栅格**: 建图时按 `LatticeSpacing = 1.0` 整数格点补点（手写节点在前、无标签）。
+  三条不变量：`LatticeMinNodeDistance < LatticeSpacing`（否则退化棋盘格）；门洞净空靠整数格点
+  恰好落在 2 格门洞的中线；栅格点过滤用 9 偏移 SolidCells + 非 platform 盒体顶 + 邻域高差 ≤ MaxStepHeight。
+  连边上限：手写-手写 22 m，含栅格点 2.1 m。
+- **`GroundHeightAlong` 返回 max|h − h0|**（不是终点−起点），`Simplify` 与建图共用 →
+  非坡道段不得中途踩上掩体/台面。
+- **`NearestNodeIndex` 优先主连通分量**（`ComputeComponents` 缓存）。孤点（物理复核剔光边 / 手写错位点）
+  不得成为 A* 起终点。
+- **共享模板复核**: 实例 attach 时是深拷贝；模板复核后其他实例调 `VerifyWithPhysics` 会
+  `AdoptVerifiedGraphFrom(template)` 换成剔过边的图。
+- **验收**: `smoke` (货场) 与 `map2` (盐厂) 都断言 `[NavCheck]`：全部机器人 `NavVerified`、
+  `NavComponentCount == 1`、`NavMainComponentSize == NavNodeCount ≥ 100`、
+  `NavProbePathPoints(红出生, 蓝出生) ≥ 2`（盐厂蓝方在东回廊 3.2 m 台面，必须经塔楼登台）。
+  当前：货场 2693 节点 / 20662 边；盐厂 1656 节点 / 12546 边 (复核后)。
+- **手写 nav 节点放置**: 别贴在掩体/台体的棱线 (整数边界) 上，别落在贴边实心格里，别放在箱顶
+  （贴棱射线会被物理复核削光 → 孤点）。新点放好后跑一次看 `[Nav][健康度]` 是否仍然"全图连通 ✓"。

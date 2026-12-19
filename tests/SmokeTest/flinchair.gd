@@ -180,7 +180,7 @@ func RunTrial(ctrl: Node, jump: bool) -> void:
 	for i in 30:
 		await get_tree().physics_frame
 
-func SafeF(n: Node, prop: String) -> float:
+func SafeF(n, prop: String) -> float:
 	if n == null or not is_instance_valid(n) or not n.is_inside_tree():
 		return -1.0
 	var v: Variant = n.get(prop)

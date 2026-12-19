@@ -72,6 +72,20 @@ func _ready() -> void:
 				print("[Smoke]   未识别的子节点: ", cn, " ", sp)
 	print("[Smoke] 本地控制器: ", controllers, "  机器人: ", bots, "  武器: ", weapons)
 
+	# ---- 导航图连通性 (§CW) ----
+	# 自动栅格补点 + 物理射线复核之后, 导航图必须全图连通 (分量数 = 1)。
+	# 断连时 FindPath 的 A* 失败 → 返回空路径 → 机器人退化成直线朝目标撞墙。
+	var nav_brains: Array = []
+	for u in units:
+		for c in u.get_children():
+			if c.get_script() != null and c.get_script().resource_path.find("BotBrain") >= 0:
+				nav_brains.append(c)
+	if nav_brains.is_empty():
+		_failures += 1
+		push_error("[NavCheck] 一个 BotBrain 都没找到")
+	else:
+		await _check_nav_graph(nav_brains)
+
 	# ---- HUD 接线检查: 确认每帧喂数据真的生效了 ----
 	#
 	# 不要按节点名找。装配层 (MatchRunner.EnsureRoots) 发现 match.tscn 里的
@@ -178,3 +192,46 @@ func _ready() -> void:
 		print("[Smoke] 冒烟全部通过")
 
 	get_tree().quit(1 if _failures > 0 else 0)
+# 导航图健康度断言 (§CW): 等物理复核完成, 然后逐机器人检查 "全图连通"。
+func _check_nav_graph(brains: Array) -> void:
+	var verified: Node = null
+	for i in 240:
+		for b in brains:
+			if bool(b.get("NavVerified")):
+				verified = b
+				break
+		if verified != null:
+			break
+		await get_tree().physics_frame
+	if verified == null:
+		_failures += 1
+		push_error("[NavCheck] 导航图一直没通过物理复核 (NavVerified=false, 机器人数 %d)" % brains.size())
+		return
+	var bad := 0
+	var total := 0
+	var main_sz := 0
+	var comps := 0
+	for b in brains:
+		if not bool(b.get("NavVerified")):
+			bad += 1
+			continue
+		total = int(b.get("NavNodeCount"))
+		main_sz = int(b.get("NavMainComponentSize"))
+		comps = int(b.get("NavComponentCount"))
+		if comps != 1 or main_sz != total:
+			bad += 1
+	print("[NavCheck] 节点=", total, " 主分量=", main_sz, " 分量数=", comps, " 异常机器人=", bad)
+	# 端到端可达性探针: 货场 红方出生 (32,5) → 蓝方出生 (32,59)
+	var pts: int = int(verified.call("NavProbePathPoints", Vector3(32, 0.1, -5), Vector3(32, 0.1, -59)))
+	print("[NavCheck] 红出生→蓝出生 路径点数=", pts)
+	if pts < 2:
+		_failures += 1
+		push_error("[NavCheck] 货场 红出生→蓝出生 无路径 (FindPath 返回空)")
+	if total < 100:
+		_failures += 1
+		push_error("[NavCheck] 导航节点太少 (%d) —— 自动栅格补点没生效?" % total)
+	if bad > 0:
+		_failures += 1
+		push_error("[NavCheck] 导航图不连通或有机器人未复核 (异常 %d 个; 详见 [Nav][健康度] 日志)" % bad)
+	else:
+		print("[NavCheck] ✓ 导航图全图连通, 全部机器人的图都已物理复核")

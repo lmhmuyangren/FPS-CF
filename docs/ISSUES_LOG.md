@@ -6407,3 +6407,102 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
   挡住；台阶底端缺落点节点；门口走廊受 1m 栅格 + 0.75m 净空限制）；saltworks 塔楼坡道
   r_tower_3/4 错位（仅角点相接）、`p_tower_top` 悬空、护栏 g_up_n_inner 挡在坡顶与回廊之间、
   n_mid_c 嵌在塔柱里。下一步：按连通性重排 nav 节点 + 修塔楼几何（改完用 LogGraphHealth 验收）。
+
+---
+
+## §CW 导航图全图连通: 自动栅格补点 + 盐厂台体/塔楼几何重做 + 统一高度图（2026-12-19，§CV 续）
+
+### 1. 导航图: 手写节点 → 1 m 整数栅格补点（`src/AI/BotNavigator.cs`）
+
+- 背景（§CV）：两张图物理复核后主分量只有 9/21 与 4/24。手写节点只画了"大路"，门洞 / 绕掩体 /
+  坡道口没有点 → A* 找不到路 → `FindPath` 返回空 → `PathDirection` 退化成直线撞墙。
+- 新增 `AppendLatticeNodes()`（`BuildGraph` 开头，手写节点之后追加，无标签）：边界内缩 1.5 m 后按
+  `LatticeSpacing = 1.0` 生成**整数格点**候选（`start = ceil(x0 + 1.5)`）。过滤规则：
+  1. 9 偏移（轴向 ±Clearance = 0.75，对角 ±0.55）都不得落在 `SolidCells`；
+  2. 脚下地面高度不得等于某个"非 platform 盒体"的顶面 —— 护栏 4.2 / 矮墙 1.25 / 箱桶顶 1.0~1.1 上
+     不放点（否则是一片与地面高差 > MaxStepHeight 的孤立噪声节点）；
+  3. 邻域高差：周围 Clearance 内任一点与脚下高差 > `MaxStepHeight` 的不放（踩在掩体棱线上、台面边缘
+     0.75 m 内、坡道侧壁旁的点都会被剔掉；缓坡相邻点高差 ~0.2 不受影响）；
+  4. 离已有节点（手写或先加的栅格点）< `LatticeMinNodeDistance = 0.5` 的跳过（手写节点优先）。
+- 连边上限分两类：手写-手写维持 `MaxLinkDistance = 22`；只要一端是栅格点则用
+  `LatticeLinkDistance = 2.1`（1 m 栅格的 8 邻域 + 2 格轴向）。
+- **为什么必须 1 m + 整数对齐 + MinNodeDistance < 间距**：`SolidCells` 是 1 m 格，宽度 2 格的门洞只有
+  正中那条格线（整数坐标 x = a+1）满足 ±0.75 净空。第一版 2.5 m 间距相位固定，绝大多数 2 格门洞
+  一个点都落不进去；改成 1 m 间距但 `LatticeMinNodeDistance = 1.2 > 1.0` 时，每个点的轴向邻居（间距正好
+  1.0）全被筛掉 → 只剩对角线相连的"棋盘格" → 2 格门洞里仍排不成直线节点链（盐厂东回廊 y 9..20 仍断开）。
+  改成 0.5 后真正成链。
+- **`GroundHeightAlong` 返回改成沿途 max|h − h0|**（原来返回"终点 − 起点"）：翻过 1.1 m 箱子再落回地面
+  净差是 0 → 建图和字符串拉直 `Simplify` 都把它当平地放行 → 机器人拉出穿箱直线。`MaxStepHeight` 判据
+  因此同时作用于 `BuildGraph` 与 `HeightProfileOk`（非坡道段）。
+- **`NearestNodeIndex` 优先主连通分量**：残余孤点（物理复核剔光边的点）按俯视距离可能比地面节点更近，
+  起点/终点一旦吸附到孤点 A* 一步都走不出去。现在先比"是否在主分量"，再比距离。
+- **`VerifyWithPhysics` 补洞（8/9 机器人一直在用未复核的图）**：9 个机器人都赶在模板复核**之前**
+  `AttachSharedGraph`（深拷贝未剔边的邻接表）。第一个端复核完 `SyncVerifiedToTemplate` 写回模板；其余 8 个
+  再调 `VerifyWithPhysics` 时读到模板已复核就 `return`，自己手里那份旧副本永远不换 → 一直能拉出穿掩体的边。
+  现在该分支检测 `!_physicsVerified` → `AdoptVerifiedGraphFrom(template)` 把剔好边的图拷进来再返回。
+- `LogGraphHealth` 输出收敛：主分量几百节点后不再打印全图边表与主分量成员表（几十万字符噪声），
+  只打摘要 + 断块成员（上限 64，`NameList`）+ 断块边；分量结果缓存进 `_compId/_mainCompId/_compCount/...`
+  （`ComputeComponents`）。
+- 结果（物理复核后）：**货场 节点 2693 / 无向边 20662 / 全图连通 ✓**；**盐厂 节点 1656 / 无向边 12546 /
+  全图连通 ✓**（复核剔边 340 与 158 条；建图 + 复核耗时 < 0.5 s，map2 整轮 1.8 s）。
+- 测试：`BotBrain` 暴露 4 个标量属性 `NavMainComponentSize / NavComponentCount / NavNodeCount / NavVerified`
+  （GDScript 只能读标量）；`smoke.gd` 与 `map2.gd` 新增 `_check_nav_graph()`：等复核完成后逐机器人断言
+  `分量数 == 1 && 主分量 == 节点数 && 节点数 ≥ 100`。
+
+### 2. 地图
+
+**货场 `maps/railyard_cut.yaml`**（两处手写孤点）：
+- `n_a_in` [8,13] → [9.5,13]（原坐标贴 `c_a_crate_3` 东棱线，贴棱射线被削）；
+- `n_b_out` [51,20] → [51,19.5]（原坐标落在 `w_b_corr_n` 的实心格内）。
+
+**盐厂 `maps/saltworks_arcade.yaml`**（§CV 记录的塔楼/回廊多处断连，连同出生高度错位一起修）：
+- **上层回廊从 floors 薄板改 walls 实心台体**：`fl_up_n/e/s` 是 thin floor，物理上台板下面空的、可走；
+  而导航高度图是俯视 2.5D "取最高面"→ 台板覆盖的整片俯视区域都当 3.2 高，台下空间在 AI 眼里不存在；
+  更直接的错位：蓝方出生点（x 45..49.5，5 个点在东台板下）初始出生 `PickSafeSpawnFor` 写死 y=0.1 落在台下，
+  复活 `FloorHeightAt`（只看 floors）却把蓝方放到台面上。改成
+  `p_up_n` [0,40,52,52] / `p_up_e` [44,8,52,40] / `p_up_s` [0,0,16,8]（bottom 0, top 3.2），物理与导航一致。
+- **塔楼**：`r_tower_1` west→east（西低 18 → 东高 22 接塔基）、`r_tower_2` east→west（西高 30 接塔基 → 东低 34）——
+  原来高端朝外；`r_tower_4` [26,34,30,38] slope south → **[22,34,26,40] slope north**（接 r_tower_3 顶端 y=34 h=2.1，
+  6 m 升 1.1 到 y=40 h=3.2 接北回廊）；删除无路可达的悬空台 `p_tower_top`。
+- **护栏重排**（原护栏都在台板外侧悬空，且 g_up_n_inner 一头堵死塔顶出口、一头堵死北↔东回廊）：
+  `g_up_n_inner` → `g_up_n_w` [1,40,22,40.6] + `g_up_n_e` [26,40,44,40.6]（x 22..26 留塔顶坡道口，x 44..51 通东回廊）；
+  `g_up_s_inner` → `g_up_s_w` [1,7.4,11,8]（x 11..15 留新坡道口）；`g_up_e_inner` → [44,8.6,44.6,40] 贴台面边；
+  新增东回廊南缘 `g_up_e_s` [44,8,51,8.6] 防失足。玻璃 `gl_up_e_1/2` 位置不变（立在护栏线上）。
+- **新增南回廊坡道** `r_up_s` [11,8,15,12] bottom 0 top 3.2 slope south（4 m 升 3.2，tan 0.8 < 0.9），
+  让被孤立的南回廊（`n_up_s / n_guard_a1` 所在）接回下层地面。
+- **删除 `w_shop_4`** [35.6,39,37,51]：y≥40 段埋在台体里，但 `SolidCells` 是俯视投影 → 会把台面上 x 35..37
+  整条标实心，把北回廊拦腰截断（原"北回廊西 53 节点 / 东北 20 节点"两块的根因）。东窄口 choke_e 就是
+  w_shop_3 北端 (y=35) 到台体南面 (y=40) 之间 5 m 的开口，无需这段墙。
+- **台上掩体**：`c_a_crate_1`、`c_a_barrel_1`、`c_b_crate_1/2/3`、`c_b_barrel_1` 的 bottom 0→3.2（top +0.2）；
+  `c_a_crate_2` [8.5,7,10.5,9]→[8.5,9.5,10.5,11.5]（下层）；`c_b_crate_3` [46,39.5,48,41.5]→[46,41,48,43]；
+  `w_b_silo` [45,34,51,37.5]→[48,34,51,37.5] bottom 3.2 top 4.7（东回廊上的沉淀罐，留出 x 44.6..48 通道）。
+- **蓝方出生区隔墙** `w_spawn_e_1/2`：bottom 0 top 3.0 → bottom 3.2 top 5.2，x 47..51 → 48..51（原整段埋在台体里
+  等于没墙；出口 x 44.6..48 = 3 格宽门洞，整数栅格正好落点）。
+- **nav 节点**：`n_mid_c` [26,26]→[24,26]（原嵌在塔柱）；`n_tower_up` [26,20]→[24,41.5]（塔顶坡道口/北回廊）；
+  `n_b_silo` [44,36]→[46.5,36]（原落在新护栏线上 h=4.2）；`n_guard_a1` [5,5]→[7,4]（原在箱顶）；
+  `n_guard_b1` [47,47]→[48,48]（贴箱角棱线）；`n_a_in` [8,8]→[7.5,9.5]（压在台体北棱线上）；
+  `n_a_silo` [8,17]→[9,17]（贴 w_a_silo 实心格）；`n_guard_a2` [12,11]→[14,14]（原落在新坡道上）。
+  POI：site_a pos [8,8]→[8,11]、rect [2,2,15,14]→[2,8,15,14]；mid pos [26,26]→[24,26]。
+- `preset_routes` 三条参考线（大地图路线绘制默认线）原先穿过新台体/塔柱/悬空处，改为全部走可通行地面的折线：
+  rt_s 经西窄口进 A 点；rt_n 经塔基西侧 → r_tower_3/4 登北回廊 → B 点；rt_mid 塔基 → 北回廊 → 东北角下东回廊 → 蓝方出生区。
+
+### 3. 出生 / 复活统一高度图（`src/Core/MapData.cs`）
+
+- 新增 `MapData.GroundHeightAt(map, topDown)` 与 `MapData.SlopeHeightAt`（原 `BotNavigator` 私有实现上移合并，
+  含 §CV 的 West/South 方向修复注释）。
+- `BotNavigator.GroundHeightAt` 改为委托它；`MatchMode.FloorHeightAt` 从"只遍历 floors"改为调用它
+  （复活高度含高台盒体/坡道）；`MatchRunner.PickSafeSpawnFor` 与 `AttachController` 的初始出生坐标从写死
+  `y = 0.1` 改为 `GroundHeightAt(Map, pt) + 0.1`。
+- 效果：盐厂蓝方初始出生与复活都站在东回廊台面 (3.3 / 3.32)；货场高台/坡道上的出生点同理不再掉进台体。
+
+### 4. 测试加固（同一批改动）
+
+- `smoke.gd` / `map2.gd`：新增 `_check_nav_graph()`（全部机器人 `NavVerified`、分量数 1、主分量 = 节点数 ≥ 100）
+  与端到端探针 `NavProbePathPoints(红出生, 蓝出生) ≥ 2`（货场 8 个路径点；盐厂 10 个路径点，必须经塔楼登台）。
+- `map2.gd`：新增出生高度断言 —— 蓝方 5 人 z=y 在 3.0~3.6（东回廊台面 3.2），红方 5 人在 0.0~0.5（下层）。
+- **`playertakehit.gd` 卡死修复**（全量跑实测卡 20+ 分钟）：`SafeHudHp(h: Node)` / `SafePropF(n: Node, …)` 的形参带类型，
+  而本地玩家被打死重建 / 对局结束重载场景后 `hud`、`local` 引用已释放 —— 把已释放对象传给带类型形参时
+  GDScript 在进函数前就报 `Invalid type in function … (previously freed)` → 协程中断 → `_ready` 走不到 `quit()`，
+  测试进程常驻。修：形参改无类型 (Variant) + 函数内 `is_instance_valid`；循环里 `hp < 0` 时从 `units` 组重新找
+  本地单位；`State`/`MaxHealth` 也走 `SafePropF`。`boardstats.gd SafeI` / `flinchair.gd SafeF` 同样放宽形参类型。
+  （机器人现在真的会打中站桩的玩家 → 玩家阵亡重建节点 → 这条潜伏 bug 才被触发。）

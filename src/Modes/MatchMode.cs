@@ -849,15 +849,10 @@ namespace IronFlow.Modes
             var map = Map;
             if (map == null) return 0f;
 
-            float best = 0f;
-            bool found = false;
-            foreach (var f in map.Floors)
-            {
-                if (f == null) continue;
-                if (!f.Rect.HasPoint(topDown)) continue;
-                if (!found || f.Top > best) { best = f.Top; found = true; }
-            }
-            return found ? best : 0f;
+            // 与 AI 建图 / 初始出生共用同一张高度图 (地面片 + 盒体顶面 + 坡道插值)。
+            // 原来只看 floors: 盐厂东侧 3.2 m 回廊是盒体高台, 复活点时这里会回 0 → 单位
+            // 被塞进实心台体里, 而初次出生又写死 y=0.1 → 同一张图出生/复活两个高度 (§CW)。
+            return MapData.GroundHeightAt(map, topDown);
         }
 
         /// <summary>朝地图中心的方向角 (弧度, 0 = +X)。复活朝向用。</summary>

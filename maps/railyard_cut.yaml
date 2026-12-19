@@ -146,7 +146,7 @@ nav:
   - {id: n_s_mid,   pos: [32, 14],    tag: [route_mid]}
   - {id: n_s_b,     pos: [50, 8],     tag: [route_b]}
   - {id: n_a_out,   pos: [13, 20],    tag: [site_a]}
-  - {id: n_a_in,    pos: [8, 13],     tag: [site_a]}
+  - {id: n_a_in,    pos: [9.5, 13],   tag: [site_a]}     # §CW 原 [8,13] 贴 c_a_crate_3 东棱线 → 孤点
   - {id: n_a_nest,  pos: [4, 26.5],   tag: [nest_a, site_a]}
   - {id: n_choke_a, pos: [17.8, 36.5], tag: [choke_a]}
   - {id: n_mid_w,   pos: [25, 34],    tag: [mid]}
@@ -155,7 +155,7 @@ nav:
   - {id: n_choke_b, pos: [46.2, 34],  tag: [choke_b]}
   - {id: n_b_in,    pos: [55, 12],    tag: [site_b]}
   - {id: n_b_nest,  pos: [51, 24.5],  tag: [nest_b, site_b]}
-  - {id: n_b_out,   pos: [51, 20],    tag: [site_b]}
+  - {id: n_b_out,   pos: [51, 19.5],  tag: [site_b]}     # §CW 原 [51,20] 落在 w_b_corr_n 的实心格里 → 孤点
   - {id: n_nw,      pos: [12, 46],    tag: [route_a]}
   - {id: n_ne,      pos: [52, 46],    tag: [route_b]}
   - {id: n_n_mid,   pos: [32, 50],    tag: [route_mid]}

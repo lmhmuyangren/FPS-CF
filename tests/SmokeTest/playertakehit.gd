@@ -20,7 +20,11 @@ var _failures := 0
 #
 # 实测: 全量跑时偶发一次, 单跑 3 次都没复现 —— 典型竞态。
 # 用 is_inside_tree() 判"还挂在树上吗"才是对的判据。
-func SafeHudHp(h: Node) -> float:
+func SafeHudHp(h) -> float:
+	# 【参数不能标 Node (§CW)】本地玩家被打死后复活会重建节点、对局结束会整场景重载 →
+	# 旧的 hud / local 引用被释放。把已释放对象传给带类型的 Node 参数, GDScript 在**进函数前**
+	# 就报 "Invalid type in function ... (previously freed)" → 协程中断 → _ready 再也走不到
+	# quit() → 测试进程挂死 (实测全量跑到这里卡 20+ 分钟)。参数改无类型 + is_instance_valid。
 	return SafePropF(h, "HealthNow")
 
 
@@ -30,7 +34,7 @@ func SafeHudHp(h: Node) -> float:
 #   hud  (HUD 节点) 和 local (本地单位节点)。
 # 单位会因复活/重建被释放, HUD 会因场景切换被释放 ——
 # 而 60 秒的采样循环里两者随时可能消失。
-func SafePropF(n: Node, prop: String) -> float:
+func SafePropF(n, prop: String) -> float:
 	if n == null or not is_instance_valid(n) or not n.is_inside_tree():
 		return -1.0
 	var v: Variant = n.get(prop)
@@ -81,6 +85,16 @@ func _ready() -> void:
 	while Time.get_ticks_msec() - t0 < 60000:
 		await get_tree().physics_frame
 		var hp: float = SafePropF(local, "Health")
+		if hp < 0.0:
+			# 本地单位节点被释放 (死亡重建) → 从 units 组重新找回来, 不要读已释放实例
+			local = null
+			for u in get_tree().get_nodes_in_group("units"):
+				if bool(u.get("IsLocalController")):
+					local = u; break
+			lastHp = SafePropF(local, "Health") if local != null else -1.0
+			if minHp > lastHp and lastHp >= 0.0:
+				minHp = lastHp
+			continue
 		if hp < lastHp - 0.5:
 			hurtTimes += 1
 			# 掉血瞬间同时记两个量, 比对 HUD 是否跟得上
@@ -114,7 +128,7 @@ func _ready() -> void:
 			minHp = hp
 		lastHp = hp
 		# 死了就等复活, 继续观察
-		if int(local.get("State")) == 2:
+		if int(SafePropF(local, "State")) == 2:
 			for i in 120:
 				await get_tree().physics_frame
 			lastHp = SafePropF(local, "Health")
@@ -152,7 +166,7 @@ func _ready() -> void:
 	if hurtTimes == 0:
 		print("[PlayerHit] 这一局没有被打中 (随机事件, 不判失败) —— ",
 		      "链路有效性由 HitboxProbe 与 test:tdmwin 保证")
-	elif minHp >= float(local.get("MaxHealth")):
+	elif minHp >= SafePropF(local, "MaxHealth"):
 		_failures += 1
 		push_error("[PlayerHit] 掉血了但血量没降到底 —— 回血过快?")
 	else:

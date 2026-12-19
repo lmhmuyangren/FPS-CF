@@ -118,6 +118,29 @@ namespace IronFlow.AI
         /// <summary>导航图。为 null 时 <see cref="_Ready"/> 里会按 Map 自动建。</summary>
         [Export] public BotNavigator? Navigator { get; set; }
 
+        // ---- 导航图健康度 (诊断/测试用; GDScript 通过 brain.get("NavMainComponentSize") 读取) ----
+
+        /// <summary>导航图主连通分量节点数 (0 = 未建图)。</summary>
+        public int NavMainComponentSize => Navigator?.MainComponentSize ?? 0;
+        /// <summary>导航图连通分量个数 (未建图 = 0)。</summary>
+        public int NavComponentCount => Navigator?.ComponentCount ?? 0;
+        /// <summary>导航图节点总数 (手写 + 自动栅格)。</summary>
+        public int NavNodeCount => Navigator?.Nodes.Count ?? 0;
+        /// <summary>导航图是否已经过物理射线复核。</summary>
+        public bool NavVerified => Navigator?.IsPhysicsVerified ?? false;
+
+        /// <summary>
+        /// 诊断/测试用: 用本机器人的导航图求"世界坐标 A → B"的路径点数 (含起终点)。
+        /// 0 = 不可达或图未建好 (A* 失败时 <see cref="BotNavigator.FindPath"/> 返回空表)。
+        /// 不会改动机器人当前的寻路/卡住状态, 可随时调用。
+        /// </summary>
+        public int NavProbePathPoints(Vector3 fromWorld, Vector3 toWorld)
+        {
+            var nav = Navigator;
+            if (nav == null || !nav.IsGraphBuilt) return 0;
+            return nav.FindPathWorld(fromWorld, toWorld).Count;
+        }
+
         /// <summary>感知层。为 null 时 <see cref="_Ready"/> 里会自动建。</summary>
         [Export] public BotPerception? Perception { get; set; }
 

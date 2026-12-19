@@ -50,6 +50,83 @@ namespace IronFlow.Core
         /// <summary>把 Godot 世界坐标转成俯视坐标。</summary>
         public static Vector2 WorldToTopDown(Vector3 w) => new(w.X, -w.Z);
 
+        /// <summary>
+        /// 求俯视点 (x, y) 的可站立地面高度: 地面片 top 与盒体顶面 (坡道按线性插值) 取最高。
+        ///
+        /// <para>【唯一高度图】AI 建图、初始出生、复活点都必须用这一份 —— 原来
+        /// 复活走 <c>FloorHeightAt</c> (只看 floors)、初始出生写死 <c>y = 0.1</c>,
+        /// 盐厂东侧 3.2 m 高台/实心台体上就会出现"初次出生在台体里、复活却站在台面上"
+        /// 的错位 (ISSUES_LOG §CW)。</para>
+        /// </summary>
+        public static float GroundHeightAt(MapData map, Vector2 topDown)
+        {
+            if (map == null) return 0f;
+            float best = float.NegativeInfinity;
+
+            // 先看地面片
+            foreach (var f in map.Floors)
+            {
+                if (f == null || !f.Rect.HasPoint(topDown)) continue;
+                if (f.Top > best) best = f.Top;
+            }
+
+            // 再看盒体 (平台/坡道)。坡道按线性插值求高度。
+            foreach (var b in map.Boxes)
+            {
+                if (b == null || !b.Rect.HasPoint(topDown)) continue;
+                float h = b.IsSlope ? SlopeHeightAt(b, topDown) : b.Top;
+                if (h > best) best = h;
+            }
+
+            return float.IsNegativeInfinity(best) ? 0f : best;
+        }
+
+        /// <summary>
+        /// 坡道在给定俯视点的插值高度。
+        /// 方向约定 (与 MapBuilder.BuildWedge 的物理楔形一致): East/North 沿正轴升高,
+        /// West/South 沿负轴升高 (西侧/南侧为高端)。
+        ///
+        /// <para>【§CV 修复】West/South 原来写成 SafeNorm01(−p.X, −lo, −hi), 分子分母
+        /// 同乘 −1 → 与 East/North 结果完全相同 (方向反了)。</para>
+        /// </summary>
+        public static float SlopeHeightAt(MapBox b, Vector2 p)
+        {
+            Rect2 r = b.Rect;
+            float u;
+            switch (b.SlopeAxis)
+            {
+                case SlopeAxis.East:
+                    // 沿 +X 升高: u = 0 在低端 (西), 1 在高端 (东)
+                    u = SafeNorm01(p.X, r.Position.X, r.End.X);
+                    break;
+                case SlopeAxis.West:
+                    // 沿 −X 升高: 西侧 (r.Position.X) 为高端
+                    u = 1f - SafeNorm01(p.X, r.Position.X, r.End.X);
+                    break;
+                case SlopeAxis.North:
+                    // 沿 +Y (俯视) 升高: 北侧 (r.End.Y) 为高端
+                    u = SafeNorm01(p.Y, r.Position.Y, r.End.Y);
+                    break;
+                case SlopeAxis.South:
+                    // 沿 −Y 升高: 南侧 (r.Position.Y) 为高端
+                    u = 1f - SafeNorm01(p.Y, r.Position.Y, r.End.Y);
+                    break;
+                default:
+                    u = 0.5f;
+                    break;
+            }
+            float lo = System.MathF.Min(b.SlopeLow, b.SlopeHigh);
+            float hi = System.MathF.Max(b.SlopeLow, b.SlopeHigh);
+            return lo + (hi - lo) * u;
+        }
+
+        private static float SafeNorm01(float v, float lo, float hi)
+        {
+            float span = hi - lo;
+            if (System.MathF.Abs(span) < 1e-4f) return 0.5f;
+            return System.Math.Clamp((v - lo) / span, 0f, 1f);
+        }
+
         public bool SolidAtTopDown(float x, float y)
         {
             if (SolidCellsX <= 0) return false;

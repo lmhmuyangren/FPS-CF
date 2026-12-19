@@ -2034,7 +2034,7 @@ namespace IronFlow.Game
             var pts = Map.SpawnPoints(body.Team);
             if (pts.Count == 0) return;
             var p = pts[0];
-            body.GlobalPosition = MapData.TopDownToWorld(p.X, p.Y, 0.1f);
+            body.GlobalPosition = MapData.TopDownToWorld(p.X, p.Y, MapData.GroundHeightAt(Map, p) + 0.1f);
             body.Intel = session.State.GetOrCreate(body.UnitId);
         }
 
@@ -2422,7 +2422,9 @@ namespace IronFlow.Game
             var cands = new List<(Vector3 Pos, float EmptyScore, float EnemyDist)>();
             foreach (var pt in pts)
             {
-                Vector3 cand = MapData.TopDownToWorld(pt.X, pt.Y, 0.1f);
+                // 出生高度取该点地面高度 (含高台盒体/坡道) —— 与复活 (MatchMode.GroundToWorld)
+                // 共用 MapData.GroundHeightAt 这同一张高度图 (§CW)。
+                Vector3 cand = MapData.TopDownToWorld(pt.X, pt.Y, MapData.GroundHeightAt(Map, pt) + 0.1f);
 
                 float nearestOccupied = float.MaxValue;
                 foreach (var o in occupied)

@@ -70,7 +70,7 @@ func _ready() -> void:
 	else:
 		get_tree().quit(1)
 
-func SafeI(n: Node, prop: String) -> int:
+func SafeI(n, prop: String) -> int:
 	if n == null or not is_instance_valid(n) or not n.is_inside_tree():
 		return -1
 	var v: Variant = n.get(prop)

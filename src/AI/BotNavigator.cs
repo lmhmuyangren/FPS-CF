@@ -59,6 +59,28 @@ namespace IronFlow.AI
         /// <summary>坡道代价倍率: 走坡比走平地累。</summary>
         public float SlopeCostMultiplier = 1.35f;
 
+        /// <summary>
+        /// 自动栅格节点的间距 (米)。手写 nav 节点只覆盖"大路", 门洞 / 绕掩体 / 坡道口
+        /// 这些窄通路经常没有手写点 (§CV: 货场 21 个点主干只有 9 个, 盐厂更是 4/24),
+        /// 于是 A* 找不到路、机器人直接朝墙走。建图时用规则栅格补点兜底。
+        ///
+        /// <para>取 1.0 且对齐整数格点是有讲究的: SolidCells 是 1 m 格, 宽度 2 格的
+        /// 门洞只有正中那条**格线**(整数坐标 x=a+1) 满足 ±0.75 m 净空。间距 2.5 的
+        /// 栅格相位固定, 绝大多数 2 格门洞一个点都落不进去 (§CV 复核: 盐厂 B 区窄口
+        /// 两侧仍各成一块)。1 m 整数格点保证每个 2 格门洞的正中线上都有节点。</para>
+        /// </summary>
+        public float LatticeSpacing = 1.0f;
+
+        /// <summary>栅格节点之间允许直连的最大水平距离 (米)。1 m 栅格下 2.1 覆盖 8 邻域 + 2 格轴向。</summary>
+        public float LatticeLinkDistance = 2.1f;
+
+        /// <summary>
+        /// 栅格点与已有节点 (手写或已加的栅格点) 的最小间距 (米), 避免贴脸重复。
+        /// 【必须 < 栅格间距】: 原来取 1.2 > 1.0, 把每个点的轴线邻居 (间距正好 1.0) 全筛掉,
+        /// 只剩对角线相连 → 变成"棋盘格", 2 格宽门洞里排不成一条直线节点链 (§CW)。
+        /// </summary>
+        public float LatticeMinNodeDistance = 0.5f;
+
         /// <summary>是否在世界几何就绪时用物理射线复核每条候选边。</summary>
         public bool UsePhysicsVerification = true;
 
@@ -245,6 +267,8 @@ namespace IronFlow.AI
             // 现在 VerifyWithPhysics 会在剔完边后把结论写回模板, 所以这里
             // 沿用模板的值是对的; 但模板必须由 VerifyWithPhysics 写过才算数。
             _physicsVerified = graph._physicsVerified;
+            _compId = System.Array.Empty<int>();
+            _mainCompId = -1;
             return true;
         }
 
@@ -267,6 +291,11 @@ namespace IronFlow.AI
             if (_graphBuilt) return;
             _graphBuilt = true;
 
+            // 手写节点在前 (下标 < authoredCount), 自动栅格节点追加在后。两类的连边上限不同:
+            // 手写点之间沿用 MaxLinkDistance (长直大路), 栅格点只用 LatticeLinkDistance 连近邻。
+            int authoredCount = _nodes.Count;
+            if (authoredCount > 0) AppendLatticeNodes();
+
             int n = _nodes.Count;
             _adjacency.Clear();
             for (int i = 0; i < n; i++) _adjacency.Add(new List<NavEdge>(8));
@@ -285,18 +314,20 @@ namespace IronFlow.AI
                     Vector2 b = _nodeWorld[j];
                     Vector2 seg = b - a;
                     float len = seg.Length();
-                    if (len < 1e-3f || len > MaxLinkDistance) continue;
+                    float maxLink = (i >= authoredCount && j >= authoredCount)
+                        ? LatticeLinkDistance : MaxLinkDistance;
+                    if (len < 1e-3f || len > maxLink) continue;
                     Vector2 dir = seg / len;
 
                     // --- 便宜的第一道筛: 俯视栅格采样 ---
                     if (!TopDownCorridorClear(a, dir, len)) continue;
 
                     // --- 高度/坡度: 沿路径采样地图盒体, 求出地面高度曲线 ---
-                    float heightDelta = GroundHeightAlong(a, dir, len, out bool isRamp, out float maxSlope);
+                    float heightDev = GroundHeightAlong(a, dir, len, out bool isRamp, out float maxSlope);
                     if (!isRamp)
                     {
-                        // 非坡道: 高度突变超过可跨越范围 = 需要跳/无法通行
-                        if (System.MathF.Abs(heightDelta) > MaxStepHeight) continue;
+                        // 非坡道: 沿途任一点相对起点高过可跨越范围 = 踩上了掩体/高台, 不能直连
+                        if (heightDev > MaxStepHeight) continue;
                     }
                     else if (maxSlope > MaxSlopeTan)
                     {
@@ -324,6 +355,158 @@ namespace IronFlow.AI
             else LogGraphHealth();   // 未做物理复核也要能看到断连 (模板建图时)
         }
 
+        /// <summary>把共享模板上已复核 (剔过边) 的图拷进本实例 (节点表 + 邻接表)。</summary>
+        private void AdoptVerifiedGraphFrom(BotNavigator template)
+        {
+            _nodes.Clear(); _nodes.AddRange(template._nodes);
+            _nodeWorld.Clear(); _nodeWorld.AddRange(template._nodeWorld);
+            _adjacency.Clear();
+            for (int i = 0; i < template._adjacency.Count; i++)
+                _adjacency.Add(new List<NavEdge>(template._adjacency[i]));
+            _compId = System.Array.Empty<int>();
+            _mainCompId = -1;
+        }
+
+        /// <summary>主连通分量大小 (节点数; 未建图返回 0)。诊断/测试用。</summary>
+        public int MainComponentSize
+        {
+            get
+            {
+                int n = _nodes.Count;
+                if (n == 0 || _adjacency.Count != n) return 0;
+                if (_compId.Length != n) ComputeComponents();
+                return _mainCompSize;
+            }
+        }
+
+        /// <summary>连通分量个数 (未建图返回 0)。诊断/测试用。</summary>
+        public int ComponentCount
+        {
+            get
+            {
+                int n = _nodes.Count;
+                if (n == 0 || _adjacency.Count != n) return 0;
+                if (_compId.Length != n) ComputeComponents();
+                return _compCount;
+            }
+        }
+
+        /// <summary>这份图是否已经过物理射线复核。</summary>
+        public bool IsPhysicsVerified => _physicsVerified;
+
+        /// <summary>
+        /// 规则栅格补点: 在地图边界内按 <see cref="LatticeSpacing"/> 采样, 只保留
+        /// "站得下" 的点 (中心及周围 8 个方向 Clearance 内都不是实心格), 追加到节点表末尾 (无标签)。
+        ///
+        /// <para>【为什么需要 (§CV)】手写 nav 节点是给"大路"画的, 宽度 ≤ 2 格的通道
+        /// (门洞、掩体间的缝、坡道口) 常常没点; A* 在没有节点覆盖的通道上找不到跨区边,
+        /// 于是 FindPath 返回空表 → 机器人直线撞墙。栅格点不依赖地图作者画点,
+        /// 只为连通性兜底; 边仍要过走廊 / 高度 / 物理射线三道筛子, 不会穿墙。</para>
+        ///
+        /// <para>落点筛选 (四道):
+        /// ① 9 偏移 (轴向 ±Clearance, 对角 ±0.73·Clearance) 都不在 SolidCells;
+        /// ② 脚下高度不是"非 platform 盒体"的顶面 (护栏 4.2 / 矮墙 1.25 / 箱桶顶 1.0~1.1 → 不放点);
+        /// ③ 邻域高差: 周围 Clearance 内任一点与脚下高差 ≤ MaxStepHeight (掩体棱线上、台面边缘不放点;
+        ///    缓坡相邻点高差只有 ~0.2, 不受影响);
+        /// ④ 离已有节点 (手写或先加的栅格点) ≥ LatticeMinNodeDistance (必须 < 间距, 否则退化成棋盘格)。</para>
+        /// </summary>
+        private void AppendLatticeNodes()
+        {
+            var map = _map;
+            Rect2 bounds = map.Bounds;
+            float x0 = bounds.Position.X, y0 = bounds.Position.Y;
+            float x1 = bounds.End.X, y1 = bounds.End.Y;
+
+            float spacing = System.MathF.Max(0.25f, LatticeSpacing);
+            // 边界内缩: 外墙厚 1.2 m, 再留一点余量, 不往墙根上放点
+            const float inset = 1.5f;
+            float usableX = x1 - x0 - inset * 2f;
+            float usableY = y1 - y0 - inset * 2f;
+            if (usableX <= 0f || usableY <= 0f) return;
+
+            // 间距 ≈ 1 时把点对齐到整数格线 (1 m 格的门洞中心线就是整数坐标);
+            // 间距不是整数时退化为从内缩边界起排。
+            bool integerGrid = System.MathF.Abs(spacing - System.MathF.Round(spacing)) < 1e-3f;
+            float startX = integerGrid ? System.MathF.Ceiling(x0 + inset) : x0 + inset;
+            float startY = integerGrid ? System.MathF.Ceiling(y0 + inset) : y0 + inset;
+            float endX = x1 - inset, endY = y1 - inset;
+
+            // 站得下判定用的 9 个偏移 (中心 + 8 方向, 与走廊检查的 Clearance 同一量级)
+            float c = Clearance;
+            float d = c * 0.73f;   // 对角线 ≈ 0.55 (c = 0.75 时)
+            Vector2[] offsets =
+            {
+                new(0f, 0f),
+                new(c, 0f), new(-c, 0f), new(0f, c), new(0f, -c),
+                new(d, d), new(-d, d), new(d, -d), new(-d, -d),
+            };
+
+            float minDist2 = LatticeMinNodeDistance * LatticeMinNodeDistance;
+            int added = 0;
+            for (int iy = 0; ; iy++)
+            {
+                float y = startY + iy * spacing;
+                if (y > endY + 1e-3f) break;
+                for (int ix = 0; ; ix++)
+                {
+                    float x = startX + ix * spacing;
+                    if (x > endX + 1e-3f) break;
+                    Vector2 p = new(x, y);
+
+                    bool clear = true;
+                    for (int k = 0; k < offsets.Length; k++)
+                    {
+                        Vector2 q = p + offsets[k];
+                        if (map.SolidAtTopDown(q.X, q.Y)) { clear = false; break; }
+                    }
+                    if (!clear) continue;
+
+                    // 不站在"非台面盒体"的顶上: 护栏 / 玻璃 / 矮墙 / 箱 / 桶 / 路障的顶面
+                    // 也会被 GroundHeightAt 当成可站立高度 (如 4.2 = 护栏顶, 1.25 = 矮墙顶)。
+                    // 只有 platform 材质的台面 (塔基 / 回廊) 是真正的通路, 其余顶面上放点
+                    // 只会得到一堆与地面高差 > MaxStepHeight 的孤立噪声节点。
+                    float hHere = GroundHeightAt(p);
+                    bool onJunkTop = false;
+                    foreach (var b in map.Boxes)
+                    {
+                        if (b.IsSlope || !b.Rect.HasPoint(p)) continue;
+                        if (System.MathF.Abs(b.Top - hHere) > 0.02f) continue;
+                        if (b.Material != "platform") { onJunkTop = true; break; }
+                    }
+                    if (onJunkTop) continue;
+
+                    // 邻域高差筛: 周围 Clearance 内任意一点的地面高度与脚下差超过 MaxStepHeight
+                    // (踩上了箱子/矮墙/坡道侧面) 或低出一截 (站在台面边缘, 一步之外就是悬崖)
+                    // → 不放点。SolidCells 不含矮掩体/坡道, 只靠它筛会让节点落在掩体棱线上,
+                    // 物理复核时贴着棱线的射线被削掉 → 一堆"孤立节点" (盐厂 §CW 复核)。
+                    // 缓坡相邻点高差只有 ~0.2, 在 MaxStepHeight 之内, 坡道点不受影响。
+                    bool stepOk = true;
+                    for (int k = 1; k < offsets.Length; k++)
+                    {
+                        Vector2 q = p + offsets[k];
+                        if (System.MathF.Abs(GroundHeightAt(q) - hHere) > MaxStepHeight) { stepOk = false; break; }
+                    }
+                    if (!stepOk) continue;
+
+                    // 贴脸重复: 与已有节点 (手写 / 先前追加的栅格点) 太近就跳过
+                    bool near = false;
+                    for (int i = 0; i < _nodeWorld.Count; i++)
+                    {
+                        if (_nodeWorld[i].DistanceSquaredTo(p) < minDist2) { near = true; break; }
+                    }
+                    if (near) continue;
+
+                    _nodes.Add(new NavNode { Id = $"lg_{x:0.0}_{y:0.0}", Pos = p, Tags = new List<string>() });
+                    _nodeWorld.Add(p);
+                    added++;
+                }
+            }
+
+            if (added > 0)
+                GD.Print($"[Nav][栅格] 手写节点 {_nodes.Count - added} 个, 追加栅格节点 {added} 个 " +
+                         $"(间距 {spacing} m, 连边上限 {LatticeLinkDistance} m)");
+        }
+
         /// <summary>
         /// 用世界几何射线复核已建好的边, 剔掉"栅格说能走但实际有墙"的边。
         ///
@@ -344,7 +527,20 @@ namespace IronFlow.AI
             var template = _graphTemplate;
             if (template != null && !ReferenceEquals(template, this))
             {
-                if (template._physicsVerified) return;   // 别的机器人已经复核过了
+                if (template._physicsVerified)
+                {
+                    // 【本实例的副本还没换成复核过的版本】
+                    // AttachSharedGraph 是在模板复核**之前**做的深拷贝 (9 个机器人几乎同时
+                    // attach)。第一个机器人复核完把剔过边的图写回模板, 其余 8 个实例手里
+                    // 还是那份没剔边的副本 —— 以前这里直接 return, 于是 8/9 的机器人一直
+                    // 用着"能穿掩体"的旧边 (§CV 复核时发现)。现在把模板的复核结果拷进来。
+                    if (!_physicsVerified)
+                    {
+                        AdoptVerifiedGraphFrom(template);
+                        _physicsVerified = true;
+                    }
+                    return;   // 复核本身别的机器人已经做过了
+                }
             }
             else if (_physicsVerified) return;
 
@@ -468,7 +664,74 @@ namespace IronFlow.AI
         {
             int n = _adjacency.Count;
             if (n == 0) return;
+            ComputeComponents();
+            if (n != _nodes.Count) return;   // 防御: 邻接表与节点表不一致时不打 (状态坏了, 由别处报)
 
+            int comps = _compCount, bestId = _mainCompId, bestSize = _mainCompSize;
+            var comp = _compId;
+            var isolated = new System.Collections.Generic.List<string>();
+            var outside = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < n; i++)
+            {
+                string id = _nodes[i].Id;
+                if (_adjacency[i].Count == 0) isolated.Add(id);
+                else if (comp[i] != bestId) outside.Add(id);
+            }
+
+            int edges = _degreeSum / 2;
+            if (isolated.Count == 0 && outside.Count == 0)
+            {
+                GD.Print($"[Nav][健康度] 节点 {n}, 无向边 {edges}, 全图连通 ✓");
+                return;
+            }
+            GD.PrintErr($"[Nav][健康度] 节点 {n}, 无向边 {edges}, 分量 {comps}, 主分量 {bestSize}/{n}; " +
+                        $"孤立({isolated.Count})=[{NameList(isolated)}]; " +
+                        $"主分量外({outside.Count})=[{NameList(outside)}]");
+
+            // 【只打"主分量之外"的细节】
+            // 加了自动栅格节点后主分量有几百个节点 / 几千条边, 把主分量的成员表和整张
+            // 边表全打出来是几十万字符的噪声 (还会拖慢日志)。排障只需要看断掉的那几块:
+            // 主分量外节点之间的边 + 每个小分量的成员。
+            var edgeList = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < n; i++)
+            {
+                if (comp[i] == bestId) continue;
+                foreach (var e in _adjacency[i])
+                    if (e.ToIndex >= 0 && e.ToIndex < n && i < e.ToIndex)
+                        edgeList.Add(_nodes[i].Id + "-" + _nodes[e.ToIndex].Id);
+            }
+            if (edgeList.Count > 0) GD.Print("[Nav][断块边] " + string.Join(" ", edgeList));
+            for (int c = 0; c < comps; c++)
+            {
+                if (c == bestId) continue;
+                var members = new System.Collections.Generic.List<string>();
+                for (int i = 0; i < n; i++)
+                {
+                    if (comp[i] != c) continue;
+                    members.Add($"{_nodes[i].Id}({_adjacency[i].Count})");
+                }
+                GD.Print($"[Nav][断块 {c}] {members.Count}: {NameList(members, 64)}");
+            }
+        }
+
+        /// <summary>诊断列表截断: 最多列出 <paramref name="cap"/> 项, 其余写成 "+N 个"。</summary>
+        private static string NameList(System.Collections.Generic.List<string> items, int cap = 16)
+        {
+            if (items.Count <= cap) return string.Join(", ", items);
+            return string.Join(", ", items.GetRange(0, cap)) + $", …(+{items.Count - cap})";
+        }
+
+        // 连通分量缓存 (供 NearestNodeIndex 优先选主分量节点) —— 由 ComputeComponents 写入
+        private int[] _compId = System.Array.Empty<int>();
+        private int _mainCompId = -1;
+        private int _compCount;
+        private int _mainCompSize;
+        private int _degreeSum;
+
+        /// <summary>按当前邻接表算连通分量。结果缓存在 _compId 等字段。</summary>
+        private void ComputeComponents()
+        {
+            int n = _adjacency.Count;
             var comp = new int[n];
             for (int i = 0; i < n; i++) comp[i] = -1;
             var q = new System.Collections.Generic.Queue<int>();
@@ -491,44 +754,8 @@ namespace IronFlow.AI
                 }
                 if (size > bestSize) { bestSize = size; bestId = cid; }
             }
-
-            var isolated = new System.Collections.Generic.List<string>();
-            var outside = new System.Collections.Generic.List<string>();
-            for (int i = 0; i < n; i++)
-            {
-                string id = i < _nodes.Count ? _nodes[i].Id : ("#" + i);
-                if (_adjacency[i].Count == 0) isolated.Add(id);
-                else if (comp[i] != bestId) outside.Add(id);
-            }
-
-            int edges = degreeSum / 2;
-            if (isolated.Count == 0 && outside.Count == 0)
-            {
-                GD.Print($"[Nav][健康度] 节点 {n}, 无向边 {edges}, 全图连通 ✓");
-                return;
-            }
-            GD.PrintErr($"[Nav][健康度] 节点 {n}, 无向边 {edges}, 分量 {comps}, 主分量 {bestSize}/{n}; " +
-                        $"孤立({isolated.Count})=[{string.Join(", ", isolated)}]; " +
-                        $"主分量外({outside.Count})=[{string.Join(", ", outside)}]");
-            var edgeList = new System.Collections.Generic.List<string>();
-            for (int i = 0; i < n; i++)
-                foreach (var e in _adjacency[i])
-                    if (i < e.ToIndex && e.ToIndex < n)
-                        edgeList.Add((i < _nodes.Count ? _nodes[i].Id : "#" + i) + "-" +
-                                     (e.ToIndex < _nodes.Count ? _nodes[e.ToIndex].Id : "#" + e.ToIndex));
-            GD.Print("[Nav][边] " + string.Join(" ", edgeList));
-            // 每个分量列出成员 + 成员之间的度数 (排障用: 一眼看出哪几个点连在一起、哪几个点断了)
-            for (int c = 0; c < comps; c++)
-            {
-                var members = new System.Collections.Generic.List<string>();
-                for (int i = 0; i < n; i++)
-                {
-                    if (comp[i] != c) continue;
-                    string id = i < _nodes.Count ? _nodes[i].Id : ("#" + i);
-                    members.Add($"{id}({_adjacency[i].Count})");
-                }
-                GD.Print($"[Nav][分量 {c}] {members.Count}: {string.Join(" ", members)}");
-            }
+            _compId = comp; _mainCompId = bestId; _compCount = comps;
+            _mainCompSize = bestSize; _degreeSum = degreeSum;
         }
 
         /// <summary>
@@ -548,9 +775,13 @@ namespace IronFlow.AI
 
             target._nodeWorld.Clear();
             target._nodeWorld.AddRange(_nodeWorld);
+            target._nodes.Clear();
+            target._nodes.AddRange(_nodes);   // 含自动栅格节点 (若本实例是独立建图, 顺序与模板一致)
 
             target._graphBuilt = true;
             target._physicsVerified = true;
+            target._compId = System.Array.Empty<int>();   // 邻接表变了, 分量缓存作废
+            target._mainCompId = -1;
         }
 
         /// <summary>邻接表总度数 (双向计数之和)。用来观测剔边前后的差别。</summary>
@@ -581,16 +812,19 @@ namespace IronFlow.AI
         }
 
         /// <summary>
-        /// 沿路径求地面高度曲线。返回起点到终点的高度差。
-        /// <paramref name="isRamp"/> = 路径上确实踩到了坡道 (<see cref="MapBox.IsSlope"/>)。
+        /// 沿路径求地面高度曲线。<paramref name="isRamp"/> = 路径上确实踩到了坡道 (<see cref="MapBox.IsSlope"/>)。
+        /// 返回**相对起点高度的最大偏离** max|h − h0| (不是终点−起点: 翻过一只 1.1m 箱子再落回地面
+        /// 净差是 0, 只看净差会把"翻掩体"当成平地放行 —— 字符串拉直 Simplify 正是这样给机器人
+        /// 拉出一条穿箱直线的)。
         /// </summary>
         private float GroundHeightAlong(Vector2 a, Vector2 dir, float len, out bool isRamp, out float maxSlope)
         {
-            isRamp = false;
+            isRamp = RampAt(a) != null;
             maxSlope = 0f;
 
             float h0 = GroundHeightAt(a);
             float hPrev = h0;
+            float maxDev = 0f;
             int steps = System.Math.Max(4, (int)(len / 0.5f));
 
             for (int i = 1; i <= steps; i++)
@@ -602,97 +836,23 @@ namespace IronFlow.AI
                 // 检测这段是否踩在坡道上
                 if (!isRamp && RampAt(p) != null) isRamp = true;
 
+                float dev = System.MathF.Abs(h - h0);
+                if (dev > maxDev) maxDev = dev;
+
                 float segLen = len / steps;
                 float slope = System.MathF.Abs(h - hPrev) / System.MathF.Max(0.01f, segLen);
                 if (slope > maxSlope) maxSlope = slope;
                 hPrev = h;
             }
 
-            return hPrev - h0;
+            return maxDev;
         }
 
         /// <summary>
-        /// 求某俯视点的可行走地面高度。
-        /// 规则: 取所有"底面 <= 该点可站立上限"的盒体顶面的最大值 (即站在最高的那个面上);
-        /// 没有任何盒体覆盖时取地图地面 (floors 里覆盖该点的最大 top, 默认 0)。
+        /// 求某俯视点的可行走地面高度 (与出生/复活共用的同一张高度图, 见
+        /// <see cref="MapData.GroundHeightAt"/>): 地面片 + 盒体顶面 (坡道插值) 取最高。
         /// </summary>
-        public float GroundHeightAt(Vector2 topDown)
-        {
-            float best = float.NegativeInfinity;
-            var map = _map;
-
-            // 先看地面片
-            foreach (var f in map.Floors)
-            {
-                if (!f.Rect.HasPoint(topDown)) continue;
-                if (f.Top > best) best = f.Top;
-            }
-
-            // 再看盒体 (平台/坡道)。坡道按线性插值求高度。
-            foreach (var b in map.Boxes)
-            {
-                if (!b.Rect.HasPoint(topDown)) continue;
-                if (b.IsSlope)
-                {
-                    float h = SlopeHeightAt(b, topDown);
-                    if (h > best) best = h;
-                }
-                else
-                {
-                    // 平台: 顶面就是可站立高度
-                    if (b.Top > best) best = b.Top;
-                }
-            }
-
-            return float.IsNegativeInfinity(best) ? 0f : best;
-        }
-
-        /// <summary>坡道在给定俯视点的插值高度。</summary>
-        private static float SlopeHeightAt(MapBox b, Vector2 p)
-        {
-            Rect2 r = b.Rect;
-            float u;
-            switch (b.SlopeAxis)
-            {
-                case SlopeAxis.East:
-                    // 沿 +X 升高: u = 0 在低端 (西), 1 在高端 (东)
-                    u = SafeNorm01(p.X, r.Position.X, r.End.X);
-                    break;
-                case SlopeAxis.West:
-                    // 沿 -X 升高: 西侧 (r.Position.X) 为高端
-                    //
-                    // 【原来写 SafeNorm01(-p.X, -r.Position.X, -r.End.X) —— 这是错的】
-                    // (v−lo)/(hi−lo) 把 v、lo、hi 同时取负, 分子分母同乘 −1 → 结果
-                    // **与 East 分支完全相同** (u 仍是 0 在西端、1 在东端) ⇒
-                    // West 被当成 East 算。South 分支同病 (被当成 North)。
-                    // 证据: 物理楔形 (MapBuilder.BuildWedge) 对 slope west 是"西侧高",
-                    // 而导航高度图把它当"东侧高" —— 两者对同一条坡道的坡度方向相反,
-                    // 机器人寻路高度剖面与真实可走几何对不上 (ISSUES_LOG §CV)。
-                    u = 1f - SafeNorm01(p.X, r.Position.X, r.End.X);
-                    break;
-                case SlopeAxis.North:
-                    // 沿 +Y (俯视) 升高: 北侧 (r.End.Y) 为高端
-                    u = SafeNorm01(p.Y, r.Position.Y, r.End.Y);
-                    break;
-                case SlopeAxis.South:
-                    // 沿 -Y 升高: 南侧 (r.Position.Y) 为高端
-                    u = 1f - SafeNorm01(p.Y, r.Position.Y, r.End.Y);
-                    break;
-                default:
-                    u = 0.5f;
-                    break;
-            }
-            float lo = System.MathF.Min(b.SlopeLow, b.SlopeHigh);
-            float hi = System.MathF.Max(b.SlopeLow, b.SlopeHigh);
-            return lo + (hi - lo) * u;
-        }
-
-        private static float SafeNorm01(float v, float lo, float hi)
-        {
-            float span = hi - lo;
-            if (System.MathF.Abs(span) < 1e-4f) return 0.5f;
-            return System.Math.Clamp((v - lo) / span, 0f, 1f);
-        }
+        public float GroundHeightAt(Vector2 topDown) => MapData.GroundHeightAt(_map, topDown);
 
         /// <summary>找到覆盖该点的坡道盒体 (没有则 null)。</summary>
         public MapBox? RampAt(Vector2 topDown)
@@ -969,20 +1129,35 @@ namespace IronFlow.AI
             _openHeap[b] = t; _openKey[b] = k;
         }
 
-        /// <summary>离俯视点最近的节点下标 (找不到返回 -1)。</summary>
+        /// <summary>
+        /// 离俯视点最近的节点下标 (找不到返回 -1)。优先选**主连通分量**里的节点。
+        ///
+        /// <para>【为什么不能只比距离 (§CV)】加了自动栅格节点后, 地图上会有一些孤点
+        /// (矮箱/护栏顶上的点、被物理复核剔光边的点)。如果起点或终点吸附到孤点上,
+        /// A* 一步都走不出去 → FindPath 返回空表 → 机器人直线撞墙 (又变回 §CV 之前
+        /// 的"AI 笨")。孤点按俯视距离可能比地面节点更近, 所以必须把"是否在主干上"
+        /// 作为第一优先, 距离作为第二优先。</para>
+        /// </summary>
         public int NearestNodeIndex(Vector2 topDown)
         {
-            if (_nodes.Count == 0) return -1;
-            int best = -1;
-            float bestD = float.MaxValue;
-            for (int i = 0; i < _nodes.Count; i++)
+            int n = _nodes.Count;
+            if (n == 0) return -1;
+            if (_compId.Length != n || _adjacency.Count != n) ComputeComponents();
+
+            int bestMain = -1, bestAny = -1;
+            float bestMainD = float.MaxValue, bestAnyD = float.MaxValue;
+            bool hasComp = _compId.Length == n && _mainCompId >= 0;
+            for (int i = 0; i < n; i++)
             {
                 float d = topDown.DistanceTo(_nodeWorld[i]);
-                if (d >= bestD) continue;
-                bestD = d;
-                best = i;
+                if (d < bestAnyD) { bestAnyD = d; bestAny = i; }
+                if (hasComp && _compId[i] == _mainCompId && d < bestMainD)
+                {
+                    bestMainD = d;
+                    bestMain = i;
+                }
             }
-            return best;
+            return bestMain >= 0 ? bestMain : bestAny;
         }
 
         /// <summary>
@@ -1017,10 +1192,8 @@ namespace IronFlow.AI
         /// <summary>高度剖面是否可通行 (与建图用同一套判据)。</summary>
         private bool HeightProfileOk(Vector2 a, Vector2 dir, float len)
         {
-            bool isRamp = false;
-            float maxSlope = 0f;
-            float delta = GroundHeightAlong(a, dir, len, out isRamp, out maxSlope);
-            if (!isRamp) return System.MathF.Abs(delta) <= MaxStepHeight;
+            float dev = GroundHeightAlong(a, dir, len, out bool isRamp, out float maxSlope);
+            if (!isRamp) return dev <= MaxStepHeight;
             return maxSlope <= MaxSlopeTan;
         }
 
