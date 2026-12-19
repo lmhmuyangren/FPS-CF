@@ -93,6 +93,13 @@ namespace IronFlow.Game
         {
             Bus.ClearAll();
             State.Clear();
+
+            // 【AudioBus 是常驻节点, ClearAll 会把它的订阅一起清掉】
+            //
+            // AudioBus 在 _EnterTree 里只 Subscribe 一次 (挂在 GameSession 下, 跨场景常驻);
+            // 它的 ResolveBus() 注释写着"下一次发声前自动重挂", 但那个函数从没被调用过。
+            // 一旦真的 ClearAll, 下一局会整局静音。这里显式让它重新挂上。
+            IronFlow.Audio.AudioBus.Instance?.ResubscribeAfterBusReset();
         }
     }
 

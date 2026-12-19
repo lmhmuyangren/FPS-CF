@@ -348,6 +348,25 @@ npm run play
 **绝不**从任何 CrossFire 相关来源取素材。
 ---
 
+## 版本 0.2.1（2026-12-19）
+
+**修复 QA 真实试玩报告的两条 P0（见 [`docs/QA_TODO.md`](docs/QA_TODO.md)）：**
+
+- **#1 主菜单入口（§CY）**：`main_menu.tscn` 里 `Layout/Panel` 直属的空 `StartBtn` 是 PanelContainer
+  的子节点 → 被容器铺满整个选项区，盖住地图/模式/人数下拉框和说明文字（点可见的「开始对局」没反应，
+  点下拉框反而直接开局）。已删除隐形节点，可见按钮改名 `Layout/BtnRow/StartBtn` 并接 `StartMatch`；
+  同步更新全部测试/截图脚本路径；新增 `test:menu`（结构断言 + 真实注入鼠标点下拉框不开局/命中 MapOpt + 按开始才进 Match）。
+- **#2 第二局结束必崩（§CY）**：事件总线清理 `GameSession.ResetForNewMatch()` 从未被调用 →
+  场景重载后上一局 HudRoot 等订阅者（已释放的 C# 包装）仍挂在进程级 `EventBus` 上 →
+  第二局 `MatchEnd` 发布时抛 `ObjectDisposedException`，本局结算横幅与 4 秒自动重开全被跳过。
+  现在 `MatchRunner._Ready` 开头调用 `ResetForNewMatch()`（`Bus.ClearAll()` + `State.Clear()`），
+  并让常驻的 `AudioBus` 在总线清空后自动重挂订阅（`ResubscribeAfterBusReset`，否则下一局整局静音）；
+  `HudRoot.MatchResultHeadline` 暴露给测试读；新增 `test:rematch`（首局 → 重载 → 第二局打到结束 →
+  断言结算横幅出现 + 自动重开）。
+- 测试入口增至 18 个：`npm run test:menu`、`npm run test:rematch`（都已实跑通过）。
+
+---
+
 ## 版本 0.2.0（2026-12-19）
 
 **里程碑：真实窗口试玩反馈落地 + 导航图重建 + 独立 QA 报告入库。**

@@ -121,14 +121,11 @@ theme_override_colors/font_color = Color(0.72, 0.78, 0.86, 1)
 theme_override_font_sizes/font_size = 14
 text = "载入中..."
 
-[node name="StartBtn" type="Button" parent="Layout/Panel"]
-layout_mode = 2
-
 [node name="BtnRow" type="HBoxContainer" parent="Layout"]
 layout_mode = 2
 theme_override_constants/separation = 12
 
-[node name="StartBtn2" type="Button" parent="Layout/BtnRow"]
+[node name="StartBtn" type="Button" parent="Layout/BtnRow"]
 layout_mode = 2
 size_flags_horizontal = 3
 custom_minimum_size = Vector2(0, 48)

@@ -32,7 +32,7 @@ func _ready() -> void:
 	await get_tree().process_frame
 	await _shot("01_main_menu.png")
 
-	var btn: Node = menu.get_node_or_null("Layout/Panel/StartBtn")
+	var btn: Node = menu.get_node_or_null("Layout/BtnRow/StartBtn")
 	if btn == null:
 		push_error("[Shot] 找不到开始按钮"); get_tree().quit(1); return
 	btn.pressed.emit()

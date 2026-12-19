@@ -451,6 +451,17 @@ namespace IronFlow.Audio
             bus.MatchEnd -= OnMatchEnd;
         }
 
+        /// <summary>
+        /// 事件总线被清理 (GameSession.ResetForNewMatch → Bus.ClearAll) 后重新挂上订阅。
+        /// GameSession 在每局 MatchRunner._Ready 开头调 ResetForNewMatch; AudioBus 是常驻节点
+        /// (_EnterTree 只跑一次), 不重挂的话 ClearAll 之后整局没有任何音效。
+        /// </summary>
+        public void ResubscribeAfterBusReset()
+        {
+            Unsubscribe();
+            Subscribe();
+        }
+
         /// <summary>GameSession 换局时会 ClearAll()。这里在下一次发声前自动重挂。</summary>
         private EventBus? ResolveBus()
         {

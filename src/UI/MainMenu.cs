@@ -61,8 +61,7 @@ namespace IronFlow.UI
             //     │             ├ SizeRow/SizeLbl, SizeRow/SizeOpt
             //     │             ├ NetRow/NetLbl, NetRow/NetChk
             //     │             └ Desc
-            //     │   (Panel 直属) StartBtn
-            //     └ BtnRow ├ StartBtn2 / SettingsBtn / QuitBtn
+            //     └ BtnRow ├ StartBtn / SettingsBtn / QuitBtn
             const string VBox = "Layout/Panel/Margin/VBox";
 
             _title = GetNode<Label>("Layout/Title");
@@ -82,9 +81,15 @@ namespace IronFlow.UI
             _mapOpt.Select(0);
             _modeOpt.Select(0);
 
-            // StartBtn 在 Panel 直属; QuitBtn 在 BtnRow (不在 Panel 里) —— 这两个路径不同,
-            // 之前都写成 Layout/Panel/..., QuitBtn 因此找不到。
-            GetNode<Button>("Layout/Panel/StartBtn").Pressed += StartMatch;
+            // 【§CY 主菜单按钮接线修正】
+            //
+            // 原来 Panel 里还有一个空的 `Layout/Panel/StartBtn` (PanelContainer 直属子节点):
+            // 容器会把所有子 Control 都铺满整个内容区 → 这个"隐形按钮"盖在地图/模式/人数
+            // 下拉框和说明文字上, 点可见的 `开始对局`(StartBtn2) 没反应, 点下拉框反而直接开局
+            // (QA 报告 #1, P0)。现在: 隐形 StartBtn 已从 main_menu.tscn 删除, 可见按钮
+            // 改名 StartBtn 并接上 StartMatch; 回归测试 tests/SmokeTest/menu.tscn 钉住:
+            // 选项区里没有 Button 子节点、选选项不开局、按 StartBtn 才开局。
+            GetNode<Button>("Layout/BtnRow/StartBtn").Pressed += StartMatch;
             GetNode<Button>("Layout/BtnRow/QuitBtn").Pressed += () => GetTree().Quit();
 
             // ---- 设置面板 ----

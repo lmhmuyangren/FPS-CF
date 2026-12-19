@@ -33,7 +33,7 @@ func _ready() -> void:
 		print("[Mode2] 已选模式: ", modeOpt.get_item_text(1))
 
 	await get_tree().process_frame
-	var startBtn: Button = menu.get_node_or_null("Layout/Panel/StartBtn")
+	var startBtn: Button = menu.get_node_or_null("Layout/BtnRow/StartBtn")
 	if startBtn == null:
 		push_error("[Mode2] 找不到 StartBtn")
 		get_tree().quit(1)

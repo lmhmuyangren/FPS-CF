@@ -6535,3 +6535,30 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
   #8 `214aff8` §CW、#19 部分 `ec480cb`）。
 - 验证：全量 `test:all`（testall8）EXIT=0：16 个测试全过（bomb 爆破阶段/下包、tdmwin 完整对局 50 分收尾、
   play 17 项、playertakehit 受击验收、smoke/map2 `[NavCheck]` 全图连通 + 红→蓝出生点可达、perf 0 失败）。
+
+---
+
+## §CY QA 真实试玩两条 P0：主菜单入口 + 第二局结束事件总线残留（2026-12-19，QA_TODO #1/#2，v0.2.1）
+
+- **#1 主菜单「开始对局」可见按钮点不动；点下拉框/说明文字反而直接开局**
+  - 根因：`scenes/main_menu.tscn` 里 `Layout/Panel/StartBtn` 是 PanelContainer 的直属空按钮 —— 容器会把所有子
+    Control 铺满内容区 → 隐形按钮盖在地图/模式/人数下拉框和说明文字上；`MainMenu.cs` 只给它接了 `StartMatch`，
+    可见按钮 `StartBtn2`（BtnRow 里）根本没接线。
+  - 修：删除 `Layout/Panel/StartBtn`；可见按钮改名 `Layout/BtnRow/StartBtn` 并 `Pressed += StartMatch`
+    （`src/UI/MainMenu.cs`）；全部测试与 `scripts/shot.gd` 的路径同步为 `Layout/BtnRow/StartBtn`。
+  - 回归：新增 `tests/SmokeTest/menu.tscn`（`test:menu`）——断言可见按钮存在/可见/文案；`Layout/Panel` 直属子节点
+    只有 `Margin`；用 `Input.parse_input_event` 真实鼠标点 MapOpt 中心 → hovered=MapOpt、popup 打开、**不开局**；
+    选选项不开局；`StartBtn.pressed` 才切到 Match。实测通过。
+- **#2 同一进程第二局结束必抛异常 → 无结算横幅、不重开、卡死**
+  - 根因：进程级 `GameSession.Bus` 上残留着上一局场景节点（HudRoot / 探针 / 雷达 / 计分板 / KillFeed 等）的订阅；
+    `GameSession.ResetForNewMatch()`（内有 `Bus.ClearAll()`）此前**全仓库零调用**。第二局 `EndMatch` →
+    `Publish(MatchEndEvent)` 先调到已释放的旧 HudRoot.ShowMatchResult → `ObjectDisposedException` 在多播链中抛出
+    → 本局横幅与 `OnMatchEnd`（4 秒 `ReloadCurrentScene`）都被跳过。`TrajectoryProbe` 的残留订阅同因解决。
+  - 修：`MatchRunner._Ready` 最开头（任何本局订阅之前）调 `session.ResetForNewMatch()`；
+    `GameSession.ResetForNewMatch` 在 `Bus.ClearAll()` 后调 `AudioBus.ResubscribeAfterBusReset()`
+    —— AudioBus 是常驻节点、只在 `_EnterTree` 订阅一次（原 `ResolveBus()` 注释的"下次发声自动重挂"从未被调用），
+    不重挂会整局静音；`HudRoot` 新增标量 `MatchResultHeadline` 供测试读取。
+  - 回归：新增 `tests/SmokeTest/rematch.tscn`（`test:rematch`）——首局就绪 → `reload_current_scene()`（等价第一局自动重开）
+    → 第二局 12× 加速打到 MatchOver（18.5 s）→ 断言 `MatchResultHeadline` 非空（"胜利"）→ 3.7 s 后自动重载出下一局。
+    实测输出：`[Rematch] 第二局结算+自动重开回归通过`。
+- 说明：本次发布只含上述两条 P0 修复 + 两个测试入口；其余 QA 待办仍在 `docs/QA_TODO.md`。

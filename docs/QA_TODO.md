@@ -16,13 +16,13 @@
 
 ## 1. P0（阻断级，优先修）
 
-- [ ] **#1 主菜单「开始对局」可见按钮点不动；点下拉框/说明文字反而直接开局**
+- [x] **#1 主菜单「开始对局」可见按钮点不动；点下拉框/说明文字反而直接开局** —— 已修（§CY，v0.2.1）：删除 Panel 下隐形 `StartBtn`，可见按钮 `Layout/BtnRow/StartBtn` 接 `StartMatch`；回归 `test:menu`。
   - 现象：点 `开始对局` 只有焦点高亮；点「地图/模式/人数」任一控件直接用默认配置开局 → 鼠标选不了图和模式。键盘路径（Tab → Enter → 方向键 → Enter）可用。
   - 根因：`scenes/main_menu.tscn` 里空的 `Layout/Panel/StartBtn`（470,289 660×297）盖住整个选项面板，`src/UI/MainMenu.cs` 只给它接了 `StartMatch`；可见按钮 `StartBtn2` 没接线。
   - 修法：`StartBtn2` 接 `StartMatch`；删掉/缩小隐形 `StartBtn`；检查下拉框点击不再落到 `StartBtn` 上。
   - 验收：真实窗口点可见按钮开局；用鼠标能依次选地图、模式、人数后再开局。
 
-- [ ] **#2 同一进程第二局结束必抛异常 → 无结算横幅、不重开、卡死**
+- [x] **#2 同一进程第二局结束必抛异常 → 无结算横幅、不重开、卡死** —— 已修（§CY，v0.2.1）：`MatchRunner._Ready` 开头 `session.ResetForNewMatch()`（`Bus.ClearAll` 接上；`AudioBus.ResubscribeAfterBusReset` 防静音）；回归 `test:rematch`。
   - 现象：第一局正常结算并自动重开；第二局到时间/比分上限时只有顶部小字，无横幅不重开，机器人继续打，只能 ESC。
   - 根因：进程级 `EventBus` 单例残留上一局订阅者；`GameSession.ResetForNewMatch()` 里的 `Bus.ClearAll()` 全仓库零调用；`HudRoot.ShowMatchResult` 在 `EventBus.Publish(MatchEndEvent)` 时抛 `ObjectDisposedException`（`MatchRunner.cs:2109`），异常发生在 `OnMatchEnd` 之前。`TrajectoryProbe` 同类残留（上一局玩家一发没开时，第二局首发射击触发）。
   - 修法：场景重载/新对局开始时清理总线订阅（或 `ClearAll` 接上）；`TrajectoryProbe` 退订或判 `IsInstanceValid`。

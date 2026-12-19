@@ -25,7 +25,7 @@ func _ready() -> void:
 	if modeOpt.get_item_count() >= 2:
 		modeOpt.select(1)
 	await get_tree().process_frame
-	menu.get_node_or_null("Layout/Panel/StartBtn").pressed.emit()
+	menu.get_node_or_null("Layout/BtnRow/StartBtn").pressed.emit()
 	for i in 10:
 		await get_tree().process_frame
 

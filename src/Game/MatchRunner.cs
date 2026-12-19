@@ -93,6 +93,18 @@ namespace IronFlow.Game
                 return;
             }
 
+            // 【§CY 先清上一局的残留 (§QA #2, P0)】
+            //
+            // 事件总线是进程级单例 (GameSession.Bus)。上一局的 HudRoot / 探针 / 雷达 / 计分板
+            // 都在上面挂了订阅, 场景重载后这些节点已被释放 (C# 包装已 Dispose), 但委托还留在
+            // 总线里。第二局 EndMatch → Publish(MatchEndEvent) 时先调到上一局 HudRoot 的
+            // ShowMatchResult → ObjectDisposedException 抛出在多播链中间 →
+            // 本局 HudRoot 的横幅、OnMatchEnd (4 秒自动重开) 全部被跳过 → 卡死在已结束的对局。
+            // ResetForNewMatch 里有 Bus.ClearAll() 但此前全仓库零调用 —— 这里接上:
+            // 必须在任何本局订阅之前调 (本函数后面 SetupMode/SetupHud/探针都会重新订阅)。
+            // AudioBus 是常驻节点 (autoload 子节点), ResetForNewMatch 内部会让它重新挂上订阅。
+            session.ResetForNewMatch();
+
             var req = session.PendingRequest;
 
             // -1. 兜底解析根节点。match.tscn 里的 NodePath 导出赋值实测可能不生效

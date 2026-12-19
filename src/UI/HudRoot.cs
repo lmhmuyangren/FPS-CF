@@ -226,6 +226,9 @@ namespace IronFlow.UI
         }
 
         private bool _matchEnded;
+        /// <summary>结算横幅标题 ("" = 未显示)。标量属性, 供 GDScript 测试读 (rematch 回归)。</summary>
+        public string MatchResultHeadline => _resultHeadline;
+
         private string _resultHeadline = "";
         private string _resultReason = "";
         private int _resultRedScore;

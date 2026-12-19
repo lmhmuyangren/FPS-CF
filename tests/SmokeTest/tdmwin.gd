@@ -22,7 +22,7 @@ func _ready() -> void:
 	await get_tree().process_frame
 
 	# 默认就是团队竞技 (第 0 项), 不用改下拉框
-	menu.get_node_or_null("Layout/Panel/StartBtn").pressed.emit()
+	menu.get_node_or_null("Layout/BtnRow/StartBtn").pressed.emit()
 
 	for i in 60:
 		await get_tree().physics_frame

@@ -38,7 +38,7 @@ func _ready() -> void:
 	get_tree().current_scene = menu
 	await get_tree().process_frame
 	await get_tree().process_frame
-	menu.get_node_or_null("Layout/Panel/StartBtn").pressed.emit()
+	menu.get_node_or_null("Layout/BtnRow/StartBtn").pressed.emit()
 
 	# 等装配 (PlayerController + Camera 就绪)
 	for i in 120:

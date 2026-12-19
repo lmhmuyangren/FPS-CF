@@ -44,7 +44,7 @@ func _ready() -> void:
 
 	await get_tree().process_frame
 
-	var startBtn: Button = menu.get_node_or_null("Layout/Panel/StartBtn")
+	var startBtn: Button = menu.get_node_or_null("Layout/BtnRow/StartBtn")
 	if startBtn == null:
 		_failures += 1
 		push_error("[NetMode] 找不到 StartBtn")

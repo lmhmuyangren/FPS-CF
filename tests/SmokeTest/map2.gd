@@ -40,10 +40,10 @@ func _ready() -> void:
 
 	await get_tree().process_frame
 
-	# StartBtn 在 Layout/Panel 直属 (不在 BtnRow) —— 见 main_menu.tscn:124
-	var startBtn: Button = menu.get_node_or_null("Layout/Panel/StartBtn")
+	# StartBtn 在 Layout/BtnRow (§CY: 删掉了盖住选项区的隐形 Layout/Panel/StartBtn)
+	var startBtn: Button = menu.get_node_or_null("Layout/BtnRow/StartBtn")
 	if startBtn == null:
-		push_error("[Map2] 找不到 Layout/Panel/StartBtn")
+		push_error("[Map2] 找不到 Layout/BtnRow/StartBtn")
 		get_tree().quit(1)
 		return
 	startBtn.pressed.emit()
