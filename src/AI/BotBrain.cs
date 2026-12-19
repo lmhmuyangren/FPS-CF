@@ -369,7 +369,10 @@ namespace IronFlow.AI
 
             if (Navigator != null)
             {
-                var first = NextPatrolNode();
+                // 【第一个巡逻点 = _patrolRoute[0] (BuildPatrolRoute 特意挑的"离出生最近"点)】
+                // 原来调 NextPatrolNode() —— 它先 `_patrolIndex++` 再取, 于是开局直接
+                // 跳过 0 号点, 从 1 号点开始。 (§CN #3)
+                var first = _patrolRoute.Count > 0 ? _patrolRoute[0] : null;
                 if (first != null) Navigator.SetGoal(NodeWorldOf(first));
             }
 
@@ -640,9 +643,16 @@ namespace IronFlow.AI
             _patrolIndex++;
             if (_patrolIndex >= _patrolRoute.Count)
             {
-                _patrolIndex = 0;
+                // 走完一圈 → 掉头。
+                //
+                // 【反转后必须跳过 [0]】反转后的 [0] 还是**刚才站着的那个点**
+                // (例: [A,B,C] 走到 C → 反转成 [C,B,A]) —— 原来 `_patrolIndex = 0`
+                // 直接把它当"下一个点"返回: 下一 tick 的 IsPathFinished 立刻成立
+                // (就在脚下 ≤1.2m), 白吃一个 tick, 原地"到站"一次再往 B 走。
+                // 掉头后的下一个点应是 [1] (来路上刚走过的相邻点)。 (§CN #3)
                 _routeReversed = !_routeReversed;
                 if (_routeReversed) _patrolRoute.Reverse();
+                _patrolIndex = _patrolRoute.Count > 1 ? 1 : 0;
             }
             return _patrolRoute[_patrolIndex];
         }

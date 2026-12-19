@@ -6369,3 +6369,16 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
 - **2.2~3.0m 拆包死区**：`DefuseApproachStopMeters` 3.0 > 拆包判定半径 2.2
   （`Demolition.DefuseReachMeters`）→ 停止赶路又够不到拆包。改 2.0（留 0.2m 余量）。
 - 验证：`bomb`（4 回合，日志 "[Demo] C4 被 苍1 拆除" ×2 回合正常）、`mode2` 全过。
+
+---
+
+## §CU 巡逻路线两处边界（2026-12-19，§CN #3 剩余项）
+
+- **`NextPatrolNode` 掉头后重复端点**：路线 [A,B,C] 走到 C → 反转成 [C,B,A]，旧代码
+  `_patrolIndex = 0` 把 C（脚下这个点）当"下一个点"返回 → 下一 tick `IsPathFinished`
+  立刻成立（≤1.2m），白吃一个 tick 原地"到站"再出发。改：反转后 `_patrolIndex = 1`
+  （来路上相邻的点）；往返序列变成 …→B→C→B→A→B→… 正确乒乓。
+- **`Spawn` 首次跳过 0 号巡逻点**：`BuildPatrolRoute` 特意把"离出生最近"的节点放在
+  `_patrolRoute[0]`，而 Spawn 调 `NextPatrolNode()`（先 `_patrolIndex++` 再取）→ 开局
+  直接去 [1]。改：首目标直接取 `_patrolRoute[0]`。
+- 验证：`smoke` 冒烟、`tdmwin` 完整对局验收全过（也复跑 `bomb`/`mode2` 通过）。
