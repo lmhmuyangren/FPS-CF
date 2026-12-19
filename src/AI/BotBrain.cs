@@ -217,6 +217,15 @@ namespace IronFlow.AI
         private float _objectiveProgress;
         private bool _planting;
         private float _repositionTimer;
+
+        /// <summary>
+        /// 本 tick 的状态是"刚切入"的 (SetState 换状态时置真, Think 分发完状态 tick 后清掉)。
+        /// 用于"切入某状态时立刻按该状态的意图重设导航目标" —— 原来 TickAlert / TickReposition /
+        /// TickFlank / TickRetreat 只在 IsPathFinished 或卡住时才 SetGoal, 而刚切状态时机器人手里
+        /// 还揣着上一个状态的目标 (巡逻点等), 于是它会先走去旧目标、最多 2.5 秒卡住检测超时后才
+        /// 换目标 (§CN #3 剩余项)。
+        /// </summary>
+        private bool _stateFresh;
         private float _guardHoldTimer;
 
         // ---- 目标物赶路状态 (爆破模式下包/拆包的"走过去") ----
@@ -688,6 +697,7 @@ namespace IronFlow.AI
         {
             if (CurrentState == s) return;
             CurrentState = s;
+            _stateFresh = true;
             if (DebugLog && Body != null)
                 GD.Print($"[BotBrain] {Body.UnitId}: {CurrentState}");
         }
@@ -712,6 +722,7 @@ namespace IronFlow.AI
                 _repositionTimer = 0f;
             }
 
+            var dispatchedState = CurrentState;
             switch (CurrentState)
             {
                 case BotState.Patrol: TickPatrol(body); break;
@@ -723,6 +734,9 @@ namespace IronFlow.AI
                 case BotState.Retreat: TickRetreat(body); break;
                 case BotState.Dead: break;
             }
+            // 只对"切进来的这一刻"有效: 本 tick 分发完毕、状态没再变 → 消费掉;
+            // 若状态 tick 里又 SetState (如 Engage→Retreat), 标志留给下一 tick 的新状态。
+            if (CurrentState == dispatchedState) _stateFresh = false;
 
             // 下包意图优先级最高 (爆破模式)
             if (ShouldPlant) TickPlantIntent(body);
@@ -985,7 +999,13 @@ namespace IronFlow.AI
 
             if (lastKnown.HasValue)
             {
-                if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+                // 【刚切入 Alert / 卡住 / 走完 → 立刻把目标换成最后已知位置】
+                // 原来只有 IsPathFinished || 卡住 才 SetGoal: 从 Patrol 切进 Alert 时手里
+                // 还是巡逻点目标, 会先走去巡逻点 (最多 2.5 秒卡住超时) 才回头找敌人 (§CN #3)。
+                // 已经在往 lastKnown 走的时间段里 (距离 ≤1.5m, 即 GoalWorld 就是它) 不重复 SetGoal
+                // —— SetGoal 会复位卡住检测锚点, 每 0.12 秒设一次等于把卡住检测废掉。
+                bool stuckA = nav.UpdateStuckDetection(body.GlobalPosition, _tickThink);
+                if (_stateFresh || stuckA || nav.DistanceToGoal(lastKnown.Value) > 1.5f)
                     nav.SetGoal(lastKnown.Value);
 
                 // 走到附近还没人 -> 放弃, 回巡逻
@@ -1084,12 +1104,22 @@ namespace IronFlow.AI
                 return;
             }
 
-            // 挑一个离目标既不太近也不太远的点
-            if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            // 挑一个离目标既不太近也不太远的点 (避开脚下这个点 → 真正机动起来)
+            bool stuckR = nav.UpdateStuckDetection(body.GlobalPosition, _tickThink);
+            float ringDist = nav.HasGoal ? nav.DistanceToGoal(Target.GlobalPosition) : -1f;
+            bool goalIsRing = nav.HasGoal && System.MathF.Abs(ringDist - _preferredRange) <= _preferredRange * 0.6f;
+            if (_stateFresh || !goalIsRing || stuckR)
             {
-                var node = PickRingNode(Target.GlobalPosition, _preferredRange);
+                // 刚切入 / 当前目标不是环上点 (手里还是巡逻点之类的旧目标) / 卡住 → 立刻重挑
+                var node = PickRingNode(Target.GlobalPosition, _preferredRange, body.GlobalPosition);
                 if (node != null) nav.SetGoal(NodeWorldOf(node));
-                else nav.SetGoal(Target.GlobalPosition);
+                else if (!goalIsRing) nav.SetGoal(Target.GlobalPosition);
+            }
+            else if (nav.IsPathFinished)
+            {
+                // 到了环上当前点 → 换下一个环上点 (原地站桩不是"机动")
+                var node = PickRingNode(Target.GlobalPosition, _preferredRange, body.GlobalPosition);
+                if (node != null) nav.SetGoal(NodeWorldOf(node));
             }
 
             _repositionTimer += _tickThink;
@@ -1111,8 +1141,8 @@ namespace IronFlow.AI
                 return;
             }
 
-            // 绕后 = 去目标侧后方约 90° 的节点
-            if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            // 绕后 = 去目标侧后方约 90° 的节点。刚切入 Flank 时立刻重设目标 (原来要等旧目标走完, §CN #3)
+            if (_stateFresh || nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
             {
                 // 【传目标朝向, 不是自己的朝向 (§CN)】
                 // 侧翼是相对**目标**的视线定义的。原来传的是 body.GlobalRotation.Y
@@ -1154,25 +1184,28 @@ namespace IronFlow.AI
             if (nav == null) return;
 
             // 撤退 = 往自家出生点方向跑
-            if (nav.IsPathFinished || nav.UpdateStuckDetection(body.GlobalPosition, _tickThink))
+            var map = Map;
+            if (map != null && Body != null)
             {
-                var map = Map;
-                if (map != null && Body != null)
+                var spawns = map.SpawnPoints(Body.Team);
+                if (spawns != null && spawns.Count > 0)
                 {
-                    var spawns = map.SpawnPoints(Body.Team);
-                    if (spawns != null && spawns.Count > 0)
+                    var nearest = spawns[0];
+                    float bestD = float.MaxValue;
+                    foreach (var s in spawns)
                     {
-                        var nearest = spawns[0];
-                        float bestD = float.MaxValue;
-                        foreach (var s in spawns)
-                        {
-                            float d = MapData.WorldToTopDown(body.GlobalPosition).DistanceTo(s);
-                            if (d >= bestD) continue;
-                            bestD = d;
-                            nearest = s;
-                        }
-                        nav.SetGoal(MapData.TopDownToWorld(nearest.X, nearest.Y, 0f));
+                        float d = MapData.WorldToTopDown(body.GlobalPosition).DistanceTo(s);
+                        if (d >= bestD) continue;
+                        bestD = d;
+                        nearest = s;
                     }
+                    Vector3 homeGoal = MapData.TopDownToWorld(nearest.X, nearest.Y, 0f);
+                    // 【刚切入 Retreat 时立刻改目标】原来只看 IsPathFinished/卡住: 残血切入时
+                    // 目标还是交火时的巡逻点/环上点 → 先往那边走最多 2.5 秒才回头往回撤 (§CN #3)。
+                    // 已经在往出生点走 (目标 ≈ 出生点 ≤1.5m) 时不重复 SetGoal, 免得复位卡住检测。
+                    bool stuckT = nav.UpdateStuckDetection(body.GlobalPosition, _tickThink);
+                    if (_stateFresh || stuckT || nav.DistanceToGoal(homeGoal) > 1.5f)
+                        nav.SetGoal(homeGoal);
                 }
             }
 
@@ -1583,17 +1616,24 @@ namespace IronFlow.AI
             return nav.NodeWorldPos(idx);
         }
 
-        /// <summary>挑一个"离参考点大约 ringRadius 米"的节点 (用于拉开/靠近距离)。</summary>
-        private NavNode? PickRingNode(Vector3 reference, float ringRadius)
+        /// <summary>
+        /// 挑一个"离参考点大约 ringRadius 米"的节点 (用于拉开/靠近距离)。
+        /// <paramref name="avoidNear"/> 给定时跳过离它 2 m 内的节点 (别挑中自己脚下这个点、原地站桩)。
+        /// </summary>
+        private NavNode? PickRingNode(Vector3 reference, float ringRadius, Vector3? avoidNear = null)
         {
             var nav = Navigator;
             if (nav == null) return null;
             Vector2 refTd = MapData.WorldToTopDown(reference);
+            bool hasAvoid = avoidNear.HasValue;
+            Vector2 avoidTd = hasAvoid ? MapData.WorldToTopDown(avoidNear.Value) : Vector2.Zero;
+            const float avoidRadius = 2.0f;
 
             NavNode? best = null;
             float bestScore = float.MaxValue;
             foreach (var n in nav.Nodes)
             {
+                if (hasAvoid && n.Pos.DistanceTo(avoidTd) < avoidRadius) continue;
                 float d = refTd.DistanceTo(n.Pos);
                 float score = System.MathF.Abs(d - ringRadius);
                 if (score >= bestScore) continue;

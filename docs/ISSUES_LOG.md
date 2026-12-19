@@ -6506,3 +6506,32 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
   测试进程常驻。修：形参改无类型 (Variant) + 函数内 `is_instance_valid`；循环里 `hp < 0` 时从 `units` 组重新找
   本地单位；`State`/`MaxHealth` 也走 `SafePropF`。`boardstats.gd SafeI` / `flinchair.gd SafeF` 同样放宽形参类型。
   （机器人现在真的会打中站桩的玩家 → 玩家阵亡重建节点 → 这条潜伏 bug 才被触发。）
+
+---
+
+## §CX BotBrain 状态机「切入即换目标」等 5 处 + 新文档 docs/QA_TODO.md（2026-12-19，§CN #3/#8/#9 剩余项）
+
+- **切入状态不立刻改导航目标**（§CN #3 剩余）：`TickAlert / TickReposition / TickFlank / TickRetreat` 原来只在
+  `IsPathFinished || 卡住(2.5 s)` 时才 `SetGoal`，而刚切状态时机器人手里还揣着上一个状态的目标（巡逻点 / 环上点），
+  于是"看见敌人→去最后已知位置""残血→回出生点""太远→拉近"都要先走完旧目标或卡住 2.5 秒才转向。
+  修：`BotBrain` 新增 `_stateFresh`（`SetState` 换状态置真；`Think` 分发后若状态没再变则消费掉；
+  分发中又换状态则留给下一 tick 的新状态，如 Engage→Retreat）。
+  - `TickAlert`：`_stateFresh || 卡住 || DistanceToGoal(lastKnown) > 1.5` 时 SetGoal(lastKnown)。
+  - `TickRetreat`：先选出最近出生点 homeGoal；`_stateFresh || 卡住 || DistanceToGoal(homeGoal) > 1.5` 时 SetGoal。
+  - `TickFlank`：条件加 `_stateFresh`。
+  - `TickReposition`：判断"当前目标是不是环上点"（`|DistanceToGoal(Target) − preferredRange| ≤ 0.6·preferredRange`）；
+    不在环上/刚切入/卡住 → 立刻重挑；到达当前环点 (`IsPathFinished`) → 换下一个环点。
+    同时 `PickRingNode` 加 `avoidNear` 参数（跳过离自己 2 m 内的节点）—— 原来它不带排除项、同目标总是挑到同一个节点，
+    机器人"进入 Reposition 机动"实际上站在环点上原地不动。
+  - 不再每 0.12 s 重复 `SetGoal`（每次都会复位卡住检测锚点 → 卡住检测被废掉）。
+- **`IsPathFinished` 把"空路径"也算走完**（§CN #9）：`PathTopDown.Count == 0`（寻路失败）时原来只靠
+  "距目标 < 1.2 m"判到达 → 目标远就永远不成立。现在空路径直接 return true，宿主随即换下一个巡逻点/重挑目标。
+- **`ComputeMoveVelocity` 的平移抖动相位改用真实 deltaTime**（§CN #8）：原来写死 `+= 0.016f`，帧率一变抖动频率就变；
+  异常 delta 退回 0.016，上限 0.25 s。
+- **`ComputeAvoidance` 合推力限幅到 1**（§CN #8）：几个同伴叠在一起时合推力可到 3~5 倍，方向完全压过路径方向
+  （把机器人往墙上挤）；现在避让只是权重（再乘 AvoidanceWeight）。
+- **新增 `docs/QA_TODO.md`**：把 2026-12-19 独立 QA 真实窗口试玩报告的 27 条问题整理成带复选框的待办
+  （P0/P1/P2/环境/未测项/实测正常清单），并标注了"已在本仓库后续提交中修复"的条目（#5 `057288f`、
+  #8 `214aff8` §CW、#19 部分 `ec480cb`）。
+- 验证：全量 `test:all`（testall8）EXIT=0：16 个测试全过（bomb 爆破阶段/下包、tdmwin 完整对局 50 分收尾、
+  play 17 项、playertakehit 受击验收、smoke/map2 `[NavCheck]` 全图连通 + 红→蓝出生点可达、perf 0 失败）。

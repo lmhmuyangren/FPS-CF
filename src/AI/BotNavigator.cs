@@ -1316,8 +1316,9 @@ namespace IronFlow.AI
         public Vector3 ComputeMoveVelocity(Vector3 currentWorldPos, float deltaTime,
             float desiredSpeed, float combatStrafe = 0f)
         {
-            _ = deltaTime;   // 速度是"目标速度", 不需要积分; 平滑由宿主做
-            _strafePhase += 0.016f;
+            // 抖动相位按真实帧时长推进 (§CN #8): 原来写死 0.016 s → 帧率一变抖动频率就变。
+            // 异常 delta (0 / 卡顿大帧) 退回 60 fps 标称值; 0.25 s 上限与 BotBrain 的 dt 上限同量级。
+            _strafePhase += (deltaTime > 1e-4f && deltaTime < 0.25f) ? deltaTime : 0.016f;
 
             Vector2 td = MapData.WorldToTopDown(currentWorldPos);
 
@@ -1404,6 +1405,10 @@ namespace IronFlow.AI
                 float strength = (AvoidanceRadius - d) / AvoidanceRadius;
                 result += away.Normalized() * strength;
             }
+            // 限幅: 几个同伴叠在一起时合推力可能到 3~5 倍, 方向被完全盖过 → 机器人被"挤"着
+            // 往墙上顶。限制成单位向量: 避让只是权重 (再乘 AvoidanceWeight), 不能压过路径方向。
+            float avoidLen = result.Length();
+            if (avoidLen > 1f) result /= avoidLen;
             return result;
         }
 
@@ -1419,12 +1424,18 @@ namespace IronFlow.AI
         /// <summary>当前平移符号 (1 = 正, -1 = 反)。</summary>
         public int StrafeSign => _strafeSign;
 
-        /// <summary>当前路径是否已走完。</summary>
+        /// <summary>
+        /// 当前路径是否已走完 (或没有可走路径)。
+        /// 【寻路失败也算"走完"】PathTopDown 为空时以前只靠"距目标 < 1.2m"判到达 ——
+        /// 目标在远处就永远不成立 → 宿主一直等一个不存在的路径 (§CN #9)。现在空路径
+        /// 直接返回 true, 宿主随即换目标 / 下一巡逻点。
+        /// </summary>
         public bool IsPathFinished
         {
             get
             {
                 if (!HasGoal) return true;
+                if (PathTopDown.Count == 0) return true;
                 if (_self == null) return PathIndex >= PathTopDown.Count;
                 Vector2 td = MapData.WorldToTopDown(_self.GlobalPosition);
                 return td.DistanceTo(MapData.WorldToTopDown(GoalWorld)) < 1.2f;
