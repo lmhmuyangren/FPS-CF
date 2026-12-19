@@ -6382,3 +6382,28 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
   `_patrolRoute[0]`，而 Spawn 调 `NextPatrolNode()`（先 `_patrolIndex++` 再取）→ 开局
   直接去 [1]。改：首目标直接取 `_patrolRoute[0]`。
 - 验证：`smoke` 冒烟、`tdmwin` 完整对局验收全过（也复跑 `bomb`/`mode2` 通过）。
+
+---
+
+## §CV 坡道方向错位 + 导航图健康度诊断（2026-12-19，§CN #5 调查）
+
+- 新增 `BotNavigator.LogGraphHealth()`：复核后打印 节点数/无向边/连通分量/孤立节点/主分量外节点；
+  断连时再列每个分量的成员+度数、以及全部边。**首次运行立刻暴露**：
+  - railyard_cut：21 节点，复核前 26 边 6 分量 → 复核后 16 边 7 分量，**主分量只有 9/21**；
+    孤立 n_a_in / n_a_nest / n_mid_e / n_b_out；南半区(9) 与 中/北(7+2+…) 不连通。
+  - saltworks_arcade：24 节点 → 复核后 13 边 15 分量，**主分量 4/24**，孤立 11 个。
+  - 后果：`FindPath` A* 失败时返回空路径 → `PathDirection` 退化成"直线朝目标走" → 撞墙/原地转；
+    很多跨区目标机器人根本走不到（测试只量"移动 >0.5m"和击杀数，看不出来）。
+- **`BotNavigator.SlopeHeightAt` 的 West/South 分支写错**：
+  `SafeNorm01(-p.X, -r.Position.X, -r.End.X)` —— 分子分母同乘 −1，结果**与 East 分支完全相同**
+  （West 被当成 East 算，South 被当成 North 算）。而物理楔形 `MapBuilder.BuildWedge` 对
+  `slope: west` 是"西侧高" —— 导航高度图与真实几何对同一条坡道坡度方向相反。
+  修：`West = 1 − SafeNorm01(p.X, …)`、`South = 1 − SafeNorm01(p.Y, …)`。
+  效果（railyard）：复核前 26 → 32 边，n_mid_e / n_choke_b 接回 mid 簇（复核后 16 → 20 边）。
+- **railyard 三条坡道方向反了**（低端贴着要上的平台、高端朝外 → 中央高台 1.35 / A 壁龛 1.6
+  实际走不上去）：`p_mid_stair_w` west→east、`p_mid_stair_e` east→west、`r_a_nest` east→west。
+  （saltworks `r_tower_1/2` 同类，但塔楼/上层回廊另有多处几何断连，下一步连同塔楼一起改。）
+- **仍待解决**（数据已记录）：railyard 南半区与中/北不连通（x=32 中线被 `w_mid_container_2`
+  挡住；台阶底端缺落点节点；门口走廊受 1m 栅格 + 0.75m 净空限制）；saltworks 塔楼坡道
+  r_tower_3/4 错位（仅角点相接）、`p_tower_top` 悬空、护栏 g_up_n_inner 挡在坡顶与回廊之间、
+  n_mid_c 嵌在塔柱里。下一步：按连通性重排 nav 节点 + 修塔楼几何（改完用 LogGraphHealth 验收）。

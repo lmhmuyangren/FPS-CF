@@ -321,6 +321,7 @@ namespace IronFlow.AI
             // 正确写法: 新建的图**一律未复核**, 复核状态只能由 VerifyWithPhysics 置真。
             _physicsVerified = false;
             if (verifyWithPhysics) VerifyWithPhysics();
+            else LogGraphHealth();   // 未做物理复核也要能看到断连 (模板建图时)
         }
 
         /// <summary>
@@ -452,6 +453,82 @@ namespace IronFlow.AI
                          $"(栅格说能走但实际有墙) —— 度数 {before} → {after}");
             else
                 GD.Print($"[Nav][复核] 物理射线复核完成, 未剔边 (栅格与几何一致, 度数 {after})");
+
+            LogGraphHealth();
+        }
+
+        /// <summary>
+        /// 导航图健康度: 孤立节点 / 主连通分量之外的节点。
+        ///
+        /// <para>地图 nav 定义写错 (节点落在实心柱里、上层回廊没接坡道) 时图会断开,
+        /// 而寻路**不会报错** —— 机器人只是"走不到", 看起来像 AI 笨。把断连节点名
+        /// 打出来, 地图问题一眼可见 (盐厂回廊 n_mid_c 嵌在塔柱里就是这么查出来的)。</para>
+        /// </summary>
+        private void LogGraphHealth()
+        {
+            int n = _adjacency.Count;
+            if (n == 0) return;
+
+            var comp = new int[n];
+            for (int i = 0; i < n; i++) comp[i] = -1;
+            var q = new System.Collections.Generic.Queue<int>();
+            int comps = 0, bestId = -1, bestSize = 0, degreeSum = 0;
+            for (int s = 0; s < n; s++)
+            {
+                if (comp[s] >= 0) continue;
+                int cid = comps++;
+                q.Clear(); q.Enqueue(s); comp[s] = cid;
+                int size = 0;
+                while (q.Count > 0)
+                {
+                    int u = q.Dequeue(); size++;
+                    degreeSum += _adjacency[u].Count;
+                    foreach (var e in _adjacency[u])
+                    {
+                        if (e.ToIndex < 0 || e.ToIndex >= n) continue;
+                        if (comp[e.ToIndex] < 0) { comp[e.ToIndex] = cid; q.Enqueue(e.ToIndex); }
+                    }
+                }
+                if (size > bestSize) { bestSize = size; bestId = cid; }
+            }
+
+            var isolated = new System.Collections.Generic.List<string>();
+            var outside = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < n; i++)
+            {
+                string id = i < _nodes.Count ? _nodes[i].Id : ("#" + i);
+                if (_adjacency[i].Count == 0) isolated.Add(id);
+                else if (comp[i] != bestId) outside.Add(id);
+            }
+
+            int edges = degreeSum / 2;
+            if (isolated.Count == 0 && outside.Count == 0)
+            {
+                GD.Print($"[Nav][健康度] 节点 {n}, 无向边 {edges}, 全图连通 ✓");
+                return;
+            }
+            GD.PrintErr($"[Nav][健康度] 节点 {n}, 无向边 {edges}, 分量 {comps}, 主分量 {bestSize}/{n}; " +
+                        $"孤立({isolated.Count})=[{string.Join(", ", isolated)}]; " +
+                        $"主分量外({outside.Count})=[{string.Join(", ", outside)}]");
+            var edgeList = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < n; i++)
+                foreach (var e in _adjacency[i])
+                    if (i < e.ToIndex && e.ToIndex < n)
+                        edgeList.Add((i < _nodes.Count ? _nodes[i].Id : "#" + i) + "-" +
+                                     (e.ToIndex < _nodes.Count ? _nodes[e.ToIndex].Id : "#" + e.ToIndex));
+            GD.Print("[Nav][边] " + string.Join(" ", edgeList));
+            // 每个分量列出成员 + 成员之间的度数 (排障用: 一眼看出哪几个点连在一起、哪几个点断了)
+            for (int c = 0; c < comps; c++)
+            {
+                var members = new System.Collections.Generic.List<string>();
+                for (int i = 0; i < n; i++)
+                {
+                    if (comp[i] != c) continue;
+                    string id = i < _nodes.Count ? _nodes[i].Id : ("#" + i);
+                    members.Add($"{id}({_adjacency[i].Count})");
+                }
+                GD.Print($"[Nav][分量 {c}] {members.Count}: {string.Join(" ", members)}");
+            }
         }
 
         /// <summary>
@@ -582,15 +659,24 @@ namespace IronFlow.AI
                     u = SafeNorm01(p.X, r.Position.X, r.End.X);
                     break;
                 case SlopeAxis.West:
-                    // 沿 -X 升高
-                    u = SafeNorm01(-p.X, -r.Position.X, -r.End.X);
+                    // 沿 -X 升高: 西侧 (r.Position.X) 为高端
+                    //
+                    // 【原来写 SafeNorm01(-p.X, -r.Position.X, -r.End.X) —— 这是错的】
+                    // (v−lo)/(hi−lo) 把 v、lo、hi 同时取负, 分子分母同乘 −1 → 结果
+                    // **与 East 分支完全相同** (u 仍是 0 在西端、1 在东端) ⇒
+                    // West 被当成 East 算。South 分支同病 (被当成 North)。
+                    // 证据: 物理楔形 (MapBuilder.BuildWedge) 对 slope west 是"西侧高",
+                    // 而导航高度图把它当"东侧高" —— 两者对同一条坡道的坡度方向相反,
+                    // 机器人寻路高度剖面与真实可走几何对不上 (ISSUES_LOG §CV)。
+                    u = 1f - SafeNorm01(p.X, r.Position.X, r.End.X);
                     break;
                 case SlopeAxis.North:
-                    // 沿 +Y (俯视) 升高
+                    // 沿 +Y (俯视) 升高: 北侧 (r.End.Y) 为高端
                     u = SafeNorm01(p.Y, r.Position.Y, r.End.Y);
                     break;
                 case SlopeAxis.South:
-                    u = SafeNorm01(-p.Y, -r.Position.Y, -r.End.Y);
+                    // 沿 -Y 升高: 南侧 (r.Position.Y) 为高端
+                    u = 1f - SafeNorm01(p.Y, r.Position.Y, r.End.Y);
                     break;
                 default:
                     u = 0.5f;

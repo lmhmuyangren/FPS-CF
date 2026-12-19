@@ -48,8 +48,8 @@ walls:
 
   # ===== 中路中央高台 (狙击控制点) =====
   - {id: p_mid_platform, mat: platform, rect: [27, 29, 37, 39], bottom: 0, top: 1.35}
-  - {id: p_mid_stair_w,  mat: ramp,     rect: [23.5, 32, 27, 36], bottom: 0, top: 1.35, slope: west}
-  - {id: p_mid_stair_e,  mat: ramp,     rect: [37, 32, 40.5, 36], bottom: 0, top: 1.35, slope: east}
+  - {id: p_mid_stair_w,  mat: ramp,     rect: [23.5, 32, 27, 36], bottom: 0, top: 1.35, slope: east}
+  - {id: p_mid_stair_e,  mat: ramp,     rect: [37, 32, 40.5, 36], bottom: 0, top: 1.35, slope: west}
   - {id: w_mid_container_1, mat: wall_solid, rect: [28, 41, 34, 43], bottom: 0, top: 2.6}
   - {id: w_mid_container_2, mat: wall_solid, rect: [30, 24, 36, 26], bottom: 0, top: 2.6}
 
@@ -62,7 +62,7 @@ walls:
   - {id: c_a_wall_low_1, mat: wall_low, rect: [10.0, 16.5, 16.0, 17.7], bottom: 0, top: 1.25}
   # A 区狙击位(左侧二层壁龛)
   - {id: p_a_nest, mat: platform, rect: [1.2, 24, 6.0, 29], bottom: 0, top: 1.6}
-  - {id: r_a_nest, mat: ramp, rect: [6.0, 25, 9.0, 28], bottom: 0, top: 1.6, slope: east}
+  - {id: r_a_nest, mat: ramp, rect: [6.0, 25, 9.0, 28], bottom: 0, top: 1.6, slope: west}
   - {id: w_a_nest_back, mat: wall_solid, rect: [1.2, 23, 1.8, 30], bottom: 0, top: 3.4}
 
   # ===== B 区 (右下) 包点掩体 =====
