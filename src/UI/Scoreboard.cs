@@ -53,7 +53,14 @@ namespace IronFlow.UI
         //  常量只保留"两条内容之间留多少缝"这种与字号无关的排版意图。
         //  下次再调字号, 高度会自动跟着走, 不需要有人记得来改这里。
         private const float PanelWidth = 720f;
-        private const float TopOffset = 60f;
+
+        /// <summary>
+        /// 面板顶边距屏幕顶部的距离。必须**避开 HUD 顶部比分条**:
+        /// HudRoot 的顶栏占 y=12..58 (比分底板), 倒计时 ~58..80, 阶段文案 ~80..98
+        /// (真窗口截图 04: TopOffset=60 时计分板的"战绩"标题正压在 HUD 的 0:0 与
+        /// 阶段文案上, 两套数字叠在一起)。留到 106 让开整块顶栏。
+        /// </summary>
+        private const float TopOffset = 106f;
 
         /// <summary>行间距: 一行墨高之上再留的呼吸量 (它不是行高)。</summary>
         private const float RowLead = 5f;
