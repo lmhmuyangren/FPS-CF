@@ -1,0 +1,19 @@
+- [铁流行动项目记忆](ironflow-project-memory.md) — 接手 studio/747 先读 docs/PROJECT_MEMORY.md；依赖路径与网络限制
+- [铁流行动智能体分工](ironflow-agent-orchestration.md) — 主智能体管分派/依赖/测试，最多 3 个子智能体并行
+- [铁流行动 C# 编译坑](ironflow-csharp-pitfalls.md) — 10 个反复踩的坑 + 验收纪律，开工前必读
+- [铁流行动电脑安全边界](ironflow-host-safety.md) — 蓝屏根因 ClawNet.sys；大下载串行、不碰系统
+- [铁流行动问题记忆文件](ironflow-issues-log.md) — 每次运行先读 docs/ISSUES_LOG.md，不重复犯错
+- [铁流行动平台与质量要求](ironflow-platform-and-quality.md) — 仅 Windows 桌面；模型精细化+角色差异化；每轮必找可优化点
+- [铁流行动测试与性能目标](ironflow-test-and-performance.md) — Godot 内真实模拟玩家操作；普通笔记本 45 FPS，最低 30
+- [铁流行动 Blender 模型工作流](ironflow-blender-model-workflow.md) — Blender 常开、多模型、UV/PBR/绑定/LOD/导出逐项标准
+- [铁流行动审查分工](ironflow-review-delegation.md) — 审查交给子智能体，主智能体只核查其记忆与思维链真实性
+- [铁流行动 GitHub 上传规则](ironflow-github-workflow.md) — 只用 git 协议、每2小时推、大素材可上传、推送后四步校验
+- [铁流行动子智能体纪律](ironflow-subagent-discipline.md) — 任务要细不要长(≤20分钟)、每大阶段自动压缩上下文
+- [铁流行动子智能体运营循环](ironflow-subagent-loop.md) — 验收一个立刻补开一个，池子常满3个，禁止只收不补
+- [铁流行动会话启动必读](ironflow-session-startup.md) — 每次会话先读 ISSUES_LOG + PROJECT_MEMORY + BUILD_CONTRACT
+- [铁流行动大文件上云规则](ironflow-github-large-files.md) — >100MB 也能推(只是网页看不了)，本地存不下就传GitHub再删
+- [铁流行动建模对比法](ironflow-model-comparison.md) — 截图→对比网上参考→找不足；项目一定有不完善之处
+- [铁流行动并行子智能体要求](ironflow-subagent-parallel.md) — 每轮开场就开满 3 个子智能体；≤20 分钟/任务、文件所有权不重叠、主智能体只深挖
+- [铁流行动上传节奏](ironflow-upload-cadence.md) — 每 4 小时推 GitHub 只为存档不必真测；真测按创作节奏解耦
+- [铁流行动死代码规则](ironflow-deadcode-rule.md) — 死代码先查是不是没接入/没用上；反复检查，不直接删
+- [铁流行动参考项目拉取规则](ironflow-reference-projects-pull.md) — 提到参考其他项目时，自动拉最新源码到 references/ 并读代码学优点

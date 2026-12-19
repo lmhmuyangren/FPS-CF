@@ -1,6 +1,6 @@
 {
   "name": "ironflow-protocol",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "铁流行动 / IRONFLOW PROTOCOL — 原创竞技 FPS 原型 (Godot 4.8 + C#)",
   "scripts": {
