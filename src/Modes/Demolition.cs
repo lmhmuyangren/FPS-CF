@@ -883,6 +883,10 @@ namespace IronFlow.Modes
         public bool IsCarrier(UnitBody actor)
             => actor != null && State.Bomb.CarrierUnitId == actor.UnitId;
 
+        /// <summary>该单位本回合是否为防守方 (非 _attackTeam)。攻防每回合互换。</summary>
+        public bool IsDefender(UnitBody actor)
+            => actor != null && actor.Team != _attackTeam;
+
         /// <summary>
         /// 该单位应去的目标包点。进攻方去本回合选定的包点; 防守方去"还没被下包的另一个点"守。
         /// </summary>

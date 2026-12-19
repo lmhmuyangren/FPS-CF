@@ -6350,3 +6350,22 @@ UnitRoot 下还有 PlayerController，一并冻住正好。
   空中组基线速度掉到 2.96 m/s → "基线速度应接近 5.4" 判定失败 (testall5 EXIT=1 的唯一失败项,
   非产品缺陷)。修: 开局 `GrantSpawnProtection(20)` 挡外部 flinch; 跑不满 4.5 m/s 就转 90° 重试
   (最多 4 个方向)。修后连跑 2 次: 地面 0.81 / 空中 0.80、0.84, 全过。
+
+---
+
+## §CT 爆破机器人目标物逻辑三处修（2026-12-19，§CN #2 剩余项）
+
+- **`TravelTo` 超时 1-tick 死循环**：旧写法超时后 `_hasObjectiveGoal=false; return;`，
+  可调用方 (`TickPlantIntent`/`TickDefuseIntent`) 每 tick 都会再调 `TravelTo` —— 下一 tick
+  看到 `!_hasObjectiveGoal` 判成"目标变了" → 重新 `deadline = now + travelSeconds`，
+  超时永远不成立。改：`_hasObjectiveGoalEver` 记住"同一个目标"、`_objectiveGaveUp`
+  锁存"已放弃"（目标没变就直接 return；目标变了才重新给预算）；
+  `ClearObjectiveTravel()` 连这两个字段一起清。
+- **`TickDefuseIntent` 没有队伍闸门**：`ShouldDefuse` 是装配层按"模式是爆破"统一置 true 的，
+  不分队伍，而攻防每回合互换（`Demolition._attackTeam`）—— C4 放下后**进攻方也跑去
+  C4 旁站桩**（`TickBotAutoDefuse` 又不让进攻方拆），9 个人全挤在 C4 上。
+  改：`IObjectiveHandler` 新增 `IsDefender(UnitBody)`（`Demolition: actor.Team != _attackTeam`），
+  `TickDefuseIntent` 先判 `IsDefender`。
+- **2.2~3.0m 拆包死区**：`DefuseApproachStopMeters` 3.0 > 拆包判定半径 2.2
+  （`Demolition.DefuseReachMeters`）→ 停止赶路又够不到拆包。改 2.0（留 0.2m 余量）。
+- 验证：`bomb`（4 回合，日志 "[Demo] C4 被 苍1 拆除" ×2 回合正常）、`mode2` 全过。

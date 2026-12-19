@@ -53,6 +53,13 @@ namespace IronFlow.AI
         /// <summary>该单位是否携带 C4。</summary>
         bool IsCarrier(UnitBody actor);
 
+        /// <summary>
+        /// 该单位本回合是不是**防守方** (C4 放下后负责拆包的一方)。
+        /// 攻防每回合互换 (Demolition._attackTeam), 所以不能按队伍常量判;
+        /// BotBrain 的 ShouldDefuse 开关是"模式是爆破"级别的, 不含队伍信息。
+        /// </summary>
+        bool IsDefender(UnitBody actor);
+
         /// <summary>当前该单位应去的目标包点 id ("A"/"B")。</summary>
         string TargetSiteId(UnitBody actor);
     }
@@ -203,6 +210,14 @@ namespace IronFlow.AI
         /// </summary>
         private Vector3 _objectiveGoal;
         private bool _hasObjectiveGoal;
+
+        /// <summary>是否曾经设过目标 (_objectiveGoal 是否有效) —— 与 _hasObjectiveGoal 分开:
+        /// 超时放弃后 _hasObjectiveGoal=false (状态机接管), 但仍记得是**同一个**目标,
+        /// 不能因为"标记被清"就把它当成"目标变了"再续一次预算 (§CN #2)。</summary>
+        private bool _hasObjectiveGoalEver;
+
+        /// <summary>本次目标已超时放弃 (锁存到目标变化 / 到达 / 复活为止)。</summary>
+        private bool _objectiveGaveUp;
 
         /// <summary>赶路预算耗尽的时刻 (秒, 引擎时钟)。用完就不再强行赶路。</summary>
         private float _objectiveTravelDeadline;
@@ -728,7 +743,14 @@ namespace IronFlow.AI
             // 对上 (玩家走 CanDefuse → 同一个 WithinDefuseReach), 所以错的是这里。
             Vector3 bombPos = new(bomb.PlantX, body.GlobalPosition.Y, bomb.PlantZ);
 
-            // 已经在拆了 / 已经够近了 → 交给状态机与 TickBotAutoDefuse
+            // 【只有防守方才去拆包】ShouldDefuse 是装配层按"模式是爆破"统一打开的
+            // (不分队伍), 而攻防每回合互换 —— 不判队的话进攻方也会跑去 C4 旁边站桩
+            // (TickBotAutoDefuse 又不让进攻方拆): 攻守 9 个人全挤在 C4 上。
+            var obj = Objective;
+            if (obj != null && !obj.IsDefender(body)) return;
+
+            // 已经进了拆包圈 (2.2m; 停止距离 2.0 留 0.2 余量) → 交给 TickBotAutoDefuse
+            // 【原来是 3.0m: 在 2.2~3.0 之间就停止赶路、又不满足拆包判定 —— 死区 (§CN #2)】
             float dist = body.GlobalPosition.DistanceTo(bombPos);
             if (dist <= DefuseApproachStopMeters) return;
 
@@ -763,20 +785,37 @@ namespace IronFlow.AI
         private void TravelTo(UnitBody body, Vector3 goalWorld, float travelSeconds)
         {
             // 目标变了 (例如 C4 被换点、或从下包切成拆包) → 重新给预算
-            bool goalChanged = !_hasObjectiveGoal
-                || (goalWorld - _objectiveGoal).LengthSquared() > 1.0f;
+            //
+            // 【超时必须是"锁存"的, 不能靠清 _hasObjectiveGoal 来表达 (§CN #2)】
+            // 旧写法: 超时 → `_hasObjectiveGoal = false; return;`。可是调用方
+            // (TickPlantIntent / TickDefuseIntent) 每个 tick 都会再调一次 TravelTo ——
+            // 下一 tick 看到 `!_hasObjectiveGoal` 就判成"目标变了" → 重新
+            // deadline = now + travelSeconds。于是超时**永远不成立** (1 tick 死循环),
+            // "超时后放弃强推"是句空话。
+            // 现在: 用 _hasObjectiveGoalEver 记住"同一个目标", 用 _objectiveGaveUp 锁存
+            // "已放弃" —— 目标没变就直接 return, 不碰 deadline 也不碰导航;
+            // 目标换了才会清掉放弃标记、重新给预算。
+            bool sameGoal = _hasObjectiveGoalEver
+                            && (goalWorld - _objectiveGoal).LengthSquared() <= 1.0f;
 
             float now = (float)(Godot.Time.GetTicksMsec() / 1000.0);
-            if (goalChanged)
+            if (!sameGoal)
             {
                 _objectiveTravelDeadline = now + travelSeconds;
                 _hasObjectiveGoal = true;
+                _hasObjectiveGoalEver = true;
+                _objectiveGaveUp = false;
                 _objectiveGoal = goalWorld;
             }
-            else if (now > _objectiveTravelDeadline)
+            else if (_objectiveGaveUp || now > _objectiveTravelDeadline)
             {
-                // 预算用完: 清掉标记, 把导航交还给状态机
-                _hasObjectiveGoal = false;
+                if (!_objectiveGaveUp)
+                {
+                    // 预算用完: 放弃这一次赶路, 把导航交还给状态机; 但记住"已经放弃",
+                    // 下一个 tick 同一目标再来时不重新计时。
+                    _objectiveGaveUp = true;
+                    _hasObjectiveGoal = false;
+                }
                 return;
             }
 
@@ -787,7 +826,7 @@ namespace IronFlow.AI
             // 原来每 0.12 秒 ClearGoal+SetGoal 一次, 会把 BotNavigator 的卡住检测锚点
             // 反复复位, 于是 UpdateStuckDetection 永远不成立 —— 走不通的机器人
             // 会一直朝同一个点推, 从不换路。
-            if (!goalChanged && nav.HasGoal && !nav.IsPathFinished) return;
+            if (sameGoal && nav.HasGoal && !nav.IsPathFinished) return;
 
             nav.ClearGoal();
             nav.SetGoal(goalWorld);
@@ -809,16 +848,20 @@ namespace IronFlow.AI
         private void ClearObjectiveTravel()
         {
             _hasObjectiveGoal = false;
+            _hasObjectiveGoalEver = false;
+            _objectiveGaveUp = false;
             _objectiveGoal = Vector3.Zero;
             _objectiveTravelDeadline = 0f;
         }
 
         /// <summary>
         /// 离 C4 多近就算"到了", 不再赶路 (米)。
-        /// 拆包判定半径是 2.2m (<c>Demolition.DefuseReachMeters</c>),
-        /// 这里留一点余量, 免得在边界上反复"到/没到"抖动。
+        /// 必须 **小于** 拆包判定半径 2.2m (<c>Demolition.DefuseReachMeters</c>) ——
+        /// 原来写 3.0: 机器人在 2.2~3.0m 之间就停止被驱动, 又够不到拆包判定 (死区 §CN #2)。
+        /// 取 2.0 留 0.2m 余量: 进入这个圈时已经在拆包圈内, TickBotAutoDefuse 的
+        /// "站定 0.6s" 必然成立。
         /// </summary>
-        private const float DefuseApproachStopMeters = 3.0f;
+        private const float DefuseApproachStopMeters = 2.0f;
 
         /// <summary>刷新/校验当前锁定目标。</summary>
         private void UpdateTarget()
